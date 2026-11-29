@@ -181,6 +181,10 @@ public:
     bool publish (std::unique_ptr<KitSnapshot> s);
     void collectGarbage();                          // frees retired snapshots; any non-audio thread (serialised by a mutex)
     void setListening (bool on) { listening.store (on, std::memory_order_relaxed); }
+    // Meters (beta, mixer/routing views): computed only while listening (editor open), so a closed editor costs nothing.
+    // Peak since the last read, linear; read-and-clear from the UI thread.
+    float takeOutputPeak (int o) { return o >= 0 && o < kNumOutputs ? outPeak[(size_t) o].exchange (0.0f, std::memory_order_relaxed) : 0.0f; }
+    float takeBusPeak (int b) { return b >= 0 && b < kMaxBuses ? busPeak[(size_t) b].exchange (0.0f, std::memory_order_relaxed) : 0.0f; }
     int readListen (ListenEvent* dest, int max);
     void audition (int pad, int velocity);          // UI pad click: lock-free, played at the next block start; velocity 0 = release
     const EngineStats& stats() const { return st; }
@@ -337,6 +341,9 @@ private:
 
     // listen
     std::atomic<bool> listening { false };
+    std::array<std::atomic<float>, kNumOutputs> outPeak {};
+    std::array<std::atomic<float>, kMaxBuses> busPeak {};
+    static void bumpPeak (std::atomic<float>& a, float v) noexcept { if (v > a.load (std::memory_order_relaxed)) a.store (v, std::memory_order_relaxed); }
     juce::AbstractFifo listenFifo { 256 };
     std::array<ListenEvent, 256> listenBuf {};
 

@@ -1125,6 +1125,11 @@ void Engine::finishMix (int n)
         float* L = busBufPtr (b, 0); float* R = busBufPtr (b, 1);
         if (! busTouched[(size_t) b]) { std::fill (L, L + n, 0.0f); std::fill (R, R + n, 0.0f); }
         for (size_t k = 0; k < rb.fx.size(); ++k) dsp::process (slots[k], rb.fx[k].type, mix->busEff[(size_t) b][k].data(), hostRate, L, R, n, sampleClock);
+        if (listening.load (std::memory_order_relaxed))
+        {
+            float pl = 0, pr = 0; for (int i = 0; i < n; ++i) { pl = std::max (pl, std::abs (L[i])); pr = std::max (pr, std::abs (R[i])); }
+            bumpPeak (busPeak[(size_t) b], std::max (pl * std::max (l0, tl), pr * std::max (r0, tr)));
+        }
         addInto (oL[rb.output], oR[rb.output], L, R, l0, tl, r0, tr);
         busTouched[(size_t) b] = false;
     }
@@ -1180,6 +1185,13 @@ void Engine::processPiece (float* const* outsL, float* const* outsR, int n, cons
     }
     renderRange (cursor, n, n);
     finishMix (n);
+    if (listening.load (std::memory_order_relaxed))
+        for (int o = 0; o < kNumOutputs; ++o)
+        {
+            if (oL[o] == nullptr) continue;
+            float p = 0; for (int i = 0; i < n; ++i) p = std::max (p, std::max (std::abs (oL[o][i]), std::abs (oR[o][i])));
+            bumpPeak (outPeak[(size_t) o], p);
+        }
     sampleClock += (std::uint64_t) n;
     removeFinished (trackers); removeFinished (overflow);
     float pk = 0;
