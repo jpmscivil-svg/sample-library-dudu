@@ -86,7 +86,7 @@ struct Bus
 // target paths: "pad.<i>.level|pan|tune|cutoff|res", "pad.<i>.fx.<slot>.<param>", "bus.<b>.level|pan",
 // "bus.<b>.fx.<slot>.<param>", "master.fx.<slot>.<param>". Unknown paths are kept and ignored.
 struct MacroTarget { juce::String path; double min = 0, max = 1; };
-struct Macro { juce::String name; std::vector<MacroTarget> targets; };
+struct Macro { juce::String name; std::vector<MacroTarget> targets; double value = 0.0; };   // value 0..1 (mirrors macroN parameter)
 
 struct Envelope
 {

@@ -213,9 +213,10 @@ var kitToVar (const Kit& kit, const juce::File& kitDir)
     for (int m = 0; m < kNumMacros; ++m)
     {
         const auto& mc = kit.macros[(size_t) m];
-        if (mc.name.isEmpty() && mc.targets.empty()) continue;
+        if (mc.name.isEmpty() && mc.targets.empty() && mc.value == 0.0) continue;
         auto* o = new juce::DynamicObject();
         o->setProperty ("index", m); o->setProperty ("name", mc.name);
+        if (mc.value != 0.0) o->setProperty ("value", mc.value);
         juce::Array<var> ts;
         for (auto& t : mc.targets) { auto* to = new juce::DynamicObject(); to->setProperty ("path", t.path); to->setProperty ("min", t.min); to->setProperty ("max", t.max); ts.add (var (to)); }
         o->setProperty ("targets", ts);
@@ -322,6 +323,7 @@ Kit kitFromVar (const juce::var& in, LoadReport& report)
             if (m < 0 || m >= kNumMacros) { report.padErrors.add ("macro entry with invalid index " + String (m) + " skipped"); continue; }
             auto& mc = kit.macros[(size_t) m];
             mc.name = mr.str ("name");
+            mc.value = juce::jlimit (0.0, 1.0, (double) mv.getProperty ("value", 0.0));
             if (auto* ta = mr.get ("targets").getArray())
                 for (auto& tv : *ta) mc.targets.push_back ({ tv.getProperty ("path", "").toString(), (double) tv.getProperty ("min", 0.0), (double) tv.getProperty ("max", 1.0) });
         }
