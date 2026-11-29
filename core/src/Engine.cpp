@@ -376,6 +376,13 @@ int Engine::readListen (ListenEvent* dest, int max)
     return k;
 }
 
+void Engine::audition (int pad, int velocity)
+{
+    if (auditionFifo.getFreeSpace() < 1) return;
+    const auto scope = auditionFifo.write (1);
+    auditionBuf[(size_t) (scope.blockSize1 > 0 ? scope.startIndex1 : scope.startIndex2)] = { pad, velocity };
+}
+
 void Engine::triggerForTest (int pad, int velocity, int offset)
 {
     if (testHitCount < (int) testHits.size()) testHits[(size_t) testHitCount++] = { pad, velocity, offset };
@@ -628,6 +635,17 @@ void Engine::process (float* const* outsL, float* const* outsR, int n, const juc
         if (current != nullptr && th.pad >= 0 && th.pad < kMaxPads) startPadHit (th.pad, -1, 0, th.vel, blockStartPos + at, blockPosValid);
     }
     testHitCount = 0;
+    {
+        const auto scope = auditionFifo.read (auditionFifo.getNumReady());
+        auto play = [this] (const std::pair<int, int>& a)
+        {
+            if (current == nullptr || a.first < 0 || a.first >= kMaxPads) return;
+            if (a.second <= 0) { for (auto& v : voices) if (v.on && v.pad == a.first && v.note == -1 && v.snap->pads[(size_t) v.pad].playMode == PlayMode::Gate) releaseEnvelope (v); }
+            else startPadHit (a.first, -1, 0, juce::jlimit (1, 127, a.second), blockStartPos, false);
+        };
+        for (int i = 0; i < scope.blockSize1; ++i) play (auditionBuf[(size_t) (scope.startIndex1 + i)]);
+        for (int i = 0; i < scope.blockSize2; ++i) play (auditionBuf[(size_t) (scope.startIndex2 + i)]);
+    }
     for (const auto meta : midi)
     {
         const int at = juce::jlimit (0, n - 1, meta.samplePosition);

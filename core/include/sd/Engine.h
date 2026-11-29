@@ -123,6 +123,7 @@ public:
     void collectGarbage();                          // frees retired snapshots; call from a timer and after publish
     void setListening (bool on) { listening.store (on, std::memory_order_relaxed); }
     int readListen (ListenEvent* dest, int max);
+    void audition (int pad, int velocity);          // UI pad click: lock-free, played at the next block start; velocity 0 = release
     const EngineStats& stats() const { return st; }
     int activeVoices() const { return activeVoiceCount.load (std::memory_order_relaxed); }
     int activeTrackers() const { return activeTrackerCount.load (std::memory_order_relaxed); }
@@ -223,6 +224,10 @@ private:
     std::atomic<bool> listening { false };
     juce::AbstractFifo listenFifo { 256 };
     std::array<ListenEvent, 256> listenBuf {};
+
+    // UI audition FIFO
+    juce::AbstractFifo auditionFifo { 64 };
+    std::array<std::pair<int, int>, 64> auditionBuf {};
 
     // test trigger
     struct TestHit { int pad, vel, offset; };
