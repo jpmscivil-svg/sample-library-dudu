@@ -126,6 +126,7 @@ public:
     int readListen (ListenEvent* dest, int max);
     void audition (int pad, int velocity);          // UI pad click: lock-free, played at the next block start; velocity 0 = release
     const EngineStats& stats() const { return st; }
+    size_t memoryFootprintBytes() const;            // engine allocations excluding sample data and shared SRC tables (B-05)
     int activeVoices() const { return activeVoiceCount.load (std::memory_order_relaxed); }
     int activeTrackers() const { return activeTrackerCount.load (std::memory_order_relaxed); }
     std::uint64_t padActivity (int pad) const { return pad >= 0 && pad < kMaxPads ? padHits[(size_t) pad].load (std::memory_order_relaxed) : 0; }

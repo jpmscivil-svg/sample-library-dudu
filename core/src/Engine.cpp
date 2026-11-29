@@ -116,6 +116,12 @@ void Engine::prepare (double rate, int block)
     collectGarbage();
 }
 
+size_t Engine::memoryFootprintBytes() const
+{
+    auto pool = [] (const FadePool& f) { return f.v.capacity() * sizeof (Voice) + (f.order.capacity() + f.freeList.capacity()) * sizeof (int); };
+    return sizeof (*this) + voices.capacity() * sizeof (Voice) + pool (trackers) + pool (overflow);
+}
+
 void Engine::releaseResources() { hardClear(); havePrev = false; collectGarbage(); }
 
 void Engine::lifecycleReset()
