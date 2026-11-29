@@ -611,7 +611,7 @@ void Engine::publishCounts()
     if (nt > st.maxActiveTrackers.load (std::memory_order_relaxed)) st.maxActiveTrackers.store (nt, std::memory_order_relaxed);
 }
 
-void Engine::process (float* const* outsL, float* const* outsR, int n, const juce::MidiBuffer& midi, const Transport& t)
+void Engine::process (float* const* outsL, float* const* outsR, int n, const juce::MidiBuffer& midi, const Transport& t, int eventFrom, int eventTo)
 {
     rt::ScopedRealtime rtScope;
     oL = outsL; oR = outsR;
@@ -648,7 +648,8 @@ void Engine::process (float* const* outsL, float* const* outsR, int n, const juc
     }
     for (const auto meta : midi)
     {
-        const int at = juce::jlimit (0, n - 1, meta.samplePosition);
+        if (meta.samplePosition < eventFrom || meta.samplePosition >= eventTo) continue;
+        const int at = juce::jlimit (0, n - 1, meta.samplePosition - eventFrom);
         renderRange (cursor, at, n); cursor = std::max (cursor, at);
         handleMidi (meta.getMessage(), blockStartPos + at, blockPosValid);
     }

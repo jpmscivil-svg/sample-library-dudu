@@ -8,6 +8,7 @@
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <array>
 #include <atomic>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -131,7 +132,10 @@ public:
 
     // ---- audio thread
     // outs: kNumOutputs stereo pairs; outs[o][0/1]. Disabled buses must point at the main pair. Buffers are cleared here.
-    void process (float* const* outsL, float* const* outsR, int numSamples, const juce::MidiBuffer& midi, const Transport& t);
+    // Only MIDI events with sample positions in [eventFrom, eventTo) are used, shifted by -eventFrom (lets a caller split
+    // one host block into sub-blocks without copying the MidiBuffer). Defaults: every event of the block.
+    void process (float* const* outsL, float* const* outsR, int numSamples, const juce::MidiBuffer& midi, const Transport& t,
+                  int eventFrom = 0, int eventTo = std::numeric_limits<int>::max());
     void processBypassed (float* const* outsL, float* const* outsR, int numSamples);   // fade + silence
     void lifecycleReset();                          // reset(): clear voices, trackers, selection (audio thread or stopped)
 
