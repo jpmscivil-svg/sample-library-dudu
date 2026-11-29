@@ -106,7 +106,8 @@ struct EngineStats
         loopWrapsViaReset { 0 }, seeksViaReset { 0 }, startsViaReset { 0 },
         stalePublishDropped { 0 },      // GPT-M1-05: snapshot with an older revision than one already published
         highRatioVoices { 0 },          // GPT-M1-12: voices started with a read ratio above the validated range (4)
-        discardedOutputVoices { 0 };    // GPT-M1-09: voices started on a disabled output (rendered silently)
+        discardedOutputVoices { 0 },    // GPT-M1-09: voices started on a disabled output (rendered silently)
+        resetsCuttingAudio { 0 };       // GPT-M1-07: host resets that cut audio above -60 dBFS (lastOutPeak > 0.001)
 };
 
 // Bounded transport diagnostics (GPT-M1-08): what the host reported around discontinuities, loop boundaries and
@@ -120,6 +121,7 @@ struct TransportEvent
     std::uint64_t block = 0;               // engine callback counter
     juce::int64 pos = 0, expected = 0;
     double ppq = 0, loopStart = 0, loopEnd = 0, bpm = 0;
+    float level = 0;                       // Reset: peak |sample| of the last output sample before the reset (the cut)
 };
 
 struct ListenEvent { std::uint8_t note, channel, velocity; std::uint8_t isOn; };
@@ -265,6 +267,7 @@ private:
     // reset accounting: state before the last host reset, to classify the first block after it (GPT-M1-07/08)
     bool resetSeen = false, preResetPlaying = false; juce::int64 preResetExpected = 0; bool prevLooping = false;
     std::uint64_t blockCounter = 0;
+    float lastOutPeak = 0;                 // |last output sample| over all outputs (audible cut at a host reset)
 
     // transport diagnostics
     std::atomic<bool> diagOn { false };

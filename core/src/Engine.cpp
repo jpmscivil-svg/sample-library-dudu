@@ -131,7 +131,9 @@ void Engine::lifecycleReset()
 {
     // remember where the transport was, so the first block after the reset can be classified (loop wrap / seek / start)
     if (havePrev) { resetSeen = true; preResetPlaying = wasPlaying; preResetExpected = expectedPos; }
+    if (lastOutPeak > 0.001f) st.resetsCuttingAudio.fetch_add (1, std::memory_order_relaxed);
     if (diagOn.load (std::memory_order_relaxed)) { Transport t; t.playing = wasPlaying; t.looping = prevLooping; diag (TransportEvent::Reset, t, 0, expectedPos); }
+    lastOutPeak = 0;
     hardClear(); resetSelection(); havePrev = false; firstBlock = true;
     st.lifecycleClears.fetch_add (1, std::memory_order_relaxed);
 }
@@ -142,7 +144,7 @@ void Engine::diag (TransportEvent::Kind k, const Transport& t, int n, juce::int6
     TransportEvent e;
     e.kind = (std::uint8_t) k; e.n = n; e.block = blockCounter; e.pos = t.timeInSamples; e.expected = expected;
     e.flags = (std::uint8_t) ((t.playing ? 1 : 0) | (t.looping ? 2 : 0) | (t.hasPpq ? 4 : 0) | (t.hasLoop ? 8 : 0) | (t.hasPosition ? 16 : 0));
-    e.ppq = t.ppq; e.loopStart = t.loopStartPpq; e.loopEnd = t.loopEndPpq; e.bpm = t.bpm;
+    e.ppq = t.ppq; e.loopStart = t.loopStartPpq; e.loopEnd = t.loopEndPpq; e.bpm = t.bpm; e.level = lastOutPeak;
     const auto scope = diagFifo.write (1);
     diagBuf[(size_t) (scope.blockSize1 > 0 ? scope.startIndex1 : scope.startIndex2)] = e;
 }
@@ -907,6 +909,9 @@ void Engine::process (float* const* outsL, float* const* outsR, int n, const juc
     }
     renderRange (cursor, n, n);
     removeFinished (trackers); removeFinished (overflow);
+    float pk = 0;
+    for (int o = 0; o < kNumOutputs; ++o) if (outsL[o] != nullptr) pk = std::max (pk, std::max (std::abs (outsL[o][n - 1]), std::abs (outsR[o][n - 1])));
+    lastOutPeak = pk;
     publishCounts();
 }
 
@@ -917,6 +922,6 @@ void Engine::processBypassed (float* const* outsL, float* const* outsR, int n)
     bool any = false; for (auto& v : voices) any |= v.on;
     if (any || ! trackers.order.empty()) st.bypassFades.fetch_add (1, std::memory_order_relaxed);
     hardClear();   // output is silent, so no audible cut; nothing old resumes after bypass
-    havePrev = false;
+    havePrev = false; lastOutPeak = 0;
 }
 } // namespace sd
