@@ -5,6 +5,7 @@
 #include "sd/Audio.h"
 #include "sd/Interp.h"
 #include "sd/Kit.h"
+#include "sd/Dsp.h"
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <array>
 #include <atomic>
@@ -35,6 +36,8 @@ struct RtLayer
     double probability = 1.0;                 // v2 Probability-mode weight
 };
 
+struct RtSlot { dsp::BlockType type = dsp::BlockType::None; std::array<float, dsp::kMaxParams> params {}; int kitSlot = 0; };
+
 struct RtPad
 {
     bool used = false;
@@ -45,6 +48,19 @@ struct RtPad
     float velSens = 1;
     Envelope env;
     int chokeGroup = 0, polyLimit = 4, output = 0;
+    // v2 (beta): routing and processing
+    int bus = -1;                              // -1 direct to `output`, else bus index (only if that bus is used)
+    FilterType filterType = FilterType::Off; float cutoffHz = 20000, resonance = 0;
+    PitchEnvelope pitchEnv;
+    std::vector<RtSlot> fx;             // enabled slots only (disabled ones are not in the snapshot: zero cost)
+};
+
+struct RtBus { bool used = false; int output = 0; float levelDb = 0, pan = 0; bool mute = false, solo = false; std::vector<RtSlot> fx; };
+// Macro target resolved at snapshot build (13 §6): kinds below; a/b index the pad/bus and slot, c the block parameter.
+struct RtMacroTarget
+{
+    enum Kind : std::uint8_t { PadLevel, PadPan, PadTune, PadCutoff, PadRes, PadSlot, BusLevel, BusPan, BusSlot, MasterSlot };
+    std::uint8_t macro = 0, kind = 0; std::int16_t a = 0, b = 0, c = 0; float min = 0, max = 1;
 };
 
 struct NoteTarget { std::int16_t pad; std::int8_t channel; };   // channel 0 = any
@@ -58,6 +74,11 @@ struct KitSnapshot
     Quality quality = Quality::High;
     int rrResetNote = -1;
     int maxVoices = 64;
+    std::array<RtBus, kMaxBuses> buses;        // v2
+    std::vector<RtSlot> masterFx;              // v2
+    std::vector<std::int16_t> fxPads;          // v2: pads with at least one enabled slot
+    std::vector<RtMacroTarget> macroTargets;   // v2
+    bool anySoloBus = false;
     int rtRefs = 0;                            // audio thread only: voices + trackers using this snapshot
 };
 
@@ -68,19 +89,23 @@ std::unique_ptr<KitSnapshot> buildSnapshot (const Kit& kit, const std::vector<st
 // ------------------------------------------------------------------------------------------------ params
 // Pointers into the host parameter store (APVTS raw values) or test-owned atomics. Read once per block.
 struct PadParamPtrs { const std::atomic<float>* level = nullptr; const std::atomic<float>* pan = nullptr; const std::atomic<float>* tune = nullptr;
-                      const std::atomic<float>* mute = nullptr; const std::atomic<float>* solo = nullptr; };
-struct EngineParamPtrs { std::array<PadParamPtrs, kV1Pads> pad {}; const std::atomic<float>* masterDb = nullptr; };
+                      const std::atomic<float>* mute = nullptr; const std::atomic<float>* solo = nullptr;
+                      const std::atomic<float>* cutoff = nullptr; };   // v2: Hz (20..20000)
+struct EngineParamPtrs { std::array<PadParamPtrs, kV1Pads> pad {}; const std::atomic<float>* masterDb = nullptr;
+                         std::array<const std::atomic<float>*, kNumMacros> macro {}; };   // v2: macros 0..1
 
 // Test/standalone owner of the atomics behind EngineParamPtrs.
 struct OwnedParams
 {
-    struct P { std::atomic<float> level { 0 }, pan { 0 }, tune { 0 }, mute { 0 }, solo { 0 }; };
+    struct P { std::atomic<float> level { 0 }, pan { 0 }, tune { 0 }, mute { 0 }, solo { 0 }, cutoff { 20000 }; };
     std::array<P, kV1Pads> pad;
+    std::array<std::atomic<float>, kNumMacros> macro {};
     std::atomic<float> masterDb { 0 };
     EngineParamPtrs ptrs()
     {
         EngineParamPtrs e;
-        for (int i = 0; i < kV1Pads; ++i) e.pad[(size_t) i] = { &pad[(size_t) i].level, &pad[(size_t) i].pan, &pad[(size_t) i].tune, &pad[(size_t) i].mute, &pad[(size_t) i].solo };
+        for (int i = 0; i < kV1Pads; ++i) e.pad[(size_t) i] = { &pad[(size_t) i].level, &pad[(size_t) i].pan, &pad[(size_t) i].tune, &pad[(size_t) i].mute, &pad[(size_t) i].solo, &pad[(size_t) i].cutoff };
+        for (int m = 0; m < kNumMacros; ++m) e.macro[(size_t) m] = &macro[(size_t) m];
         e.masterDb = &masterDb;
         return e;
     }
@@ -199,6 +224,8 @@ private:
         // fade ramp (trackers)
         float ramp = 1, rampStep = 0; int rampLeft = 0;
         float lastAmp = 0;               // for "quietest" steals
+        dsp::Svf svf;                    // v2 voice filter state
+        juce::int64 penvT = 0;           // v2 pitch envelope: samples since the start
         // all voices of one pad hit share `age` (the hit id); a hit counts towards the pad's polyphony limit while any
         // of its voices is on (GPT-M1-03)
     };
@@ -252,9 +279,38 @@ private:
     int fadeSamples = 240, shortFadeSamples = 24;
 
     // per-block pad gains (smoothed, linear across the block)
-    struct PadGain { float l0 = 0, r0 = 0, l1 = 0, r1 = 0, tuneMul = 1; bool audible = false; };
+    struct PadGain { float l0 = 0, r0 = 0, l1 = 0, r1 = 0, tuneMul = 1; bool audible = false; dsp::SvfCoeffs svf; };
     std::array<PadGain, kMaxPads> padGain {};
     std::array<float, kMaxPads> lastL {}, lastR {};
+    // v2 mixing: per-pad buffers (pads with processing) and bus buffers, preallocated in prepare (kMixCap samples);
+    // blocks longer than kMixCap are processed in pieces
+    int mixCap = 0;
+    std::vector<float> padBuf, busBuf;                     // [pad][2][mixCap], [bus][2][mixCap]
+    std::array<bool, kMaxPads> padTouched {}; std::array<bool, kMaxBuses> busTouched {};
+    struct MixState   // heap: ~300 KB (test harnesses live on 1 MB Windows stacks)
+    {
+        std::array<std::array<dsp::SlotState, kMaxSlots>, kMaxPads> padSlot {};
+        std::array<std::array<dsp::SlotState, kMaxSlots>, kMaxBuses> busSlot {};
+        std::array<dsp::SlotState, kMaxSlots> masterSlot {};
+        std::array<std::array<std::array<float, dsp::kMaxParams>, kMaxSlots>, kMaxPads> padEff {};
+        std::array<std::array<std::array<float, dsp::kMaxParams>, kMaxSlots>, kMaxBuses> busEff {};
+        std::array<std::array<float, dsp::kMaxParams>, kMaxSlots> masterEff {};
+    };
+    std::unique_ptr<MixState> mix { std::make_unique<MixState>() };
+    struct BusGain { float l0 = 0, r0 = 0, l1 = 0, r1 = 0; };
+    std::array<BusGain, kMaxBuses> busGain {}; std::array<float, kMaxBuses> busLastL {}, busLastR {}; std::array<bool, kMaxBuses> busGainInit {};
+    void clearProcessingState();
+    std::uint64_t sampleClock = 0;   // samples since prepare / reset (absolute control-rate phase of processing slots)
+    std::array<float, kNumMacros> macroVal {};
+    // effective (macro-applied) parameters of the current block
+    struct PadOverride { float level = 0, pan = 0, tune = 0, cutoff = 0, res = 0; std::uint8_t has = 0; };
+    std::array<PadOverride, kMaxPads> padOv {};
+    std::array<float, kMaxBuses> busOvLevel {}, busOvPan {}; std::array<std::uint8_t, kMaxBuses> busOvHas {};
+    float* padBufPtr (int pad, int ch) { return padBuf.data() + ((size_t) pad * 2 + (size_t) ch) * (size_t) mixCap; }
+    float* busBufPtr (int bus, int ch) { return busBuf.data() + ((size_t) bus * 2 + (size_t) ch) * (size_t) mixCap; }
+    void applyMacros();
+    void finishMix (int n);
+    void processPiece (float* const* outsL, float* const* outsR, int n, const juce::MidiBuffer& midi, const Transport& t, int eventFrom, int eventTo);
     bool firstBlock = true;
 
     // outputs during a block

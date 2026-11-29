@@ -48,6 +48,30 @@ juce::int64 msKeyFromSamples (juce::int64 projectSample, double rate) noexcept
     return num >= 0 ? num / den : -((-num + den - 1) / den);
 }
 
+// enabled slots of known types, parameters resolved to block order with defaults and clamping. The limiter is allowed on
+// buses and the master only (13 §4.7).
+static std::vector<RtSlot> rtSlots (const std::vector<Slot>& fx, bool allowLimiter)
+{
+    std::vector<RtSlot> out;
+    for (size_t k = 0; k < fx.size(); ++k)
+    {
+        const auto& sl = fx[k];
+        if (! sl.enabled) continue;
+        const auto t = dsp::blockTypeFromName (sl.type.toRawUTF8());
+        if (t == dsp::BlockType::None || (t == dsp::BlockType::Limiter && ! allowLimiter)) continue;
+        RtSlot r; r.type = t; r.kitSlot = (int) k;
+        const auto* info = dsp::paramInfo (t);
+        for (int i = 0; i < dsp::paramCount (t); ++i)
+        {
+            const auto* v = sl.params.getVarPointer (info[i].name);
+            const float x = v != nullptr ? (float) (double) *v : info[i].def;
+            r.params[(size_t) i] = juce::jlimit (info[i].min, info[i].max, x);
+        }
+        out.push_back (r);
+    }
+    return out;
+}
+
 std::unique_ptr<KitSnapshot> buildSnapshot (const Kit& kit, const std::vector<std::vector<std::shared_ptr<const SampleData>>>& samples)
 {
     auto s = std::make_unique<KitSnapshot>();
@@ -82,7 +106,57 @@ std::unique_ptr<KitSnapshot> buildSnapshot (const Kit& kit, const std::vector<st
         }
         for (auto& n : p.notes)
             if (n.note >= 0 && n.note < 128) s->byNote[(size_t) n.note].push_back ({ (std::int16_t) i, (std::int8_t) n.channel });
+        // v2 routing / processing
+        r.bus = (p.bus >= 0 && p.bus < kMaxBuses && kit.buses[(size_t) p.bus].used) ? p.bus : -1;
+        r.filterType = p.filter.type; r.cutoffHz = (float) p.filter.cutoffHz; r.resonance = (float) p.filter.resonance;
+        r.pitchEnv = p.pitchEnv;
+        r.fx = rtSlots (p.fx, false);
+        if (! r.fx.empty()) s->fxPads.push_back ((std::int16_t) i);
     }
+    for (int b = 0; b < kMaxBuses; ++b)
+    {
+        const auto& kb = kit.buses[(size_t) b]; auto& rb = s->buses[(size_t) b];
+        if (! kb.used) continue;
+        rb.used = true; rb.output = juce::jlimit (0, kNumAux, kb.output); rb.levelDb = (float) kb.levelDb; rb.pan = (float) kb.pan;
+        rb.mute = kb.mute; rb.solo = kb.solo; rb.fx = rtSlots (kb.fx, true);
+        s->anySoloBus |= kb.solo;
+    }
+    s->masterFx = rtSlots (kit.masterFx, true);
+    for (int m = 0; m < kNumMacros; ++m)
+        for (auto& t : kit.macros[(size_t) m].targets)
+        {
+            juce::StringArray tk; tk.addTokens (t.path, ".", "");
+            RtMacroTarget mt; mt.macro = (std::uint8_t) m; mt.min = (float) t.min; mt.max = (float) t.max;
+            auto slotParam = [&] (const std::vector<RtSlot>& fx, int kitSlot, const juce::String& name, std::int16_t& slotOut, std::int16_t& paramOut)
+            {
+                for (size_t k = 0; k < fx.size(); ++k)
+                    if (fx[k].kitSlot == kitSlot) { const int pi = dsp::paramIndex (fx[k].type, name.toRawUTF8()); if (pi < 0) return false; slotOut = (std::int16_t) k; paramOut = (std::int16_t) pi; return true; }
+                return false;
+            };
+            bool ok = false;
+            if (tk.size() >= 3 && tk[0] == "pad")
+            {
+                const int pi = tk[1].getIntValue(); if (pi < 0 || pi >= kMaxPads || ! s->pads[(size_t) pi].used) continue;
+                mt.a = (std::int16_t) pi;
+                if (tk.size() == 3)
+                {
+                    const auto& w = tk[2]; ok = true;
+                    if (w == "level") mt.kind = RtMacroTarget::PadLevel; else if (w == "pan") mt.kind = RtMacroTarget::PadPan;
+                    else if (w == "tune") mt.kind = RtMacroTarget::PadTune; else if (w == "cutoff") mt.kind = RtMacroTarget::PadCutoff;
+                    else if (w == "res") mt.kind = RtMacroTarget::PadRes; else ok = false;
+                }
+                else if (tk.size() == 5 && tk[2] == "fx") { mt.kind = RtMacroTarget::PadSlot; ok = slotParam (s->pads[(size_t) pi].fx, tk[3].getIntValue(), tk[4], mt.b, mt.c); }
+            }
+            else if (tk.size() >= 3 && tk[0] == "bus")
+            {
+                const int bi = tk[1].getIntValue(); if (bi < 0 || bi >= kMaxBuses || ! s->buses[(size_t) bi].used) continue;
+                mt.a = (std::int16_t) bi;
+                if (tk.size() == 3) { ok = true; if (tk[2] == "level") mt.kind = RtMacroTarget::BusLevel; else if (tk[2] == "pan") mt.kind = RtMacroTarget::BusPan; else ok = false; }
+                else if (tk.size() == 5 && tk[2] == "fx") { mt.kind = RtMacroTarget::BusSlot; ok = slotParam (s->buses[(size_t) bi].fx, tk[3].getIntValue(), tk[4], mt.b, mt.c); }
+            }
+            else if (tk.size() == 4 && tk[0] == "master" && tk[1] == "fx") { mt.kind = RtMacroTarget::MasterSlot; ok = slotParam (s->masterFx, tk[2].getIntValue(), tk[3], mt.b, mt.c); }
+            if (ok) s->macroTargets.push_back (mt);
+        }
     return s;
 }
 
@@ -113,6 +187,11 @@ void Engine::prepare (double rate, int block)
 {
     hardClear();
     hostRate = rate > 0 ? rate : 48000; maxBlock = block;
+    // v2 mix buffers: per pad (pads with processing) and per bus, kMaxPads x 2 x cap floats (cap <= 2048: 2 MB)
+    mixCap = juce::jlimit (256, 2048, block > 0 ? block : 512);
+    padBuf.assign ((size_t) kMaxPads * 2 * (size_t) mixCap, 0.0f);
+    busBuf.assign ((size_t) kMaxBuses * 2 * (size_t) mixCap, 0.0f);
+    clearProcessingState();
     fadeSamples = std::max (1, (int) std::lround (cfg.fadeMs * 0.001 * hostRate));
     shortFadeSamples = std::max (1, (int) std::lround (cfg.shortFadeMs * 0.001 * hostRate));
     resetSelection(); havePrev = false; firstBlock = true; prevWallMs = -1;
@@ -128,6 +207,15 @@ size_t Engine::memoryFootprintBytes() const
 
 void Engine::releaseResources() { hardClear(); havePrev = false; collectGarbage(); }
 
+void Engine::clearProcessingState()
+{   // host reset / bypass / prepare: processing tails are discarded like voices (reset contract, GPT-M1-07)
+    for (auto& a : mix->padSlot) for (auto& x : a) x.reset (dsp::BlockType::None);
+    for (auto& a : mix->busSlot) for (auto& x : a) x.reset (dsp::BlockType::None);
+    for (auto& x : mix->masterSlot) x.reset (dsp::BlockType::None);
+    padTouched.fill (false); busTouched.fill (false); busGainInit.fill (false);
+    sampleClock = 0;
+}
+
 void Engine::lifecycleReset()
 {
     // remember where the transport was, so the first block after the reset can be classified (loop wrap / seek / start)
@@ -135,7 +223,7 @@ void Engine::lifecycleReset()
     if (lastOutPeak > 0.001f) st.resetsCuttingAudio.fetch_add (1, std::memory_order_relaxed);
     if (diagOn.load (std::memory_order_relaxed)) { Transport t; t.playing = wasPlaying; t.looping = prevLooping; diag (TransportEvent::Reset, t, 0, expectedPos); }
     lastOutPeak = 0;
-    hardClear(); resetSelection(); havePrev = false; firstBlock = true;
+    hardClear(); resetSelection(); havePrev = false; firstBlock = true; clearProcessingState();
     st.lifecycleClears.fetch_add (1, std::memory_order_relaxed);
 }
 
@@ -401,6 +489,7 @@ void Engine::startPadHit (int pad, int note, int channel, int vel, juce::int64 p
         v->on = true; v->snap = current; ++current->rtRefs;
         v->data = l.data.get(); v->layer = &l; v->pad = pad; v->note = note; v->channel = channel; v->output = p.output;
         v->age = age;
+        v->svf.reset(); v->penvT = 0;
         float xf = 1.0f;   // v2 velocity crossfade (Velocity mode): linear ramps inside the range edges
         if (p.layerMode == LayerMode::Velocity)
         {
@@ -665,6 +754,7 @@ void Engine::computePadGains (int)
     for (int i = 0; i < kMaxPads; ++i)
     {
         float level = 1, pan = 0, tune = 0; bool muted = false, solo = false;
+        float cutoff = current != nullptr ? current->pads[(size_t) i].cutoffHz : 20000.0f;
         if (i < kV1Pads && params.pad[(size_t) i].level != nullptr)
         {
             const auto& pp = params.pad[(size_t) i];
@@ -672,7 +762,17 @@ void Engine::computePadGains (int)
             pan = juce::jlimit (-1.0f, 1.0f, pp.pan->load (std::memory_order_relaxed));
             tune = pp.tune->load (std::memory_order_relaxed);
             muted = pp.mute->load (std::memory_order_relaxed) > 0.5f; solo = pp.solo->load (std::memory_order_relaxed) > 0.5f;
+            if (pp.cutoff != nullptr) cutoff = pp.cutoff->load (std::memory_order_relaxed);
         }
+        const auto& ov = padOv[(size_t) i];   // v2 macro overrides (absolute values in the target's units)
+        if (ov.has & 1) level = dbToGain (ov.level);
+        if (ov.has & 2) pan = juce::jlimit (-1.0f, 1.0f, ov.pan);
+        if (ov.has & 4) tune = ov.tune;
+        if (ov.has & 8) cutoff = ov.cutoff;
+        if (current != nullptr && current->pads[(size_t) i].filterType != FilterType::Off)
+            padGain[(size_t) i].svf = dsp::svfCoeffs (hostRate, cutoff, (ov.has & 16) ? ov.res : current->pads[(size_t) i].resonance,
+                                                      current->pads[(size_t) i].filterType == FilterType::HighPass);
+        else padGain[(size_t) i].svf.active = false;
         const float g = (muted || (anySolo && ! solo)) ? 0.0f : level * master;
         // equal-power pan normalised to 0 dB at centre (+3 dB at the hard side)
         const double th = (pan + 1.0) * quarterPi;
@@ -695,25 +795,58 @@ void Engine::renderVoice (Voice& v, int from, int to, int n)
     const RtLayer& l = *v.layer;
     const SampleData& d = *v.data;
     const auto& pg = padGain[(size_t) v.pad];
-    const int o = juce::jlimit (0, kNumAux, v.output);
-    float* const L = oL[o]; float* const R = oR[o];
+    // destination follows the CURRENT routing (v2): pad with processing -> its pad buffer (unity gain, the pad's level
+    // and pan are applied after the chain); pad on a bus -> the bus buffer; otherwise the output (null = disabled)
+    const RtPad* rp = (current != nullptr && current->pads[(size_t) v.pad].used) ? &current->pads[(size_t) v.pad] : nullptr;
+    const int o = juce::jlimit (0, kNumAux, rp != nullptr ? rp->output : v.output);
+    float* L = oL[o]; float* R = oR[o];
+    bool unityGain = false;
+    if (rp != nullptr && mixCap > 0 && n <= mixCap)
+    {
+        if (! rp->fx.empty())
+        {
+            L = padBufPtr (v.pad, 0); R = padBufPtr (v.pad, 1); unityGain = true;
+            if (! padTouched[(size_t) v.pad]) { std::fill (L, L + n, 0.0f); std::fill (R, R + n, 0.0f); padTouched[(size_t) v.pad] = true; }
+        }
+        else if (rp->bus >= 0)
+        {
+            L = busBufPtr (rp->bus, 0); R = busBufPtr (rp->bus, 1);
+            if (! busTouched[(size_t) rp->bus]) { std::fill (L, L + n, 0.0f); std::fill (R, R + n, 0.0f); busTouched[(size_t) rp->bus] = true; }
+        }
+    }
     const bool mix = L != nullptr;   // disabled output: the voice advances silently (GPT-M1-09)
     const float* const sL = d.data (0); const float* const sR = Stereo ? d.data (1) : sL;
     const double inc = v.baseInc * (double) pg.tuneMul;
     const bool forward = inc > 0;
+    // v2 pitch envelope (AD, semitones): per-sample rate multiplier while it runs; afterwards the plain path
+    const PitchEnvelope penv = rp != nullptr ? rp->pitchEnv : PitchEnvelope();
+    const double penvA = penv.attackMs * 0.001 * hostRate, penvD = penv.decayMs * 0.001 * hostRate;
+    const bool penvOn = penv.amountSemis != 0.0 && (double) v.penvT < penvA + penvD;
+    // kernel band and the unity copy path are chosen for the whole life of a pitch-enveloped voice (not per block), so the
+    // output does not depend on where block boundaries fall
+    const bool penvPad = penv.amountSemis != 0.0;
+    const double penvMax = penvPad ? std::exp2 (std::max (0.0, penv.amountSemis) / 12.0) : 1.0;
+    auto penvMul = [&] (juce::int64 t)
+    {
+        const double e = (double) t < penvA ? (double) t / std::max (1.0, penvA) : (double) t < penvA + penvD ? 1.0 - ((double) t - penvA) / std::max (1.0, penvD) : 0.0;
+        return std::exp2 (penv.amountSemis * e / 12.0);
+    };
+    const dsp::SvfCoeffs svfc = pg.svf;
+    float ic1L = v.svf.ic1L, ic2L = v.svf.ic2L, ic1R = v.svf.ic1R, ic2R = v.svf.ic2R;
+    juce::int64 rendered = 0;
     const double start = (double) l.start, end = (double) l.end;
     const auto& env = v.snap->pads[(size_t) v.pad].env;
     const float invN = 1.0f / (float) n;
-    const bool unity = std::abs (inc) == 1.0;
-    const auto& band = sinc->band (sinc->bandFor (std::abs (inc)));
+    const bool unity = std::abs (inc) == 1.0 && ! penvPad;
+    const auto& band = sinc->band (sinc->bandFor (std::abs (inc) * penvMax));
     const int taps = band.taps, half = taps / 2;
     const double fadeIn = l.fadeInFrames, fadeOut = l.fadeOutFrames;
-    const double span = std::abs (inc) * (double) (to - from + 1);
+    const double span = std::abs (inc) * penvMax * (double) (to - from + 1);
     const double distStart = forward ? v.pos - start : (end - 1) - v.pos;
     const double distEnd = forward ? end - v.pos : v.pos - start + 1;
     const bool checkIn = fadeIn > 0 && distStart < fadeIn;
     const bool checkOut = fadeOut > 0 && distEnd - span < fadeOut;
-    const float l0 = pg.l0, dl = pg.l1 - pg.l0, r0 = pg.r0, dr = pg.r1 - pg.r0;
+    const float l0 = unityGain ? 1.0f : pg.l0, dl = unityGain ? 0.0f : pg.l1 - pg.l0, r0 = unityGain ? 1.0f : pg.r0, dr = unityGain ? 0.0f : pg.r1 - pg.r0;
     const float velGain = v.velGain;
     const bool fading = v.fading;
     double pos = v.pos;
@@ -722,7 +855,7 @@ void Engine::renderVoice (Voice& v, int from, int to, int n)
     bool on = true;
     float amp = 0;
     // per-chunk work arrays (stack)
-    std::int64_t cip[kChunk]; int cph[kChunk]; float cw[kChunk]; float ca[kChunk], cb[kChunk]; double cpos[kChunk];
+    std::int64_t cip[kChunk]; int cph[kChunk]; float cw[kChunk]; float ca[kChunk], cb[kChunk]; double cpos[kChunk + 1];
     int i = from;
     while (on && i < to)
     {
@@ -739,14 +872,17 @@ void Engine::renderVoice (Voice& v, int from, int to, int n)
                 const juce::int64 ip = (juce::int64) p; const double fp = (p - (double) ip) * SincBank::kPhases;
                 const int ph = (int) fp;
                 cip[m] = (std::int64_t) ip; cph[m] = ph; cw[m] = (float) (fp - ph);
-                ++m; p += inc;
+                p += penvOn ? inc * penvMul (v.penvT + rendered + m) : inc;
+                ++m;
             }
+            cpos[m] = p;
             if (m > 0) { const DotIn in { sL, sR, band.table.data(), taps, half, m, cip, cph, cw }; dotChunk<Stereo> (in, ca, Stereo ? cb : ca); }
         }
         else
         {
             double p = pos;
-            while (m < lim && ! (forward ? p >= end : p < start)) { cpos[m] = p; ++m; p += inc; }
+            while (m < lim && ! (forward ? p >= end : p < start)) { cpos[m] = p; p += penvOn ? inc * penvMul (v.penvT + rendered + m) : inc; ++m; }
+            cpos[m] = p;
         }
         if (m == 0) { on = false; break; }
         // 2. interpolated samples (Draft, and High at unity ratio where integer positions are plain copies)
@@ -792,7 +928,8 @@ void Engine::renderVoice (Voice& v, int from, int to, int n)
         for (; k < m; ++k, ++i)
         {
             const double pk = cpos[k];
-            const float a = ca[k], b = Stereo ? cb[k] : ca[k];
+            float a = ca[k], b = Stereo ? cb[k] : ca[k];
+            if (svfc.active) { a = dsp::svfTick (svfc, a, ic1L, ic2L); b = Stereo ? dsp::svfTick (svfc, b, ic1R, ic2R) : a; }   // v2 voice filter
             float g = (float) envLevel * velGain * ramp;
             if (checkIn) { const double dIn = forward ? pk - start : (end - 1) - pk; if (dIn < fadeIn) g *= (float) (dIn / fadeIn); }
             if (checkOut) { const double dOut = forward ? end - pk : pk - start + 1; if (dOut < fadeOut) g *= (float) (dOut / fadeOut); }
@@ -800,7 +937,8 @@ void Engine::renderVoice (Voice& v, int from, int to, int n)
             const float gl = l0 + dl * kf, gr = r0 + dr * kf;
             if (mix) { L[i] += a * g * gl; R[i] += b * g * gr; }
             amp = std::max (amp, std::abs (g));
-            pos = pk + inc;
+            pos = cpos[k + 1];   // = pk + inc without a pitch envelope (identical arithmetic)
+            ++rendered;
             if (stage != kStageSustain && stage != kStageDone)
             {
                 envLevel += envStep;
@@ -828,6 +966,7 @@ void Engine::renderVoice (Voice& v, int from, int to, int n)
         if (on && m < lim) { on = false; break; }   // the region end came inside this chunk
     }
     v.pos = pos; v.lastAmp = amp;
+    v.svf.ic1L = ic1L; v.svf.ic2L = ic2L; v.svf.ic1R = ic1R; v.svf.ic2R = ic2R; v.penvT += rendered;
     v.envLevel = envLevel; v.envStep = envStep; v.stage = stage; v.stageLeft = stageLeft;
     v.ramp = ramp; v.rampStep = rampStep; v.rampLeft = rampLeft;
     if (! on) { v.on = false; releaseSnapshotRef (v.snap); v.snap = nullptr; }
@@ -888,6 +1027,114 @@ void Engine::publishCounts()
 
 void Engine::process (float* const* outsL, float* const* outsR, int n, const juce::MidiBuffer& midi, const Transport& t, int eventFrom, int eventTo)
 {
+    if (mixCap <= 0 || n <= mixCap) { processPiece (outsL, outsR, n, midi, t, eventFrom, eventTo); return; }
+    // v2: blocks longer than the mix buffers are processed in pieces (events and transport shifted accordingly)
+    std::array<float*, kNumOutputs> pl {}, pr {};
+    for (int k = 0; k < n; k += mixCap)
+    {
+        const int m = std::min (mixCap, n - k);
+        for (int o = 0; o < kNumOutputs; ++o) { pl[(size_t) o] = outsL[o] != nullptr ? outsL[o] + k : nullptr; pr[(size_t) o] = outsR[o] != nullptr ? outsR[o] + k : nullptr; }
+        Transport tp = t; tp.timeInSamples += k; if (tp.hasPpq) tp.ppq += (double) k / hostRate * t.bpm / 60.0;
+        const int from = eventFrom + k, to = (k + m >= n) ? eventTo : std::min (eventTo, eventFrom + k + m);
+        processPiece (pl.data(), pr.data(), m, midi, tp, from, to);
+    }
+}
+
+void Engine::applyMacros()
+{
+    for (auto& x : padOv) x.has = 0;
+    busOvHas.fill (0);
+    if (current == nullptr) return;
+    for (int m = 0; m < kNumMacros; ++m) macroVal[(size_t) m] = params.macro[(size_t) m] != nullptr ? juce::jlimit (0.0f, 1.0f, params.macro[(size_t) m]->load (std::memory_order_relaxed)) : 0.0f;
+    // base parameters of every active chain, then macro overrides
+    for (auto pi : current->fxPads) { const auto& fx = current->pads[(size_t) pi].fx; for (size_t k = 0; k < fx.size(); ++k) mix->padEff[(size_t) pi][k] = fx[k].params; }
+    for (int b = 0; b < kMaxBuses; ++b) { const auto& fx = current->buses[(size_t) b].fx; for (size_t k = 0; k < fx.size(); ++k) mix->busEff[(size_t) b][k] = fx[k].params; }
+    for (size_t k = 0; k < current->masterFx.size(); ++k) mix->masterEff[k] = current->masterFx[k].params;
+    for (const auto& t : current->macroTargets)
+    {
+        const float v = t.min + (t.max - t.min) * macroVal[t.macro];
+        auto& ov = padOv[(size_t) t.a];
+        switch (t.kind)
+        {
+            case RtMacroTarget::PadLevel: ov.level = v; ov.has |= 1; break;
+            case RtMacroTarget::PadPan: ov.pan = v; ov.has |= 2; break;
+            case RtMacroTarget::PadTune: ov.tune = v; ov.has |= 4; break;
+            case RtMacroTarget::PadCutoff: ov.cutoff = v; ov.has |= 8; break;
+            case RtMacroTarget::PadRes: ov.res = v; ov.has |= 16; break;
+            case RtMacroTarget::PadSlot: { const auto& sl = current->pads[(size_t) t.a].fx[(size_t) t.b]; const auto& pi = dsp::paramInfo (sl.type)[t.c];
+                                            mix->padEff[(size_t) t.a][(size_t) t.b][(size_t) t.c] = juce::jlimit (pi.min, pi.max, v); break; }
+            case RtMacroTarget::BusLevel: busOvLevel[(size_t) t.a] = v; busOvHas[(size_t) t.a] |= 1; break;
+            case RtMacroTarget::BusPan: busOvPan[(size_t) t.a] = v; busOvHas[(size_t) t.a] |= 2; break;
+            case RtMacroTarget::BusSlot: { const auto& sl = current->buses[(size_t) t.a].fx[(size_t) t.b]; const auto& pi = dsp::paramInfo (sl.type)[t.c];
+                                            mix->busEff[(size_t) t.a][(size_t) t.b][(size_t) t.c] = juce::jlimit (pi.min, pi.max, v); break; }
+            case RtMacroTarget::MasterSlot: { const auto& sl = current->masterFx[(size_t) t.b]; const auto& pi = dsp::paramInfo (sl.type)[t.c];
+                                               mix->masterEff[(size_t) t.b][(size_t) t.c] = juce::jlimit (pi.min, pi.max, v); break; }
+            default: break;
+        }
+    }
+}
+
+void Engine::finishMix (int n)
+{
+    if (current == nullptr || mixCap <= 0) return;
+    constexpr double quarterPi = 0.78539816339744830962;
+    const float invN = 1.0f / (float) n;
+    auto addInto = [n, invN] (float* dL, float* dR, const float* sL, const float* sR, float l0, float l1, float r0, float r1)
+    {
+        if (dL == nullptr) return;
+        const float dl = l1 - l0, dr = r1 - r0;
+        for (int i = 0; i < n; ++i) { const float k = (float) (i + 1) * invN; dL[i] += sL[i] * (l0 + dl * k); dR[i] += sR[i] * (r0 + dr * k); }
+    };
+    // 1. pads with processing: chain on the pad sum, then the pad's level/pan into its bus or output
+    for (auto pi : current->fxPads)
+    {
+        const auto& rp = current->pads[(size_t) pi];
+        auto& slots = mix->padSlot[(size_t) pi];
+        bool tail = false; for (size_t k = 0; k < rp.fx.size(); ++k) tail |= ! slots[k].asleep && slots[k].type != dsp::BlockType::None;
+        if (! padTouched[(size_t) pi] && ! tail) continue;   // silent and asleep: no work (the slot clocks are absolute)
+        float* L = padBufPtr (pi, 0); float* R = padBufPtr (pi, 1);
+        if (! padTouched[(size_t) pi]) { std::fill (L, L + n, 0.0f); std::fill (R, R + n, 0.0f); }
+        for (size_t k = 0; k < rp.fx.size(); ++k) dsp::process (slots[k], rp.fx[k].type, mix->padEff[(size_t) pi][k].data(), hostRate, L, R, n, sampleClock);
+        const auto& pg = padGain[(size_t) pi];
+        float* dL; float* dR;
+        if (rp.bus >= 0)
+        {
+            dL = busBufPtr (rp.bus, 0); dR = busBufPtr (rp.bus, 1);
+            if (! busTouched[(size_t) rp.bus]) { std::fill (dL, dL + n, 0.0f); std::fill (dR, dR + n, 0.0f); busTouched[(size_t) rp.bus] = true; }
+        }
+        else { dL = oL[rp.output]; dR = oR[rp.output]; }
+        addInto (dL, dR, L, R, pg.l0, pg.l1, pg.r0, pg.r1);
+        padTouched[(size_t) pi] = false;
+    }
+    // 2. buses: chain, then bus level/pan (mute/solo) into the bus output
+    for (int b = 0; b < kMaxBuses; ++b)
+    {
+        const auto& rb = current->buses[(size_t) b];
+        if (! rb.used) { busTouched[(size_t) b] = false; continue; }
+        auto& slots = mix->busSlot[(size_t) b];
+        bool tail = false; for (size_t k = 0; k < rb.fx.size(); ++k) tail |= ! slots[k].asleep && slots[k].type != dsp::BlockType::None;
+        const float lvl = (busOvHas[(size_t) b] & 1) ? busOvLevel[(size_t) b] : rb.levelDb, pan = juce::jlimit (-1.0f, 1.0f, (busOvHas[(size_t) b] & 2) ? busOvPan[(size_t) b] : rb.pan);
+        const float g = (rb.mute || (current->anySoloBus && ! rb.solo)) ? 0.0f : dbToGain (lvl);
+        const double th = (pan + 1.0) * quarterPi;
+        const float tl = g * (float) (std::cos (th) * 1.4142135623730951), tr = g * (float) (std::sin (th) * 1.4142135623730951);
+        auto& bg = busGain[(size_t) b];
+        const float l0 = busGainInit[(size_t) b] ? busLastL[(size_t) b] : tl, r0 = busGainInit[(size_t) b] ? busLastR[(size_t) b] : tr;
+        busGainInit[(size_t) b] = true;
+        bg.l0 = l0; bg.r0 = r0; bg.l1 = tl; bg.r1 = tr; busLastL[(size_t) b] = tl; busLastR[(size_t) b] = tr;
+        if (! busTouched[(size_t) b] && ! tail) continue;
+        float* L = busBufPtr (b, 0); float* R = busBufPtr (b, 1);
+        if (! busTouched[(size_t) b]) { std::fill (L, L + n, 0.0f); std::fill (R, R + n, 0.0f); }
+        for (size_t k = 0; k < rb.fx.size(); ++k) dsp::process (slots[k], rb.fx[k].type, mix->busEff[(size_t) b][k].data(), hostRate, L, R, n, sampleClock);
+        addInto (oL[rb.output], oR[rb.output], L, R, l0, tl, r0, tr);
+        busTouched[(size_t) b] = false;
+    }
+    // 3. master chain on the main output
+    if (! current->masterFx.empty() && oL[0] != nullptr)
+        for (size_t k = 0; k < current->masterFx.size(); ++k) dsp::process (mix->masterSlot[k], current->masterFx[k].type, mix->masterEff[k].data(), hostRate, oL[0], oR[0], n, sampleClock);
+}
+
+void Engine::processPiece (float* const* outsL, float* const* outsR, int n, const juce::MidiBuffer& midi, const Transport& t, int eventFrom, int eventTo)
+{
     rt::ScopedRealtime rtScope;
     oL = outsL; oR = outsR;
     for (int o = 0; o < kNumOutputs; ++o)
@@ -900,6 +1147,7 @@ void Engine::process (float* const* outsL, float* const* outsR, int n, const juc
     ++blockCounter;
     takePendingSnapshot();
     handleTransport (t, n);
+    applyMacros();
     computePadGains (n);
     applyBudget (n);
     int cursor = 0;
@@ -931,6 +1179,8 @@ void Engine::process (float* const* outsL, float* const* outsR, int n, const juc
         handleMidi (meta.getMessage(), blockStartPos + at, blockPosValid);
     }
     renderRange (cursor, n, n);
+    finishMix (n);
+    sampleClock += (std::uint64_t) n;
     removeFinished (trackers); removeFinished (overflow);
     float pk = 0;
     for (int o = 0; o < kNumOutputs; ++o) if (outsL[o] != nullptr) pk = std::max (pk, std::max (std::abs (outsL[o][n - 1]), std::abs (outsR[o][n - 1])));
@@ -945,6 +1195,7 @@ void Engine::processBypassed (float* const* outsL, float* const* outsR, int n)
     bool any = false; for (auto& v : voices) any |= v.on;
     if (any || ! trackers.order.empty()) st.bypassFades.fetch_add (1, std::memory_order_relaxed);
     hardClear();   // output is silent, so no audible cut; nothing old resumes after bypass
+    clearProcessingState();
     havePrev = false; lastOutPeak = 0;
 }
 } // namespace sd
