@@ -28,6 +28,11 @@ struct SampleRef
     juce::int64 frames = 0;
     double rate = 0;
     int channels = 0;
+    // v0.1.2 (GPT-V011-02): the reference was saved before its audio identity was established (load still running or
+    // failed). A file found for it later is played but stays "identity not verified" until the user accepts it;
+    // its digest is never recorded silently. The plugin sets it on every digest-less reference when it saves a kit or
+    // the host state (Processor::markUnverified); serialised as "identity": "pending".
+    bool identityPending = false;
 };
 
 struct Layer

@@ -20,6 +20,7 @@ namespace sd
 // anti-aliasing is incomplete (docs/SRC.md, GPT-M1-12). Voices above it are counted (EngineStats::highRatioVoices).
 constexpr double kValidatedMaxRatio = 4.0;
 #define SD_ENGINE_V011 1   // lets regression tests compile against v0.1.0 too (they demonstrate the defects there)
+#define SD_ENGINE_V012 1
 
 struct RtLayer
 {
@@ -107,7 +108,8 @@ struct EngineStats
         stalePublishDropped { 0 },      // GPT-M1-05: snapshot with an older revision than one already published
         highRatioVoices { 0 },          // GPT-M1-12: voices started with a read ratio above the validated range (4)
         discardedOutputVoices { 0 },    // GPT-M1-09: voices started on a disabled output (rendered silently)
-        resetsCuttingAudio { 0 };       // GPT-M1-07: host resets that cut audio above -60 dBFS (lastOutPeak > 0.001)
+        resetsCuttingAudio { 0 },       // GPT-M1-07: host resets that cut audio above -60 dBFS (lastOutPeak > 0.001)
+        diagDropped { 0 };              // GPT-V011-04: transport diagnostic events dropped because the FIFO was full
 };
 
 // Bounded transport diagnostics (GPT-M1-08): what the host reported around discontinuities, loop boundaries and

@@ -140,7 +140,7 @@ void Engine::lifecycleReset()
 
 void Engine::diag (TransportEvent::Kind k, const Transport& t, int n, juce::int64 expected)
 {
-    if (diagFifo.getFreeSpace() < 1) return;   // bounded: drop when the reader falls behind
+    if (diagFifo.getFreeSpace() < 1) { st.diagDropped.fetch_add (1, std::memory_order_relaxed); return; }   // bounded: drop and count
     TransportEvent e;
     e.kind = (std::uint8_t) k; e.n = n; e.block = blockCounter; e.pos = t.timeInSamples; e.expected = expected;
     e.flags = (std::uint8_t) ((t.playing ? 1 : 0) | (t.looping ? 2 : 0) | (t.hasPpq ? 4 : 0) | (t.hasLoop ? 8 : 0) | (t.hasPosition ? 16 : 0));

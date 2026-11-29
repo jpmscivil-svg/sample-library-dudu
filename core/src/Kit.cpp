@@ -62,6 +62,7 @@ var sampleToVar (const SampleRef& s, const juce::File& kitDir)
     if (rel.isNotEmpty()) o->setProperty ("rel", rel);
     o->setProperty ("fileHash", s.fileHash);
     o->setProperty ("pcm", s.pcmDigest);
+    if (s.identityPending && s.pcmDigest.isEmpty()) o->setProperty ("identity", "pending");   // GPT-V011-02: no verified identity
     o->setProperty ("frames", s.frames);
     o->setProperty ("rate", s.rate);
     o->setProperty ("channels", s.channels);
@@ -72,6 +73,7 @@ SampleRef sampleFromVar (const var& v)
 {
     Reader r (v); SampleRef s;
     s.absPath = r.str ("path"); s.relPath = r.str ("rel"); s.fileHash = r.str ("fileHash"); s.pcmDigest = r.str ("pcm");
+    s.identityPending = s.pcmDigest.isEmpty() && r.str ("identity") == "pending";
     s.frames = r.int64 ("frames", 0); s.rate = r.num ("rate", 0); s.channels = r.integer ("channels", 0);
     return s;
 }
