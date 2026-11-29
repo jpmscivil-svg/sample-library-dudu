@@ -17,7 +17,7 @@ class SincBank
 public:
     static constexpr int kPhases = 256;
     static constexpr int kBands = 17;
-    static constexpr double kStopDb = 80.0;
+    static constexpr double kStopDb = 90.0;
     static constexpr int kMaxTaps = 192;
 
     struct Band { double rMin, rMax, passEdge, stopEdge, beta; int taps; std::vector<float> table; };   // (kPhases+1) rows × taps
