@@ -46,7 +46,42 @@ template <typename E> E enumFrom (const String& s, std::initializer_list<const c
     return def;
 }
 const std::initializer_list<const char*> kPlayModes { "oneShot", "gate" };
-const std::initializer_list<const char*> kLayerModes { "velocity", "roundRobin", "random" };
+const std::initializer_list<const char*> kLayerModes { "velocity", "roundRobin", "random", "stack", "probability" };
+const std::initializer_list<const char*> kFilterTypes { "off", "lp", "hp" };
+
+var slotsToVar (const std::vector<Slot>& slots)
+{
+    juce::Array<var> a;
+    for (auto& sl : slots)
+    {
+        auto* o = new juce::DynamicObject();
+        o->setProperty ("type", sl.type); o->setProperty ("enabled", sl.enabled);
+        auto* pr = new juce::DynamicObject();
+        for (auto& nv : sl.params) pr->setProperty (nv.name, nv.value);
+        o->setProperty ("params", var (pr));
+        putExtra (*o, sl.extra);
+        a.add (var (o));
+    }
+    return a;
+}
+std::vector<Slot> slotsFromVar (const var& v, LoadReport& report, const String& where)
+{
+    std::vector<Slot> out;
+    if (auto* arr = v.getArray())
+        for (auto& sv : *arr)
+        {
+            if ((int) out.size() >= kMaxSlots) { report.padErrors.add (where + ": more than " + String (kMaxSlots) + " processing slots – extra ignored"); break; }
+            Reader r (sv); Slot sl;
+            sl.type = r.str ("type"); sl.enabled = r.boolean ("enabled", true);
+            if (auto* po = r.get ("params").getDynamicObject())
+                for (auto& nv : po->getProperties())
+                    if (nv.value.isDouble() || nv.value.isInt() || nv.value.isInt64() || nv.value.isBool()) sl.params.set (nv.name, (double) nv.value);
+            sl.extra = r.extra();
+            if (sl.type.isEmpty()) { report.padErrors.add (where + ": processing slot without type ignored"); continue; }
+            out.push_back (std::move (sl));
+        }
+    return out;
+}
 const std::initializer_list<const char*> kRandomModes { "reproducible", "reproducibleNoRepeat", "free" };
 
 var sampleToVar (const SampleRef& s, const juce::File& kitDir)
@@ -122,6 +157,20 @@ var kitToVar (const Kit& kit, const juce::File& kitDir)
         env->setProperty ("sustain", p.env.sustain); env->setProperty ("releaseMs", p.env.releaseMs);
         o->setProperty ("env", var (env));
         o->setProperty ("chokeGroup", p.chokeGroup); o->setProperty ("polyLimit", p.polyLimit); o->setProperty ("output", p.output);
+        o->setProperty ("bus", p.bus);
+        if (p.filter.type != FilterType::Off || p.filter.cutoffHz != 20000.0 || p.filter.resonance != 0.0)
+        {
+            auto* fo = new juce::DynamicObject();
+            fo->setProperty ("type", enumName (p.filter.type, kFilterTypes)); fo->setProperty ("cutoffHz", p.filter.cutoffHz); fo->setProperty ("resonance", p.filter.resonance);
+            o->setProperty ("filter", var (fo));
+        }
+        if (p.pitchEnv.amountSemis != 0.0)
+        {
+            auto* po = new juce::DynamicObject();
+            po->setProperty ("amountSemis", p.pitchEnv.amountSemis); po->setProperty ("attackMs", p.pitchEnv.attackMs); po->setProperty ("decayMs", p.pitchEnv.decayMs);
+            o->setProperty ("pitchEnv", var (po));
+        }
+        if (! p.fx.empty()) o->setProperty ("fx", slotsToVar (p.fx));
         o->setProperty ("mute", p.mute); o->setProperty ("solo", p.solo);
         juce::Array<var> notes;
         for (auto& n : p.notes) { auto* no = new juce::DynamicObject(); no->setProperty ("note", n.note); no->setProperty ("channel", n.channel); notes.add (var (no)); }
@@ -135,6 +184,8 @@ var kitToVar (const Kit& kit, const juce::File& kitDir)
             lo->setProperty ("fadeInMs", l.fadeInMs); lo->setProperty ("fadeOutMs", l.fadeOutMs); lo->setProperty ("reverse", l.reverse);
             lo->setProperty ("gainDb", l.gainDb); lo->setProperty ("tuneSemis", l.tuneSemis);
             lo->setProperty ("velLo", l.velLo); lo->setProperty ("velHi", l.velHi);
+            if (l.velFadeLo != 0 || l.velFadeHi != 0) { lo->setProperty ("velFadeLo", l.velFadeLo); lo->setProperty ("velFadeHi", l.velFadeHi); }
+            if (l.probability != 1.0) lo->setProperty ("probability", l.probability);
             putExtra (*lo, l.extra);
             layers.add (var (lo));
         }
@@ -143,6 +194,35 @@ var kitToVar (const Kit& kit, const juce::File& kitDir)
         pads.add (var (o));
     }
     root->setProperty ("pads", pads);
+    juce::Array<var> buses;
+    for (int b = 0; b < kMaxBuses; ++b)
+    {
+        const auto& bu = kit.buses[(size_t) b];
+        if (! bu.used) continue;
+        auto* o = new juce::DynamicObject();
+        o->setProperty ("index", b); o->setProperty ("name", bu.name); o->setProperty ("colour", String::toHexString ((juce::int64) bu.colour));
+        o->setProperty ("output", bu.output); o->setProperty ("levelDb", bu.levelDb); o->setProperty ("pan", bu.pan);
+        o->setProperty ("mute", bu.mute); o->setProperty ("solo", bu.solo);
+        if (! bu.fx.empty()) o->setProperty ("fx", slotsToVar (bu.fx));
+        putExtra (*o, bu.extra);
+        buses.add (var (o));
+    }
+    if (! buses.isEmpty()) root->setProperty ("buses", buses);
+    if (! kit.masterFx.empty()) root->setProperty ("masterFx", slotsToVar (kit.masterFx));
+    juce::Array<var> macros;
+    for (int m = 0; m < kNumMacros; ++m)
+    {
+        const auto& mc = kit.macros[(size_t) m];
+        if (mc.name.isEmpty() && mc.targets.empty()) continue;
+        auto* o = new juce::DynamicObject();
+        o->setProperty ("index", m); o->setProperty ("name", mc.name);
+        juce::Array<var> ts;
+        for (auto& t : mc.targets) { auto* to = new juce::DynamicObject(); to->setProperty ("path", t.path); to->setProperty ("min", t.min); to->setProperty ("max", t.max); ts.add (var (to)); }
+        o->setProperty ("targets", ts);
+        macros.add (var (o));
+    }
+    if (! macros.isEmpty()) root->setProperty ("macros", macros);
+    if (kit.highQualityRender) root->setProperty ("highQualityRender", true);
     if (! kit.library.isVoid()) root->setProperty ("library", kit.library);
     putExtra (*root, kit.unknown);
     return var (root);
@@ -182,6 +262,17 @@ juce::var migrateToCurrent (const juce::var& v, LoadReport& report)
         n->setProperty ("pads", pads);
         cur = var (n); ver = 1;
     }
+    if (ver == 1)
+    {   // v1 -> v2: every v2 field is optional with a "no effect" default; only the version changes (fixture:
+        // tests/data/fixtures/kit_v1.json -> kit_v1_migrated.json)
+        if (cur.getDynamicObject() != nullptr)
+        {
+            auto* n = cur.getDynamicObject()->clone().release();
+            n->setProperty ("schemaVersion", 2);
+            cur = var (n);
+        }
+        ver = 2;
+    }
     if (ver > kSchemaVersion)
     {
         report.readOnlyNewerSchema = true;   // loaded best-effort; the UI must not overwrite the file
@@ -205,6 +296,35 @@ Kit kitFromVar (const juce::var& in, LoadReport& report)
     kit.quality = r.str ("quality", "high") == "draft" ? Quality::Draft : Quality::High;
     kit.rrResetNote = juce::jlimit (-1, 127, r.integer ("rrResetNote", -1));
     kit.library = r.get ("library");
+    kit.highQualityRender = r.boolean ("highQualityRender", false);
+    if (auto* ba = r.get ("buses").getArray())
+        for (auto& bv : *ba)
+        {
+            Reader br (bv);
+            const int b = br.integer ("index", -1);
+            if (b < 0 || b >= kMaxBuses) { report.padErrors.add ("bus entry with invalid index " + String (b) + " skipped"); continue; }
+            auto& bu = kit.buses[(size_t) b];
+            if (bu.used) { report.padErrors.add ("bus " + String (b + 1) + ": duplicate entry ignored"); continue; }
+            bu.used = true; bu.name = br.str ("name", "Bus " + String (b + 1));
+            bu.colour = (juce::uint32) br.str ("colour", "ff5d8fd6").getHexValue64();
+            bu.output = juce::jlimit (0, kNumAux, br.integer ("output", 0));
+            bu.levelDb = juce::jlimit (-96.0, 12.0, br.num ("levelDb", 0)); bu.pan = juce::jlimit (-1.0, 1.0, br.num ("pan", 0));
+            bu.mute = br.boolean ("mute", false); bu.solo = br.boolean ("solo", false);
+            bu.fx = slotsFromVar (br.get ("fx"), report, "bus " + String (b + 1));
+            bu.extra = br.extra();
+        }
+    kit.masterFx = slotsFromVar (r.get ("masterFx"), report, "master");
+    if (auto* ma = r.get ("macros").getArray())
+        for (auto& mv : *ma)
+        {
+            Reader mr (mv);
+            const int m = mr.integer ("index", -1);
+            if (m < 0 || m >= kNumMacros) { report.padErrors.add ("macro entry with invalid index " + String (m) + " skipped"); continue; }
+            auto& mc = kit.macros[(size_t) m];
+            mc.name = mr.str ("name");
+            if (auto* ta = mr.get ("targets").getArray())
+                for (auto& tv : *ta) mc.targets.push_back ({ tv.getProperty ("path", "").toString(), (double) tv.getProperty ("min", 0.0), (double) tv.getProperty ("max", 1.0) });
+        }
     auto padsVar = r.get ("pads");
     kit.unknown = r.extra();
     if (auto* arr = padsVar.getArray())
@@ -232,6 +352,12 @@ Kit kitFromVar (const juce::var& in, LoadReport& report)
             p.chokeGroup = juce::jlimit (0, 16, pr.integer ("chokeGroup", 0));
             p.polyLimit = juce::jlimit (1, 16, pr.integer ("polyLimit", 4));
             p.output = juce::jlimit (0, kNumAux, pr.integer ("output", 0));
+            p.bus = juce::jlimit (-1, kMaxBuses - 1, pr.integer ("bus", -1));
+            { Reader fr (pr.get ("filter")); p.filter.type = enumFrom (fr.str ("type", "off"), kFilterTypes, FilterType::Off);
+              p.filter.cutoffHz = juce::jlimit (20.0, 20000.0, fr.num ("cutoffHz", 20000.0)); p.filter.resonance = juce::jlimit (0.0, 1.0, fr.num ("resonance", 0.0)); }
+            { Reader er2 (pr.get ("pitchEnv")); p.pitchEnv.amountSemis = juce::jlimit (-48.0, 48.0, er2.num ("amountSemis", 0.0));
+              p.pitchEnv.attackMs = juce::jlimit (0.0, 10000.0, er2.num ("attackMs", 0.0)); p.pitchEnv.decayMs = juce::jlimit (0.0, 30000.0, er2.num ("decayMs", 0.0)); }
+            p.fx = slotsFromVar (pr.get ("fx"), report, "pad " + String (idx + 1));
             p.mute = pr.boolean ("mute", false); p.solo = pr.boolean ("solo", false);
             if (auto* na = pr.get ("notes").getArray())
                 for (auto& nv : *na)
@@ -256,6 +382,8 @@ Kit kitFromVar (const juce::var& in, LoadReport& report)
                     l.reverse = lr.boolean ("reverse", false);
                     l.gainDb = juce::jlimit (-96.0, 24.0, lr.num ("gainDb", 0)); l.tuneSemis = juce::jlimit (-48.0, 48.0, lr.num ("tuneSemis", 0));
                     l.velLo = juce::jlimit (1, 127, lr.integer ("velLo", 1)); l.velHi = juce::jlimit (l.velLo, 127, lr.integer ("velHi", 127));
+                    l.velFadeLo = juce::jlimit (0, 126, lr.integer ("velFadeLo", 0)); l.velFadeHi = juce::jlimit (0, 126, lr.integer ("velFadeHi", 0));
+                    l.probability = juce::jlimit (0.0, 1.0, lr.num ("probability", 1.0));
                     l.extra = lr.extra();
                     p.layers.push_back (l);
                 }
@@ -285,7 +413,13 @@ juce::String routingManifest (const Kit& kit, const juce::String& instanceId)
     std::array<bool, kNumOutputs> used {};
     std::array<String, kNumOutputs> firstName;
     for (auto& p : kit.pads)
-        if (p.used && p.output > 0 && ! used[(size_t) p.output]) { used[(size_t) p.output] = true; firstName[(size_t) p.output] = p.name; }
+    {
+        if (! p.used) continue;
+        // v2: a pad routed into a bus feeds the bus's output; the output is named after the bus
+        const bool viaBus = p.bus >= 0 && p.bus < kMaxBuses && kit.buses[(size_t) p.bus].used;
+        const int o = viaBus ? kit.buses[(size_t) p.bus].output : p.output;
+        if (o > 0 && ! used[(size_t) o]) { used[(size_t) o] = true; firstName[(size_t) o] = viaBus ? kit.buses[(size_t) p.bus].name : p.name; }
+    }
     String m = "DUDU-ROUTING-V1{\"instance\":\"" + instanceId + "\",\"outs\":[";
     bool first = true;
     for (int o = 1; o < kNumOutputs; ++o)

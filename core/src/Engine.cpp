@@ -77,6 +77,7 @@ std::unique_ptr<KitSnapshot> buildSnapshot (const Kit& kit, const std::vector<st
             rl.reverse = l.reverse; rl.gain = dbToGain (l.gainDb);
             rl.baseTuneSemis = l.tuneSemis + p.tuneCents / 100.0;
             rl.velLo = l.velLo; rl.velHi = l.velHi;
+            rl.velFadeLo = l.velFadeLo; rl.velFadeHi = l.velFadeHi; rl.probability = l.probability;
             r.layers.push_back (std::move (rl));
         }
         for (auto& n : p.notes)
@@ -310,8 +311,14 @@ Engine::Voice* Engine::allocVoice (int pad)
 int Engine::chooseLayers (int pad, const RtPad& p, int vel, juce::int64 projectSample, bool posValid, int* out)
 {
     int cand[kMaxLayers]; int n = 0;
+    if (p.layerMode == LayerMode::Stack)
+    {   // v2: every layer plays, velocity ranges ignored
+        for (int i = 0; i < (int) p.layers.size() && i < kMaxLayers; ++i) out[n++] = i;
+        return n;
+    }
     for (int i = 0; i < (int) p.layers.size() && n < kMaxLayers; ++i)
-        if (vel >= p.layers[(size_t) i].velLo && vel <= p.layers[(size_t) i].velHi) cand[n++] = i;
+        if (vel >= p.layers[(size_t) i].velLo && vel <= p.layers[(size_t) i].velHi
+            && (p.layerMode != LayerMode::Probability || p.layers[(size_t) i].probability > 0.0)) cand[n++] = i;
     if (n == 0) return 0;
     if (p.layerMode == LayerMode::Velocity || n == 1) { for (int i = 0; i < n; ++i) out[i] = cand[i]; if (n == 1) lastChoice[(size_t) pad] = cand[0]; return n; }
     int choice = 0;
@@ -330,9 +337,19 @@ int Engine::chooseLayers (int pad, const RtPad& p, int vel, juce::int64 projectS
             h = selectionHash (msKeyFromSamples (projectSample, hostRate), pad, cand[0], ordinal);
         }
         else { freeRng ^= freeRng << 13; freeRng ^= freeRng >> 7; freeRng ^= freeRng << 17; h = mix64 (freeRng); }
-        choice = (int) (h % (std::uint64_t) n);
-        if (p.randomMode == RandomMode::ReproducibleNoRepeat && n > 1 && cand[choice] == lastChoice[(size_t) pad])
-            choice = (choice + 1 + (int) ((h >> 32) % (std::uint64_t) (n - 1))) % n;
+        if (p.layerMode == LayerMode::Probability)
+        {   // v2: weighted choice; the same reproducible / free sources as Random (no-repeat does not apply)
+            double sum = 0; for (int i = 0; i < n; ++i) sum += p.layers[(size_t) cand[i]].probability;
+            const double u = (double) (h >> 11) * (1.0 / 9007199254740992.0) * sum;
+            double acc = 0; choice = n - 1;
+            for (int i = 0; i < n; ++i) { acc += p.layers[(size_t) cand[i]].probability; if (u < acc) { choice = i; break; } }
+        }
+        else
+        {
+            choice = (int) (h % (std::uint64_t) n);
+            if (p.randomMode == RandomMode::ReproducibleNoRepeat && n > 1 && cand[choice] == lastChoice[(size_t) pad])
+                choice = (choice + 1 + (int) ((h >> 32) % (std::uint64_t) (n - 1))) % n;
+        }
     }
     out[0] = cand[choice]; lastChoice[(size_t) pad] = cand[choice];
     return 1;
@@ -384,7 +401,13 @@ void Engine::startPadHit (int pad, int note, int channel, int vel, juce::int64 p
         v->on = true; v->snap = current; ++current->rtRefs;
         v->data = l.data.get(); v->layer = &l; v->pad = pad; v->note = note; v->channel = channel; v->output = p.output;
         v->age = age;
-        v->velGain = velGain * l.gain;
+        float xf = 1.0f;   // v2 velocity crossfade (Velocity mode): linear ramps inside the range edges
+        if (p.layerMode == LayerMode::Velocity)
+        {
+            if (l.velFadeLo > 0) xf *= juce::jlimit (0.0f, 1.0f, (float) (vel - l.velLo + 1) / (float) (l.velFadeLo + 1));
+            if (l.velFadeHi > 0) xf *= juce::jlimit (0.0f, 1.0f, (float) (l.velHi - vel + 1) / (float) (l.velFadeHi + 1));
+        }
+        v->velGain = velGain * l.gain * xf;
         const double inc = (l.data->rate / hostRate) * std::pow (2.0, l.baseTuneSemis / 12.0);
         v->baseInc = l.reverse ? -inc : inc;
         v->pos = l.reverse ? (double) (l.end - 1) : (double) l.start;

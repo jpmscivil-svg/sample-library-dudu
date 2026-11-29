@@ -31,6 +31,8 @@ struct RtLayer
     float gain = 1;
     double baseTuneSemis = 0;                 // layer tune + pad cents
     int velLo = 1, velHi = 127;
+    int velFadeLo = 0, velFadeHi = 0;         // v2 velocity crossfade widths
+    double probability = 1.0;                 // v2 Probability-mode weight
 };
 
 struct RtPad

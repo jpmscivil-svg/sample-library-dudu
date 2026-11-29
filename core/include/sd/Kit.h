@@ -13,10 +13,18 @@ constexpr int kMaxLayers = 32;     // architectural
 constexpr int kV1Layers = 16;      // v1 UI limit
 constexpr int kNumAux = 16;
 constexpr int kNumOutputs = 1 + kNumAux;   // main + 16 aux (stereo each)
-constexpr int kSchemaVersion = 1;
+constexpr int kSchemaVersion = 2;   // v2 (beta programme): buses, processing slots, macros, filter, pitch envelope,
+                                      // velocity crossfades, probability/stack layer modes. v1 documents migrate unchanged.
+constexpr int kMaxBuses = 8;          // architectural [P]
+constexpr int kV1Buses = 4;           // v1 limit (+ master)
+constexpr int kNumMacros = 8;         // 13 §6
+constexpr int kMaxSlots = 8;          // processing slots per chain
 
 enum class PlayMode { OneShot = 0, Gate = 1 };
-enum class LayerMode { Velocity = 0, RoundRobin = 1, Random = 2 };            // Stack / crossfade / probability: later milestones
+enum class LayerMode { Velocity = 0, RoundRobin = 1, Random = 2, Stack = 3, Probability = 4 };
+// Velocity: every layer whose range contains the velocity plays, with an optional linear crossfade over velFadeLo/Hi
+// velocity steps at the range edges. Stack: all layers play, velocity ranges ignored. Round robin / Random: one layer of
+// those in range. Probability: one layer of those in range, chosen with weights `probability` (reproducible hash).
 enum class RandomMode { Reproducible = 0, ReproducibleNoRepeat = 1, Free = 2 };
 enum class Quality { Draft = 0, High = 1 };
 
@@ -43,8 +51,42 @@ struct Layer
     bool reverse = false;
     double gainDb = 0, tuneSemis = 0;
     int velLo = 1, velHi = 127;
+    int velFadeLo = 0, velFadeHi = 0;   // v2: crossfade width (velocity steps) inside the range at the low / high edge
+    double probability = 1.0;           // v2: weight in Probability mode (0 = never)
     juce::var extra;                    // unknown fields, preserved
 };
+
+// v2 processing slot (13 §4.7). type: "eq3", "comp", "transient", "sat", "clip", "limiter" (bus/master only) – unknown
+// types are kept and skipped (forward compatibility). params: object of named numbers; missing = block default.
+struct Slot
+{
+    juce::String type;
+    bool enabled = true;
+    juce::NamedValueSet params;
+    juce::var extra;
+};
+
+enum class FilterType { Off = 0, LowPass = 1, HighPass = 2 };
+struct VoiceFilter { FilterType type = FilterType::Off; double cutoffHz = 20000.0, resonance = 0.0; };   // per voice, 12 dB/oct SVF
+struct PitchEnvelope { double amountSemis = 0.0, attackMs = 0.0, decayMs = 0.0; };                      // AD on pitch [V1-should]
+
+struct Bus
+{
+    bool used = false;
+    juce::String name;
+    juce::uint32 colour = 0xff5d8fd6;
+    int output = 0;            // 0 main, 1..16 aux
+    double levelDb = 0, pan = 0;
+    bool mute = false, solo = false;
+    std::vector<Slot> fx;
+    juce::var extra;
+};
+
+// Macro: one host parameter (0..1) driving any number of targets, each mapped linearly to [min, max].
+// target paths: "pad.<i>.level|pan|tune|cutoff|res", "pad.<i>.fx.<slot>.<param>", "bus.<b>.level|pan",
+// "bus.<b>.fx.<slot>.<param>", "master.fx.<slot>.<param>". Unknown paths are kept and ignored.
+struct MacroTarget { juce::String path; double min = 0, max = 1; };
+struct Macro { juce::String name; std::vector<MacroTarget> targets; };
 
 struct Envelope
 {
@@ -66,7 +108,11 @@ struct Pad
     Envelope env;
     int chokeGroup = 0;        // 0 none, 1..16
     int polyLimit = 4;         // voices per pad
-    int output = 0;            // 0 main, 1..16 aux
+    int output = 0;            // 0 main, 1..16 aux (used when bus < 0)
+    int bus = -1;              // v2: -1 = direct to `output`; 0..7 = into that bus
+    VoiceFilter filter;        // v2
+    PitchEnvelope pitchEnv;    // v2
+    std::vector<Slot> fx;      // v2: chain on the pad's voice sum
     std::vector<NoteMap> notes;
     bool mute = false, solo = false;
     juce::var extra;
@@ -82,6 +128,10 @@ struct Kit
     int maxVoices = 64;
     Quality quality = Quality::High;
     int rrResetNote = -1;      // -1 none
+    std::array<Bus, kMaxBuses> buses;      // v2
+    std::vector<Slot> masterFx;            // v2: on the main output
+    std::array<Macro, kNumMacros> macros;  // v2
+    bool highQualityRender = false;        // v2 (13 §4.6): opt-in, off by default
     juce::var library;         // namespace owned by Sample Library Dudu – preserved untouched
     juce::var unknown;         // unknown top-level fields – preserved
     static Kit makeDefault();  // 32 pads mapped GM-style from note 36
