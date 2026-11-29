@@ -16,6 +16,11 @@
 namespace sd
 {
 // ------------------------------------------------------------------------------------------------ snapshot
+// High-quality SRC is validated for read ratios (source rate / host rate x pitch) up to this value; above it the
+// anti-aliasing is incomplete (docs/SRC.md, GPT-M1-12). Voices above it are counted (EngineStats::highRatioVoices).
+constexpr double kValidatedMaxRatio = 4.0;
+#define SD_ENGINE_V011 1   // lets regression tests compile against v0.1.0 too (they demonstrate the defects there)
+
 struct RtLayer
 {
     std::shared_ptr<const SampleData> data;   // null = missing/unloadable sample (silent, reported by the loader)
@@ -43,7 +48,8 @@ struct NoteTarget { std::int16_t pad; std::int8_t channel; };   // channel 0 = a
 
 struct KitSnapshot
 {
-    std::uint64_t generation = 0;
+    std::uint64_t generation = 0;              // set by Engine::publish (hand-over order)
+    std::uint64_t revision = 0;                // authoritative kit revision from the owner; 0 = unversioned (GPT-M1-05)
     std::array<RtPad, kMaxPads> pads;
     std::array<std::vector<NoteTarget>, 128> byNote;
     Quality quality = Quality::High;
@@ -95,7 +101,25 @@ struct EngineStats
     std::atomic<std::int64_t> noteOns { 0 }, voicesStarted { 0 }, steals { 0 }, chokes { 0 }, poolFull { 0 },
         trackersStarted { 0 }, shortened { 0 }, overflowed { 0 }, hardCuts { 0 }, maxActiveTrackers { 0 },
         seeks { 0 }, loopWraps { 0 }, starts { 0 }, stops { 0 }, staleFades { 0 }, lifecycleClears { 0 }, bypassFades { 0 },
-        missingSampleHits { 0 }, snapshotsTaken { 0 }, snapshotsRetired { 0 }, snapshotDeferred { 0 }, rrResets { 0 };
+        missingSampleHits { 0 }, snapshotsTaken { 0 }, snapshotsRetired { 0 }, snapshotDeferred { 0 }, rrResets { 0 },
+        // v0.1.1: transitions the host signalled with a reset (flush) instead of a position jump (GPT-M1-07/08)
+        loopWrapsViaReset { 0 }, seeksViaReset { 0 }, startsViaReset { 0 },
+        stalePublishDropped { 0 },      // GPT-M1-05: snapshot with an older revision than one already published
+        highRatioVoices { 0 },          // GPT-M1-12: voices started with a read ratio above the validated range (4)
+        discardedOutputVoices { 0 };    // GPT-M1-09: voices started on a disabled output (rendered silently)
+};
+
+// Bounded transport diagnostics (GPT-M1-08): what the host reported around discontinuities, loop boundaries and
+// resets. Written by the audio thread into a lock-free FIFO only while enabled; read by a non-audio thread.
+struct TransportEvent
+{
+    enum Kind : std::uint8_t { Start = 1, Stop, Seek, Wrap, FirstAfterReset, NearLoopEnd, Reset, LoopFlagChange,
+                               WrapViaReset, SeekViaReset, StartViaReset, Stale };
+    std::uint8_t kind = 0, flags = 0;      // flags: 1 playing, 2 looping, 4 hasPpq, 8 hasLoop, 16 hasPosition
+    int n = 0;
+    std::uint64_t block = 0;               // engine callback counter
+    juce::int64 pos = 0, expected = 0;
+    double ppq = 0, loopStart = 0, loopEnd = 0, bpm = 0;
 };
 
 struct ListenEvent { std::uint8_t note, channel, velocity; std::uint8_t isOn; };
@@ -121,7 +145,9 @@ public:
     void prepare (double hostRate, int maxBlock);   // audio must not be running (host contract)
     void releaseResources();
     void setParams (const EngineParamPtrs& p) { params = p; }
-    void publish (std::unique_ptr<KitSnapshot> s);  // wait-free for audio; replaces an untaken pending snapshot; any non-audio thread
+    // Wait-free for audio; replaces an untaken pending snapshot; any non-audio thread. A snapshot whose revision is older
+    // than one already published is dropped and false returned (GPT-M1-05).
+    bool publish (std::unique_ptr<KitSnapshot> s);
     void collectGarbage();                          // frees retired snapshots; any non-audio thread (serialised by a mutex)
     void setListening (bool on) { listening.store (on, std::memory_order_relaxed); }
     int readListen (ListenEvent* dest, int max);
@@ -133,13 +159,20 @@ public:
     std::uint64_t padActivity (int pad) const { return pad >= 0 && pad < kMaxPads ? padHits[(size_t) pad].load (std::memory_order_relaxed) : 0; }
 
     // ---- audio thread
-    // outs: kNumOutputs stereo pairs; outs[o][0/1]. Disabled buses must point at the main pair. Buffers are cleared here.
+    // outs: kNumOutputs stereo pairs; outs[o][0/1]. A disabled output is nullptr: its voices play silently (discarded,
+    // never mixed into another output – GPT-M1-09). outsL[0]/outsR[0] must be valid. Buffers are cleared here.
     // Only MIDI events with sample positions in [eventFrom, eventTo) are used, shifted by -eventFrom (lets a caller split
     // one host block into sub-blocks without copying the MidiBuffer). Defaults: every event of the block.
     void process (float* const* outsL, float* const* outsR, int numSamples, const juce::MidiBuffer& midi, const Transport& t,
                   int eventFrom = 0, int eventTo = std::numeric_limits<int>::max());
     void processBypassed (float* const* outsL, float* const* outsR, int numSamples);   // fade + silence
-    void lifecycleReset();                          // reset(): clear voices, trackers, selection (audio thread or stopped)
+    // Host reset (VST3 setProcessing(false) -> JUCE reset()): the host asks for processing state to be discarded, so
+    // voices and trackers are cleared, never carried into the next audio (GPT-M1-07). Audio thread or audio stopped.
+    void lifecycleReset();
+
+    // ---- diagnostics (any non-audio thread)
+    void setTransportDiagnostics (bool on) { diagOn.store (on, std::memory_order_relaxed); }
+    int readTransportEvents (TransportEvent* dest, int max);
 
     // ---- test hooks
     void triggerForTest (int pad, int velocity, int sampleOffsetInNextBlock = 0);
@@ -160,7 +193,8 @@ private:
         // fade ramp (trackers)
         float ramp = 1, rampStep = 0; int rampLeft = 0;
         float lastAmp = 0;               // for "quietest" steals
-        bool primary = false;            // first voice of a hit (counts towards the pad's polyphony limit)
+        // all voices of one pad hit share `age` (the hit id); a hit counts towards the pad's polyphony limit while any
+        // of its voices is on (GPT-M1-03)
     };
     struct FadePool { std::vector<Voice> v; std::vector<int> order, freeList; };   // order = active, oldest first
 
@@ -180,7 +214,7 @@ private:
     void applyBudget (int n);
     void computePadGains (int n);
     void renderRange (int from, int to, int n);
-    template <int Q> void renderVoice (Voice& v, int from, int to, int n);
+    template <int Q, bool Stereo> void renderVoice (Voice& v, int from, int to, int n);
     void startEnvelope (Voice& v);
     void releaseEnvelope (Voice& v);
     void removeFinished (FadePool& fp);
@@ -200,6 +234,8 @@ private:
     juce::AbstractFifo retireFifo { 64 };
     std::array<KitSnapshot*, 64> retireSlots {};
     std::atomic<std::uint64_t> generationCounter { 0 };
+    std::mutex publishMutex;                               // non-audio threads: revision check + hand-over are one step
+    std::uint64_t lastRevision = 0;                        // guarded by publishMutex
     std::mutex reclaimMutex;                               // non-audio threads only: hosts may set state from a background thread
     bool pushRetired (KitSnapshot* s);
 
@@ -226,6 +262,15 @@ private:
     std::uint64_t freeRng = 0x9E3779B97F4A7C15ull;
     std::array<juce::int64, kMaxPads> ordSample {}; std::array<int, kMaxPads> ordCount {};
     bool transportPlayingThisBlock = false; juce::int64 blockStartPos = 0; bool blockPosValid = false;
+    // reset accounting: state before the last host reset, to classify the first block after it (GPT-M1-07/08)
+    bool resetSeen = false, preResetPlaying = false; juce::int64 preResetExpected = 0; bool prevLooping = false;
+    std::uint64_t blockCounter = 0;
+
+    // transport diagnostics
+    std::atomic<bool> diagOn { false };
+    juce::AbstractFifo diagFifo { 1024 };
+    std::array<TransportEvent, 1024> diagBuf {};
+    void diag (TransportEvent::Kind k, const Transport& t, int n, juce::int64 expected);
 
     // listen
     std::atomic<bool> listening { false };
@@ -247,5 +292,6 @@ private:
 
 // Selection key (DUDU-SEL-1): pure function, documented and golden-tested.
 std::uint64_t selectionHash (juce::int64 msKey, int pad, int group, int ordinal) noexcept;
+const char* srcKernelName() noexcept;   // "avx" | "sse2" | "scalar": High-quality SRC kernel chosen for this CPU
 juce::int64 msKeyFromSamples (juce::int64 projectSample, double rate) noexcept;
 } // namespace sd

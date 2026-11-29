@@ -1,4 +1,7 @@
 #include "sd/Engine.h"
+#include "SrcDot.h"
+#include <bitset>
+#include <cstdlib>
 #include "sd/RtCheck.h"
 #include <algorithm>
 #include <cmath>
@@ -126,8 +129,31 @@ void Engine::releaseResources() { hardClear(); havePrev = false; collectGarbage(
 
 void Engine::lifecycleReset()
 {
+    // remember where the transport was, so the first block after the reset can be classified (loop wrap / seek / start)
+    if (havePrev) { resetSeen = true; preResetPlaying = wasPlaying; preResetExpected = expectedPos; }
+    if (diagOn.load (std::memory_order_relaxed)) { Transport t; t.playing = wasPlaying; t.looping = prevLooping; diag (TransportEvent::Reset, t, 0, expectedPos); }
     hardClear(); resetSelection(); havePrev = false; firstBlock = true;
     st.lifecycleClears.fetch_add (1, std::memory_order_relaxed);
+}
+
+void Engine::diag (TransportEvent::Kind k, const Transport& t, int n, juce::int64 expected)
+{
+    if (diagFifo.getFreeSpace() < 1) return;   // bounded: drop when the reader falls behind
+    TransportEvent e;
+    e.kind = (std::uint8_t) k; e.n = n; e.block = blockCounter; e.pos = t.timeInSamples; e.expected = expected;
+    e.flags = (std::uint8_t) ((t.playing ? 1 : 0) | (t.looping ? 2 : 0) | (t.hasPpq ? 4 : 0) | (t.hasLoop ? 8 : 0) | (t.hasPosition ? 16 : 0));
+    e.ppq = t.ppq; e.loopStart = t.loopStartPpq; e.loopEnd = t.loopEndPpq; e.bpm = t.bpm;
+    const auto scope = diagFifo.write (1);
+    diagBuf[(size_t) (scope.blockSize1 > 0 ? scope.startIndex1 : scope.startIndex2)] = e;
+}
+
+int Engine::readTransportEvents (TransportEvent* dest, int max)
+{
+    const auto scope = diagFifo.read (std::min (max, diagFifo.getNumReady()));
+    int k = 0;
+    for (int i = 0; i < scope.blockSize1; ++i) dest[k++] = diagBuf[(size_t) (scope.startIndex1 + i)];
+    for (int i = 0; i < scope.blockSize2; ++i) dest[k++] = diagBuf[(size_t) (scope.startIndex2 + i)];
+    return k;
 }
 
 void Engine::resetSelection()
@@ -136,11 +162,17 @@ void Engine::resetSelection()
 }
 
 // ================================================================================================ snapshots
-void Engine::publish (std::unique_ptr<KitSnapshot> s)
+bool Engine::publish (std::unique_ptr<KitSnapshot> s)
 {
-    s->generation = ++generationCounter; s->rtRefs = 0;
-    delete pending.exchange (s.release(), std::memory_order_acq_rel);   // an untaken pending snapshot was never seen by audio
+    {
+        std::lock_guard<std::mutex> g (publishMutex);
+        if (s->revision != 0 && s->revision < lastRevision) { st.stalePublishDropped.fetch_add (1, std::memory_order_relaxed); return false; }
+        if (s->revision != 0) lastRevision = s->revision;
+        s->generation = ++generationCounter; s->rtRefs = 0;
+        delete pending.exchange (s.release(), std::memory_order_acq_rel);   // an untaken pending snapshot was never seen by audio
+    }
     collectGarbage();
+    return true;
 }
 
 void Engine::collectGarbage()
@@ -309,37 +341,53 @@ void Engine::startPadHit (int pad, int note, int channel, int vel, juce::int64 p
     const RtPad& p = current->pads[(size_t) pad];
     if (! p.used || p.layers.empty()) return;
     padHits[(size_t) pad].fetch_add (1, std::memory_order_relaxed);
+    // choose first: a hit that will not sound (no layer for this velocity, or only missing/unloadable samples) must not
+    // choke or steal anything (GPT-M1-04). Selection state still advances, so the layer sequence does not depend on
+    // which files happen to be missing.
+    int chosen[kMaxLayers];
+    const int n = chooseLayers (pad, p, vel, projectSample, posValid, chosen);
+    int playable = 0;
+    for (int k = 0; k < n; ++k) if (p.layers[(size_t) chosen[k]].data) ++playable;
+    if (playable < n) st.missingSampleHits.fetch_add (1, std::memory_order_relaxed);
+    if (playable == 0) return;
     // choke group: other pads in the same group fade out (5 ms)
     if (p.chokeGroup > 0)
         for (auto& v : voices)
             if (v.on && v.pad != pad && v.snap->pads[(size_t) v.pad].chokeGroup == p.chokeGroup) { st.chokes.fetch_add (1, std::memory_order_relaxed); toTracker (v, false); }
-    // per-pad polyphony (counted in hits; all voices of the oldest hit are stolen together)
+    // per-pad polyphony, counted in hits: a hit is active while any of its voices is on (all voices of a hit share
+    // `age`); the oldest hit is stolen as a whole (GPT-M1-03)
     for (;;)
     {
-        int hits = 0; std::uint64_t oldest = ~0ull;
-        for (auto& v : voices) if (v.on && v.pad == pad && v.primary) { ++hits; oldest = std::min (oldest, v.age); }
+        std::uint64_t ids[17]; int hits = 0; std::uint64_t oldest = ~0ull;
+        for (auto& v : voices)
+        {
+            if (! v.on || v.pad != pad) continue;
+            bool seen = false;
+            for (int i = 0; i < hits; ++i) if (ids[i] == v.age) { seen = true; break; }
+            if (! seen && hits < 17) ids[hits++] = v.age;
+            oldest = std::min (oldest, v.age);
+        }
         if (hits < p.polyLimit) break;
         for (auto& v : voices) if (v.on && v.pad == pad && v.age == oldest) { st.steals.fetch_add (1, std::memory_order_relaxed); toTracker (v, true); }
     }
-    int chosen[kMaxLayers];
-    const int n = chooseLayers (pad, p, vel, projectSample, posValid, chosen);
     const std::uint64_t age = ++ageCounter;
-    bool first = true;
     const float vn = (float) vel / 127.0f;
     const float velGain = (1.0f - p.velSens) + p.velSens * vn * vn;
     for (int k = 0; k < n; ++k)
     {
         const RtLayer& l = p.layers[(size_t) chosen[k]];
-        if (! l.data) { st.missingSampleHits.fetch_add (1, std::memory_order_relaxed); continue; }
+        if (! l.data) continue;
         Voice* v = allocVoice (pad);
         *v = Voice();
         v->on = true; v->snap = current; ++current->rtRefs;
         v->data = l.data.get(); v->layer = &l; v->pad = pad; v->note = note; v->channel = channel; v->output = p.output;
-        v->age = age; v->primary = first; first = false;
+        v->age = age;
         v->velGain = velGain * l.gain;
         const double inc = (l.data->rate / hostRate) * std::pow (2.0, l.baseTuneSemis / 12.0);
         v->baseInc = l.reverse ? -inc : inc;
         v->pos = l.reverse ? (double) (l.end - 1) : (double) l.start;
+        if (inc * (double) padGain[(size_t) pad].tuneMul > kValidatedMaxRatio) st.highRatioVoices.fetch_add (1, std::memory_order_relaxed);
+        if (p.output > 0 && (oL == nullptr || oL[p.output] == nullptr)) st.discardedOutputVoices.fetch_add (1, std::memory_order_relaxed);
         startEnvelope (*v);
         st.voicesStarted.fetch_add (1, std::memory_order_relaxed);
     }
@@ -350,8 +398,10 @@ void Engine::noteOn (int note, int channel, int vel, juce::int64 projectSample, 
     st.noteOns.fetch_add (1, std::memory_order_relaxed);
     if (current == nullptr) return;
     if (note == current->rrResetNote) { rrCounter.fill (0); st.rrResets.fetch_add (1, std::memory_order_relaxed); }
+    // a pad is hit at most once per MIDI event, even when a wildcard and a channel-specific mapping both match (GPT-M1-02)
+    std::bitset<kMaxPads> hit;
     for (auto& t : current->byNote[(size_t) note])
-        if (t.channel == 0 || t.channel == channel) startPadHit (t.pad, note, channel, vel, projectSample, posValid);
+        if ((t.channel == 0 || t.channel == channel) && ! hit.test ((size_t) t.pad)) { hit.set ((size_t) t.pad); startPadHit (t.pad, note, channel, vel, projectSample, posValid); }
 }
 
 void Engine::noteOff (int note, int channel)
@@ -370,8 +420,18 @@ void Engine::handleMidi (const juce::MidiMessage& m, juce::int64 projectSample, 
     }
     if (isOn) noteOn (m.getNoteNumber(), m.getChannel(), std::max<int> (1, m.getVelocity()), projectSample, posValid, 0);
     else if (isOff) noteOff (m.getNoteNumber(), m.getChannel());
-    else if (m.isAllNotesOff()) { for (auto& v : voices) if (v.on && v.snap->pads[(size_t) v.pad].playMode == PlayMode::Gate) releaseEnvelope (v); }
-    else if (m.isAllSoundOff()) fadeAll (false);
+    // channel mode messages act on their own channel only (MIDI 1.0: CC 123 All Notes Off, CC 120 All Sound Off).
+    // Voices started from the editor (channel 0) are not MIDI-channel voices and are not affected (GPT-M1-01).
+    else if (m.isAllNotesOff())
+    {
+        const int ch = m.getChannel();
+        for (auto& v : voices) if (v.on && v.channel == ch && v.snap->pads[(size_t) v.pad].playMode == PlayMode::Gate) releaseEnvelope (v);
+    }
+    else if (m.isAllSoundOff())
+    {
+        const int ch = m.getChannel();
+        for (auto& v : voices) if (v.on && v.channel == ch) toTracker (v, false);
+    }
 }
 
 int Engine::readListen (ListenEvent* dest, int max)
@@ -400,6 +460,8 @@ void Engine::handleTransport (const Transport& t, int n)
 {
     const bool playing = t.playing && t.hasPosition;
     transportPlayingThisBlock = playing; blockPosValid = t.hasPosition; blockStartPos = t.timeInSamples;
+    const bool dg = diagOn.load (std::memory_order_relaxed);
+    if (dg && t.looping != prevLooping) diag (TransportEvent::LoopFlagChange, t, n, expectedPos);
     if (havePrev)
     {
         if (playing && wasPlaying)
@@ -412,21 +474,161 @@ void Engine::handleTransport (const Transport& t, int n)
                     const double blockPpq = (double) n / hostRate * t.bpm / 60.0;
                     wrap = std::abs (t.ppq - t.loopStartPpq) <= blockPpq + 1e-6;
                 }
+                if (dg) diag (wrap ? TransportEvent::Wrap : TransportEvent::Seek, t, n, expectedPos);
                 if (wrap) { st.loopWraps.fetch_add (1, std::memory_order_relaxed); resetSelection(); }
                 else { st.seeks.fetch_add (1, std::memory_order_relaxed); fadeAll (false); resetSelection(); }
             }
         }
-        else if (playing && ! wasPlaying) { st.starts.fetch_add (1, std::memory_order_relaxed); resetSelection(); }
-        else if (! playing && wasPlaying) { st.stops.fetch_add (1, std::memory_order_relaxed); releaseGatePads(); }
+        else if (playing && ! wasPlaying) { if (dg) diag (TransportEvent::Start, t, n, expectedPos); st.starts.fetch_add (1, std::memory_order_relaxed); resetSelection(); }
+        else if (! playing && wasPlaying) { if (dg) diag (TransportEvent::Stop, t, n, expectedPos); st.stops.fetch_add (1, std::memory_order_relaxed); releaseGatePads(); }
         else if (t.wallClockMs > 0 && prevWallMs > 0 && t.wallClockMs - prevWallMs > cfg.staleGapMs)
         {
+            if (dg) diag (TransportEvent::Stale, t, n, expectedPos);
             st.staleFades.fetch_add (1, std::memory_order_relaxed); fadeAll (true);
         }
     }
-    else if (playing) resetSelection();
-    havePrev = true; wasPlaying = playing; expectedPos = t.timeInSamples + n;
+    else
+    {
+        if (playing) resetSelection();
+        if (resetSeen)
+        {   // first block after a host reset: account for the transition the host signalled with the reset (the voices
+            // and the selection were already cleared by lifecycleReset)
+            if (dg) diag (TransportEvent::FirstAfterReset, t, n, preResetExpected);
+            if (playing && preResetPlaying)
+            {
+                if (t.timeInSamples == preResetExpected) {}
+                else if (t.looping && t.timeInSamples < preResetExpected) { if (dg) diag (TransportEvent::WrapViaReset, t, n, preResetExpected); st.loopWrapsViaReset.fetch_add (1, std::memory_order_relaxed); }
+                else { if (dg) diag (TransportEvent::SeekViaReset, t, n, preResetExpected); st.seeksViaReset.fetch_add (1, std::memory_order_relaxed); }
+            }
+            else if (playing) { if (dg) diag (TransportEvent::StartViaReset, t, n, preResetExpected); st.startsViaReset.fetch_add (1, std::memory_order_relaxed); }
+            resetSeen = false;
+        }
+    }
+    // the blocks that reach the loop end: what the host reports just before a wrap
+    if (dg && playing && t.hasLoop && t.hasPpq && t.loopEndPpq > t.loopStartPpq)
+    {
+        const double blockPpq = (double) n / hostRate * t.bpm / 60.0;
+        if (t.ppq + 2.0 * blockPpq >= t.loopEndPpq && t.ppq < t.loopEndPpq + blockPpq) diag (TransportEvent::NearLoopEnd, t, n, expectedPos);
+    }
+    havePrev = true; wasPlaying = playing; prevLooping = t.looping; expectedPos = t.timeInSamples + n;
     if (t.wallClockMs > 0) prevWallMs = t.wallClockMs;
 }
+
+// ================================================================================================ SRC dot products
+// v0.1.1 (GPT-M1-10): the sinc dot products of up to kChunk output samples are computed in one call, by the widest
+// kernel this CPU supports (AVX if the CPU and OS support it, otherwise SSE2, otherwise scalar). All three use the same
+// canonical order – 8 partial sums over taps t+j (t = 0, 8, 16 …), folded as (p[j] + p[j+4]), then
+// (q0 + q1) + (q2 + q3) – with separate IEEE single multiplies and adds (no FMA), so they give identical bits and
+// renders stay bit-identical across CPUs and platforms. (v0.1.0 used 4 partial sums; the golden references were
+// regenerated for v0.1.1 and differ from v0.1.0 by rounding only, see tests/test_golden.cpp.)
+namespace
+{
+constexpr int kChunk = 64;
+
+template <bool Stereo>
+void dotScalar (const DotIn& d, float* a, float* b)
+{
+    for (int k = 0; k < d.count; ++k)
+    {
+        const float* r0 = d.table + (size_t) d.ph[k] * (size_t) d.taps; const float* r1 = r0 + d.taps;
+        const float* s0 = d.sL + (d.ip[k] - (d.half - 1)); const float* s1 = d.sR + (d.ip[k] - (d.half - 1));
+        const float w = d.w[k];
+        float pl[8] = {}, pr[8] = {};
+        for (int t = 0; t < d.taps; t += 8)
+            for (int j = 0; j < 8; ++j)
+            {
+                const float kk = r0[t + j] + w * (r1[t + j] - r0[t + j]);
+                pl[j] = pl[j] + s0[t + j] * kk;
+                if (Stereo) pr[j] = pr[j] + s1[t + j] * kk;
+            }
+        const float q0 = pl[0] + pl[4], q1 = pl[1] + pl[5], q2 = pl[2] + pl[6], q3 = pl[3] + pl[7];
+        a[k] = (q0 + q1) + (q2 + q3);
+        if (Stereo) { const float u0 = pr[0] + pr[4], u1 = pr[1] + pr[5], u2 = pr[2] + pr[6], u3 = pr[3] + pr[7]; b[k] = (u0 + u1) + (u2 + u3); }
+    }
+}
+
+#if SD_HAS_SSE
+inline float hsum4 (__m128 v) { alignas (16) float q[4]; _mm_store_ps (q, v); return (q[0] + q[1]) + (q[2] + q[3]); }
+template <bool Stereo>
+void dotSse (const DotIn& d, float* a, float* b)
+{
+    for (int k = 0; k < d.count; ++k)
+    {
+        const float* r0 = d.table + (size_t) d.ph[k] * (size_t) d.taps; const float* r1 = r0 + d.taps;
+        const float* s0 = d.sL + (d.ip[k] - (d.half - 1)); const float* s1 = d.sR + (d.ip[k] - (d.half - 1));
+        const __m128 wv = _mm_set1_ps (d.w[k]);
+        __m128 al = _mm_setzero_ps(), ah = _mm_setzero_ps(), bl = _mm_setzero_ps(), bh = _mm_setzero_ps();
+        for (int t = 0; t < d.taps; t += 8)
+        {
+            const __m128 k0 = _mm_loadu_ps (r0 + t), k1 = _mm_loadu_ps (r1 + t);
+            const __m128 k4 = _mm_loadu_ps (r0 + t + 4), k5 = _mm_loadu_ps (r1 + t + 4);
+            const __m128 kl = _mm_add_ps (k0, _mm_mul_ps (wv, _mm_sub_ps (k1, k0)));
+            const __m128 kh = _mm_add_ps (k4, _mm_mul_ps (wv, _mm_sub_ps (k5, k4)));
+            al = _mm_add_ps (al, _mm_mul_ps (_mm_loadu_ps (s0 + t), kl));
+            ah = _mm_add_ps (ah, _mm_mul_ps (_mm_loadu_ps (s0 + t + 4), kh));
+            if (Stereo)
+            {
+                bl = _mm_add_ps (bl, _mm_mul_ps (_mm_loadu_ps (s1 + t), kl));
+                bh = _mm_add_ps (bh, _mm_mul_ps (_mm_loadu_ps (s1 + t + 4), kh));
+            }
+        }
+        a[k] = hsum4 (_mm_add_ps (al, ah));
+        if (Stereo) b[k] = hsum4 (_mm_add_ps (bl, bh));
+    }
+}
+#endif
+
+#if SD_HAS_SSE
+ #define SD_HAS_AVX_KERNEL 1   // core/src/SrcAvx.cpp
+ #if defined (_MSC_VER) && ! defined (__clang__)
+  #include <intrin.h>
+  #include <immintrin.h>
+ #endif
+bool cpuHasAvx() noexcept
+{
+  #if defined (_MSC_VER) && ! defined (__clang__)
+    int r[4]; __cpuid (r, 1);
+    const bool osxsave = (r[2] & (1 << 27)) != 0, avx = (r[2] & (1 << 28)) != 0;
+    if (! (osxsave && avx)) return false;
+    return (_xgetbv (0) & 6) == 6;   // the OS saves XMM and YMM state
+  #else
+    __builtin_cpu_init();
+    return __builtin_cpu_supports ("avx");
+  #endif
+}
+#else
+ #define SD_HAS_AVX_KERNEL 0
+bool cpuHasAvx() noexcept { return false; }
+#endif
+
+enum class DotKind { Scalar, Sse, Avx };
+DotKind detectDot() noexcept
+{
+    if (const char* f = std::getenv ("SAMPLERDUDU_SIMD"))   // test / diagnosis override: scalar | sse | avx
+    {
+        const juce::String v (f);
+        if (v == "scalar") return DotKind::Scalar;
+        if (v == "sse") return SD_HAS_SSE ? DotKind::Sse : DotKind::Scalar;
+    }
+    if (SD_HAS_AVX_KERNEL && cpuHasAvx()) return DotKind::Avx;
+    return SD_HAS_SSE ? DotKind::Sse : DotKind::Scalar;
+}
+const DotKind kDot = detectDot();
+
+template <bool Stereo>
+inline void dotChunk (const DotIn& d, float* a, float* b)
+{
+  #if SD_HAS_AVX_KERNEL
+    if (kDot == DotKind::Avx) { if (Stereo) dotAvxStereo (d, a, b); else dotAvxMono (d, a); return; }
+  #endif
+  #if SD_HAS_SSE
+    if (kDot == DotKind::Sse) { dotSse<Stereo> (d, a, b); return; }
+  #endif
+    dotScalar<Stereo> (d, a, b);
+}
+} // namespace
+
+const char* srcKernelName() noexcept { return kDot == DotKind::Avx ? "avx" : kDot == DotKind::Sse ? "sse2" : "scalar"; }
 
 // ================================================================================================ render
 void Engine::computePadGains (int)
@@ -458,16 +660,20 @@ void Engine::computePadGains (int)
     firstBlock = false;
 }
 
-template <int Q>
+// v0.1.1 (GPT-M1-10): the voice state lives in locals for the whole range (stores to the output buffers can no longer
+// force reloads of the voice), the stereo branch is resolved per call, the integer read position is a truncation
+// (pos >= start >= 0 whenever it is used, so it equals floor), the region-fade tests run only when the range can reach
+// a fade, and the High-quality sinc dot products are computed kChunk samples at a time by the widest SIMD kernel.
+template <int Q, bool Stereo>
 void Engine::renderVoice (Voice& v, int from, int to, int n)
 {
     const RtLayer& l = *v.layer;
     const SampleData& d = *v.data;
     const auto& pg = padGain[(size_t) v.pad];
     const int o = juce::jlimit (0, kNumAux, v.output);
-    float* L = oL[o]; float* R = oR[o];
-    const float* sL = d.data (0); const float* sR = d.data (1);
-    const bool stereo = d.channels > 1;
+    float* const L = oL[o]; float* const R = oR[o];
+    const bool mix = L != nullptr;   // disabled output: the voice advances silently (GPT-M1-09)
+    const float* const sL = d.data (0); const float* const sR = Stereo ? d.data (1) : sL;
     const double inc = v.baseInc * (double) pg.tuneMul;
     const bool forward = inc > 0;
     const double start = (double) l.start, end = (double) l.end;
@@ -476,105 +682,142 @@ void Engine::renderVoice (Voice& v, int from, int to, int n)
     const bool unity = std::abs (inc) == 1.0;
     const auto& band = sinc->band (sinc->bandFor (std::abs (inc)));
     const int taps = band.taps, half = taps / 2;
+    const double fadeIn = l.fadeInFrames, fadeOut = l.fadeOutFrames;
+    const double span = std::abs (inc) * (double) (to - from + 1);
+    const double distStart = forward ? v.pos - start : (end - 1) - v.pos;
+    const double distEnd = forward ? end - v.pos : v.pos - start + 1;
+    const bool checkIn = fadeIn > 0 && distStart < fadeIn;
+    const bool checkOut = fadeOut > 0 && distEnd - span < fadeOut;
+    const float l0 = pg.l0, dl = pg.l1 - pg.l0, r0 = pg.r0, dr = pg.r1 - pg.r0;
+    const float velGain = v.velGain;
+    const bool fading = v.fading;
     double pos = v.pos;
+    double envLevel = v.envLevel, envStep = v.envStep; int stage = v.stage; juce::int64 stageLeft = v.stageLeft;
+    float ramp = v.ramp, rampStep = v.rampStep; int rampLeft = v.rampLeft;
+    bool on = true;
     float amp = 0;
-    for (int i = from; i < to; ++i)
+    // per-chunk work arrays (stack)
+    std::int64_t cip[kChunk]; int cph[kChunk]; float cw[kChunk]; float ca[kChunk], cb[kChunk]; double cpos[kChunk];
+    int i = from;
+    while (on && i < to)
     {
-        if (forward ? pos >= end : pos < start) { v.on = false; break; }
-        const double ipd = std::floor (pos);
-        const juce::int64 ip = (juce::int64) ipd;
-        const double frac = pos - ipd;
-        float a, b;
-        if (frac == 0.0 && (unity || Q == 0)) { a = sL[ip]; b = stereo ? sR[ip] : a; }
-        else if (Q == 0)
-        {   // 4-point cubic Hermite
-            const float f = (float) frac;
-            auto herm = [f] (const float* s, juce::int64 k)
+        // 1. positions for up to kChunk samples (stops at the region end exactly as the per-sample test did), and for
+        //    High quality the sinc job of each sample (integer position, phase, phase weight)
+        int m = 0;
+        const int lim = std::min (kChunk, to - i);
+        if (Q == 1 && ! unity)
+        {
+            double p = pos;
+            while (m < lim && ! (forward ? p >= end : p < start))
             {
-                const float xm1 = s[k - 1], x0 = s[k], x1 = s[k + 1], x2 = s[k + 2];
-                const float c1 = 0.5f * (x1 - xm1), c2 = xm1 - 2.5f * x0 + 2.0f * x1 - 0.5f * x2, c3 = 0.5f * (x2 - xm1) + 1.5f * (x0 - x1);
-                return ((c3 * f + c2) * f + c1) * f + x0;
-            };
-            a = herm (sL, ip); b = stereo ? herm (sR, ip) : a;
+                cpos[m] = p;
+                const juce::int64 ip = (juce::int64) p; const double fp = (p - (double) ip) * SincBank::kPhases;
+                const int ph = (int) fp;
+                cip[m] = (std::int64_t) ip; cph[m] = ph; cw[m] = (float) (fp - ph);
+                ++m; p += inc;
+            }
+            if (m > 0) { const DotIn in { sL, sR, band.table.data(), taps, half, m, cip, cph, cw }; dotChunk<Stereo> (in, ca, Stereo ? cb : ca); }
         }
         else
         {
-            const double fp = frac * SincBank::kPhases;
-            const int p = (int) fp; const float w = (float) (fp - p);
-            const float* r0 = band.table.data() + (size_t) p * (size_t) taps;
-            const float* r1 = r0 + taps;
-            const float* s0 = sL + (ip - (half - 1));
-            // 4 independent partial sums in a fixed order. The SSE path and the scalar fallback perform the same IEEE
-            // single-precision operations in the same order (no FMA), so renders are bit-identical across platforms.
-            const float* s1 = stereo ? sR + (ip - (half - 1)) : s0;
-#if SD_HAS_SSE
-            const __m128 wv = _mm_set1_ps (w);
-            __m128 al = _mm_setzero_ps(), ar = _mm_setzero_ps();
-            for (int t = 0; t < taps; t += 4)
-            {
-                const __m128 k0 = _mm_loadu_ps (r0 + t), k1 = _mm_loadu_ps (r1 + t);
-                const __m128 kk = _mm_add_ps (k0, _mm_mul_ps (wv, _mm_sub_ps (k1, k0)));
-                al = _mm_add_ps (al, _mm_mul_ps (_mm_loadu_ps (s0 + t), kk));
-                if (stereo) ar = _mm_add_ps (ar, _mm_mul_ps (_mm_loadu_ps (s1 + t), kk));
-            }
-            alignas (16) float l4[4], r4[4];
-            _mm_store_ps (l4, al); _mm_store_ps (r4, ar);
-#else
-            float l4[4] = {}, r4[4] = {};
-            for (int t = 0; t < taps; t += 4)
-                for (int j = 0; j < 4; ++j)
-                {
-                    const float kk = r0[t + j] + w * (r1[t + j] - r0[t + j]);
-                    l4[j] += s0[t + j] * kk;
-                    if (stereo) r4[j] += s1[t + j] * kk;
-                }
-#endif
-            a = (l4[0] + l4[1]) + (l4[2] + l4[3]);
-            b = stereo ? (r4[0] + r4[1]) + (r4[2] + r4[3]) : a;
+            double p = pos;
+            while (m < lim && ! (forward ? p >= end : p < start)) { cpos[m] = p; ++m; p += inc; }
         }
-        // region fades (source domain, relative to playback direction)
-        float g = (float) v.envLevel * v.velGain * v.ramp;
-        if (l.fadeInFrames > 0) { const double dIn = forward ? pos - start : (end - 1) - pos; if (dIn < l.fadeInFrames) g *= (float) (dIn / l.fadeInFrames); }
-        if (l.fadeOutFrames > 0) { const double dOut = forward ? end - pos : pos - start + 1; if (dOut < l.fadeOutFrames) g *= (float) (dOut / l.fadeOutFrames); }
-        const float k = (float) (i + 1) * invN;
-        const float gl = pg.l0 + (pg.l1 - pg.l0) * k, gr = pg.r0 + (pg.r1 - pg.r0) * k;
-        L[i] += a * g * gl; R[i] += b * g * gr;
-        amp = std::max (amp, std::abs (g));
-        pos += inc;
-        // envelope
-        if (v.stage != kStageSustain && v.stage != kStageDone)
+        if (m == 0) { on = false; break; }
+        // 2. interpolated samples (Draft, and High at unity ratio where integer positions are plain copies)
+        if (Q == 0)
         {
-            v.envLevel += v.envStep;
-            if (--v.stageLeft <= 0)
+            for (int k = 0; k < m; ++k)
             {
-                if (v.stage == kStageAttack)
+                const double pk = cpos[k];
+                const juce::int64 ip = (juce::int64) pk; const double frac = pk - (double) ip;
+                if (frac == 0.0) { ca[k] = sL[ip]; cb[k] = Stereo ? sR[ip] : ca[k]; continue; }
+                const float f = (float) frac;
+                auto herm = [f] (const float* s, juce::int64 q)
                 {
-                    v.envLevel = 1; v.stage = kStageHold; v.stageLeft = (juce::int64) std::llround (env.holdMs * 0.001 * hostRate); v.envStep = 0;
-                    if (v.stageLeft <= 0) v.stageLeft = 1;   // one sample at the peak, then decay
-                }
-                else if (v.stage == kStageHold)
-                {
-                    const juce::int64 dd = (juce::int64) std::llround (env.decayMs * 0.001 * hostRate);
-                    v.stage = kStageDecay;
-                    if (dd > 0) { v.envStep = (env.sustain - 1.0) / (double) dd; v.stageLeft = dd; }
-                    else { v.envLevel = env.sustain; v.stage = env.sustain > 0 ? kStageSustain : kStageDone; }
-                }
-                else if (v.stage == kStageDecay) { v.envLevel = env.sustain; v.stage = env.sustain > 0 ? kStageSustain : kStageDone; }
-                else if (v.stage == kStageRelease) { v.envLevel = 0; v.stage = kStageDone; }
+                    const float xm1 = s[q - 1], x0 = s[q], x1 = s[q + 1], x2 = s[q + 2];
+                    const float c1 = 0.5f * (x1 - xm1), c2 = xm1 - 2.5f * x0 + 2.0f * x1 - 0.5f * x2, c3 = 0.5f * (x2 - xm1) + 1.5f * (x0 - x1);
+                    return ((c3 * f + c2) * f + c1) * f + x0;
+                };
+                ca[k] = herm (sL, ip); cb[k] = Stereo ? herm (sR, ip) : ca[k];
             }
-            if (v.stage == kStageDone) { v.on = false; break; }
         }
-        if (v.fading) { v.ramp += v.rampStep; if (--v.rampLeft <= 0) { v.ramp = 0; v.on = false; break; } }
+        else if (unity)
+        {
+            int nd = 0; int map[kChunk];
+            for (int k = 0; k < m; ++k)
+            {
+                const double pk = cpos[k];
+                const juce::int64 ip = (juce::int64) pk; const double frac = pk - (double) ip;
+                if (frac == 0.0) { ca[k] = sL[ip]; cb[k] = Stereo ? sR[ip] : ca[k]; map[k] = -1; continue; }
+                const double fp = frac * SincBank::kPhases;
+                const int ph = (int) fp;
+                cip[nd] = (std::int64_t) ip; cph[nd] = ph; cw[nd] = (float) (fp - ph); map[k] = nd++;
+            }
+            if (nd > 0)
+            {
+                float da[kChunk], db[kChunk];
+                const DotIn in { sL, sR, band.table.data(), taps, half, nd, cip, cph, cw };
+                dotChunk<Stereo> (in, da, db);
+                for (int k = 0; k < m; ++k) if (map[k] >= 0) { ca[k] = da[map[k]]; cb[k] = Stereo ? db[map[k]] : da[map[k]]; }
+            }
+        }
+        // 3. gains, envelope, mix
+        int k = 0;
+        for (; k < m; ++k, ++i)
+        {
+            const double pk = cpos[k];
+            const float a = ca[k], b = Stereo ? cb[k] : ca[k];
+            float g = (float) envLevel * velGain * ramp;
+            if (checkIn) { const double dIn = forward ? pk - start : (end - 1) - pk; if (dIn < fadeIn) g *= (float) (dIn / fadeIn); }
+            if (checkOut) { const double dOut = forward ? end - pk : pk - start + 1; if (dOut < fadeOut) g *= (float) (dOut / fadeOut); }
+            const float kf = (float) (i + 1) * invN;
+            const float gl = l0 + dl * kf, gr = r0 + dr * kf;
+            if (mix) { L[i] += a * g * gl; R[i] += b * g * gr; }
+            amp = std::max (amp, std::abs (g));
+            pos = pk + inc;
+            if (stage != kStageSustain && stage != kStageDone)
+            {
+                envLevel += envStep;
+                if (--stageLeft <= 0)
+                {
+                    if (stage == kStageAttack)
+                    {
+                        envLevel = 1; stage = kStageHold; stageLeft = (juce::int64) std::llround (env.holdMs * 0.001 * hostRate); envStep = 0;
+                        if (stageLeft <= 0) stageLeft = 1;   // one sample at the peak, then decay
+                    }
+                    else if (stage == kStageHold)
+                    {
+                        const juce::int64 dd = (juce::int64) std::llround (env.decayMs * 0.001 * hostRate);
+                        stage = kStageDecay;
+                        if (dd > 0) { envStep = (env.sustain - 1.0) / (double) dd; stageLeft = dd; }
+                        else { envLevel = env.sustain; stage = env.sustain > 0 ? kStageSustain : kStageDone; }
+                    }
+                    else if (stage == kStageDecay) { envLevel = env.sustain; stage = env.sustain > 0 ? kStageSustain : kStageDone; }
+                    else if (stage == kStageRelease) { envLevel = 0; stage = kStageDone; }
+                }
+                if (stage == kStageDone) { on = false; ++i; break; }
+            }
+            if (fading) { ramp += rampStep; if (--rampLeft <= 0) { ramp = 0; on = false; ++i; break; } }
+        }
+        if (on && m < lim) { on = false; break; }   // the region end came inside this chunk
     }
     v.pos = pos; v.lastAmp = amp;
-    if (! v.on) { releaseSnapshotRef (v.snap); v.snap = nullptr; }
+    v.envLevel = envLevel; v.envStep = envStep; v.stage = stage; v.stageLeft = stageLeft;
+    v.ramp = ramp; v.rampStep = rampStep; v.rampLeft = rampLeft;
+    if (! on) { v.on = false; releaseSnapshotRef (v.snap); v.snap = nullptr; }
 }
 
 void Engine::renderRange (int from, int to, int n)
 {
     if (from >= to) return;
     const bool high = current == nullptr || current->quality == Quality::High;
-    auto run = [&] (Voice& v) { if (! v.on) return; if (high) renderVoice<1> (v, from, to, n); else renderVoice<0> (v, from, to, n); };
+    auto run = [&] (Voice& v)
+    {
+        if (! v.on) return;
+        if (v.data->channels > 1) { if (high) renderVoice<1, true> (v, from, to, n); else renderVoice<0, true> (v, from, to, n); }
+        else { if (high) renderVoice<1, false> (v, from, to, n); else renderVoice<0, false> (v, from, to, n); }
+    };
     for (auto& v : voices) run (v);
     for (int idx : trackers.order) run (trackers.v[(size_t) idx]);
     for (int idx : overflow.order) run (overflow.v[(size_t) idx]);
@@ -624,10 +867,12 @@ void Engine::process (float* const* outsL, float* const* outsR, int n, const juc
     oL = outsL; oR = outsR;
     for (int o = 0; o < kNumOutputs; ++o)
     {
+        if (outsL[o] == nullptr) continue;
         std::fill (outsL[o], outsL[o] + n, 0.0f);
         if (outsR[o] != outsL[o]) std::fill (outsR[o], outsR[o] + n, 0.0f);
     }
     if (n <= 0) return;
+    ++blockCounter;
     takePendingSnapshot();
     handleTransport (t, n);
     computePadGains (n);
@@ -668,7 +913,7 @@ void Engine::process (float* const* outsL, float* const* outsR, int n, const juc
 void Engine::processBypassed (float* const* outsL, float* const* outsR, int n)
 {
     rt::ScopedRealtime rtScope;
-    for (int o = 0; o < kNumOutputs; ++o) { std::fill (outsL[o], outsL[o] + n, 0.0f); if (outsR[o] != outsL[o]) std::fill (outsR[o], outsR[o] + n, 0.0f); }
+    for (int o = 0; o < kNumOutputs; ++o) { if (outsL[o] == nullptr) continue; std::fill (outsL[o], outsL[o] + n, 0.0f); if (outsR[o] != outsL[o]) std::fill (outsR[o], outsR[o] + n, 0.0f); }
     bool any = false; for (auto& v : voices) any |= v.on;
     if (any || ! trackers.order.empty()) st.bypassFades.fetch_add (1, std::memory_order_relaxed);
     hardClear();   // output is silent, so no audible cut; nothing old resumes after bypass
