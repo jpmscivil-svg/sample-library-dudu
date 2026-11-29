@@ -1,0 +1,239 @@
+// Sampler Dudu – real-time engine (spec 13 §4.2–4.8).
+// Threading: everything in Engine except the "message thread" section runs on the audio thread and never allocates,
+// locks or frees. Kit changes arrive as immutable KitSnapshots handed over through a single atomic slot.
+#pragma once
+#include "sd/Audio.h"
+#include "sd/Interp.h"
+#include "sd/Kit.h"
+#include <juce_audio_basics/juce_audio_basics.h>
+#include <array>
+#include <atomic>
+#include <memory>
+#include <vector>
+
+namespace sd
+{
+// ------------------------------------------------------------------------------------------------ snapshot
+struct RtLayer
+{
+    std::shared_ptr<const SampleData> data;   // null = missing/unloadable sample (silent, reported by the loader)
+    juce::int64 start = 0, end = 0;           // [start, end) in source frames
+    double fadeInFrames = 0, fadeOutFrames = 0;
+    bool reverse = false;
+    float gain = 1;
+    double baseTuneSemis = 0;                 // layer tune + pad cents
+    int velLo = 1, velHi = 127;
+};
+
+struct RtPad
+{
+    bool used = false;
+    std::vector<RtLayer> layers;
+    LayerMode layerMode = LayerMode::Velocity;
+    RandomMode randomMode = RandomMode::Reproducible;
+    PlayMode playMode = PlayMode::OneShot;
+    float velSens = 1;
+    Envelope env;
+    int chokeGroup = 0, polyLimit = 4, output = 0;
+};
+
+struct NoteTarget { std::int16_t pad; std::int8_t channel; };   // channel 0 = any
+
+struct KitSnapshot
+{
+    std::uint64_t generation = 0;
+    std::array<RtPad, kMaxPads> pads;
+    std::array<std::vector<NoteTarget>, 128> byNote;
+    Quality quality = Quality::High;
+    int rrResetNote = -1;
+    int maxVoices = 64;
+    int rtRefs = 0;                            // audio thread only: voices + trackers using this snapshot
+};
+
+// Builds the real-time view of a kit from already-decoded samples (message/loader thread).
+// samples[pad][layer] may be null (missing); hostRate is not needed – ratios are computed at note-on.
+std::unique_ptr<KitSnapshot> buildSnapshot (const Kit& kit, const std::vector<std::vector<std::shared_ptr<const SampleData>>>& samples);
+
+// ------------------------------------------------------------------------------------------------ params
+// Pointers into the host parameter store (APVTS raw values) or test-owned atomics. Read once per block.
+struct PadParamPtrs { const std::atomic<float>* level = nullptr; const std::atomic<float>* pan = nullptr; const std::atomic<float>* tune = nullptr;
+                      const std::atomic<float>* mute = nullptr; const std::atomic<float>* solo = nullptr; };
+struct EngineParamPtrs { std::array<PadParamPtrs, kV1Pads> pad {}; const std::atomic<float>* masterDb = nullptr; };
+
+// Test/standalone owner of the atomics behind EngineParamPtrs.
+struct OwnedParams
+{
+    struct P { std::atomic<float> level { 0 }, pan { 0 }, tune { 0 }, mute { 0 }, solo { 0 }; };
+    std::array<P, kV1Pads> pad;
+    std::atomic<float> masterDb { 0 };
+    EngineParamPtrs ptrs()
+    {
+        EngineParamPtrs e;
+        for (int i = 0; i < kV1Pads; ++i) e.pad[(size_t) i] = { &pad[(size_t) i].level, &pad[(size_t) i].pan, &pad[(size_t) i].tune, &pad[(size_t) i].mute, &pad[(size_t) i].solo };
+        e.masterDb = &masterDb;
+        return e;
+    }
+};
+
+// ------------------------------------------------------------------------------------------------ transport
+struct Transport
+{
+    bool hasPosition = false;   // host supplied a project position
+    bool playing = false;
+    bool looping = false;
+    juce::int64 timeInSamples = 0;
+    bool hasPpq = false; double ppq = 0, bpm = 120;
+    bool hasLoop = false; double loopStartPpq = 0, loopEndPpq = 0;
+    double wallClockMs = 0;     // juce::Time::getMillisecondCounterHiRes() at the callback
+};
+
+// ------------------------------------------------------------------------------------------------ stats
+struct EngineStats
+{
+    std::atomic<std::int64_t> noteOns { 0 }, voicesStarted { 0 }, steals { 0 }, chokes { 0 }, poolFull { 0 },
+        trackersStarted { 0 }, shortened { 0 }, overflowed { 0 }, hardCuts { 0 }, maxActiveTrackers { 0 },
+        seeks { 0 }, loopWraps { 0 }, starts { 0 }, stops { 0 }, staleFades { 0 }, lifecycleClears { 0 }, bypassFades { 0 },
+        missingSampleHits { 0 }, snapshotsTaken { 0 }, snapshotsRetired { 0 }, snapshotDeferred { 0 }, rrResets { 0 };
+};
+
+struct ListenEvent { std::uint8_t note, channel, velocity; std::uint8_t isOn; };
+
+struct EngineConfig
+{
+    int trackerCapacity = 512;
+    int trackerBudgetVoices = 64;        // tracker work per callback, in voice-equivalents (spec 13 §4.4)
+    int overflowCapacity = 1024;
+    double fadeMs = 5.0, shortFadeMs = 0.5;
+    double staleGapMs = 250.0;
+    bool ideal = false;                  // test reference: unlimited trackers, no budget
+};
+
+// ------------------------------------------------------------------------------------------------ engine
+class Engine
+{
+public:
+    explicit Engine (EngineConfig cfg = {});
+    ~Engine();
+
+    // ---- message thread (or any non-audio thread; one at a time)
+    void prepare (double hostRate, int maxBlock);   // audio must not be running (host contract)
+    void releaseResources();
+    void setParams (const EngineParamPtrs& p) { params = p; }
+    void publish (std::unique_ptr<KitSnapshot> s);  // wait-free hand-over; replaces an untaken pending snapshot
+    void collectGarbage();                          // frees retired snapshots; call from a timer and after publish
+    void setListening (bool on) { listening.store (on, std::memory_order_relaxed); }
+    int readListen (ListenEvent* dest, int max);
+    const EngineStats& stats() const { return st; }
+    int activeVoices() const { return activeVoiceCount.load (std::memory_order_relaxed); }
+    int activeTrackers() const { return activeTrackerCount.load (std::memory_order_relaxed); }
+    std::uint64_t padActivity (int pad) const { return pad >= 0 && pad < kMaxPads ? padHits[(size_t) pad].load (std::memory_order_relaxed) : 0; }
+
+    // ---- audio thread
+    // outs: kNumOutputs stereo pairs; outs[o][0/1]. Disabled buses must point at the main pair. Buffers are cleared here.
+    void process (float* const* outsL, float* const* outsR, int numSamples, const juce::MidiBuffer& midi, const Transport& t);
+    void processBypassed (float* const* outsL, float* const* outsR, int numSamples);   // fade + silence
+    void lifecycleReset();                          // reset(): clear voices, trackers, selection (audio thread or stopped)
+
+    // ---- test hooks
+    void triggerForTest (int pad, int velocity, int sampleOffsetInNextBlock = 0);
+
+private:
+    struct Voice
+    {
+        bool on = false, released = false, fading = false;
+        KitSnapshot* snap = nullptr;
+        const SampleData* data = nullptr;
+        const RtLayer* layer = nullptr;
+        int pad = 0, note = -1, channel = 0, output = 0;
+        double pos = 0, baseInc = 1;     // baseInc: source/host rate × layer tune; sign = direction
+        float velGain = 1;
+        std::uint64_t age = 0;
+        // envelope
+        int stage = 0; double envLevel = 0, envStep = 0; juce::int64 stageLeft = 0;
+        // fade ramp (trackers)
+        float ramp = 1, rampStep = 0; int rampLeft = 0;
+        float lastAmp = 0;               // for "quietest" steals
+        bool primary = false;            // first voice of a hit (counts towards the pad's polyphony limit)
+    };
+    struct FadePool { std::vector<Voice> v; std::vector<int> order, freeList; };   // order = active, oldest first
+
+    void takePendingSnapshot();
+    void releaseSnapshotRef (KitSnapshot* s);
+    void handleTransport (const Transport& t, int numSamples);
+    void handleMidi (const juce::MidiMessage& m, juce::int64 projectSample, bool posValid);
+    void noteOn (int note, int channel, int velocity, juce::int64 projectSample, bool posValid, int ordinalBase);
+    void startPadHit (int pad, int note, int channel, int velocity, juce::int64 projectSample, bool posValid);
+    int chooseLayers (int pad, const RtPad& p, int velocity, juce::int64 projectSample, bool posValid, int* out);
+    void noteOff (int note, int channel);
+    Voice* allocVoice (int pad);
+    void toTracker (Voice& v, bool isSteal);
+    void fadeAll (bool countAsStale);
+    void releaseGatePads();
+    void hardClear();
+    void applyBudget (int n);
+    void computePadGains (int n);
+    void renderRange (int from, int to, int n);
+    template <int Q> void renderVoice (Voice& v, int from, int to, int n);
+    void startEnvelope (Voice& v);
+    void releaseEnvelope (Voice& v);
+    void removeFinished (FadePool& fp);
+    bool startFade (FadePool& fp, const Voice& v, int rampSamples);
+    void resetSelection();
+    void publishCounts();
+
+    EngineConfig cfg;
+    EngineParamPtrs params;
+    double hostRate = 48000; int maxBlock = 0;
+    const SincBank* sinc = nullptr;
+
+    // snapshot hand-over
+    std::atomic<KitSnapshot*> pending { nullptr };
+    KitSnapshot* current = nullptr;                       // audio thread
+    std::array<KitSnapshot*, 16> retiring {};             // audio thread: replaced but still referenced
+    juce::AbstractFifo retireFifo { 64 };
+    std::array<KitSnapshot*, 64> retireSlots {};
+    std::uint64_t generationCounter = 0;                  // message thread
+    bool pushRetired (KitSnapshot* s);
+
+    // voices / trackers
+    std::vector<Voice> voices;
+    FadePool trackers, overflow;
+    std::uint64_t ageCounter = 0;
+    int fadeSamples = 240, shortFadeSamples = 24;
+
+    // per-block pad gains (smoothed, linear across the block)
+    struct PadGain { float l0 = 0, r0 = 0, l1 = 0, r1 = 0, tuneMul = 1; bool audible = false; };
+    std::array<PadGain, kMaxPads> padGain {};
+    std::array<float, kMaxPads> lastL {}, lastR {};
+    bool firstBlock = true;
+
+    // outputs during a block
+    float* const* oL = nullptr; float* const* oR = nullptr;
+
+    // transport / selection
+    bool wasPlaying = false, havePrev = false;
+    juce::int64 expectedPos = 0; double prevWallMs = -1; double prevPpqEnd = 0;
+    std::array<int, kMaxPads> rrCounter {};
+    std::array<int, kMaxPads> lastChoice {};
+    std::uint64_t freeRng = 0x9E3779B97F4A7C15ull;
+    std::array<juce::int64, kMaxPads> ordSample {}; std::array<int, kMaxPads> ordCount {};
+    bool transportPlayingThisBlock = false; juce::int64 blockStartPos = 0; bool blockPosValid = false;
+
+    // listen
+    std::atomic<bool> listening { false };
+    juce::AbstractFifo listenFifo { 256 };
+    std::array<ListenEvent, 256> listenBuf {};
+
+    // test trigger
+    struct TestHit { int pad, vel, offset; };
+    std::array<TestHit, 256> testHits {}; int testHitCount = 0;   // single-threaded tests only
+
+    EngineStats st;
+    std::atomic<int> activeVoiceCount { 0 }, activeTrackerCount { 0 };
+    std::array<std::atomic<std::uint64_t>, kMaxPads> padHits {};
+};
+
+// Selection key (DUDU-SEL-1): pure function, documented and golden-tested.
+std::uint64_t selectionHash (juce::int64 msKey, int pad, int group, int ordinal) noexcept;
+juce::int64 msKeyFromSamples (juce::int64 projectSample, double rate) noexcept;
+} // namespace sd
