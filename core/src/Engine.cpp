@@ -145,6 +145,7 @@ void Engine::publish (std::unique_ptr<KitSnapshot> s)
 
 void Engine::collectGarbage()
 {
+    std::lock_guard<std::mutex> g (reclaimMutex);   // single FIFO consumer at a time (message thread, loader, host state thread)
     const auto scope = retireFifo.read (retireFifo.getNumReady());
     for (int i = 0; i < scope.blockSize1; ++i) { delete retireSlots[(size_t) (scope.startIndex1 + i)]; retireSlots[(size_t) (scope.startIndex1 + i)] = nullptr; }
     for (int i = 0; i < scope.blockSize2; ++i) { delete retireSlots[(size_t) (scope.startIndex2 + i)]; retireSlots[(size_t) (scope.startIndex2 + i)] = nullptr; }

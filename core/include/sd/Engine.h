@@ -9,6 +9,7 @@
 #include <array>
 #include <atomic>
 #include <limits>
+#include <mutex>
 #include <memory>
 #include <vector>
 
@@ -120,8 +121,8 @@ public:
     void prepare (double hostRate, int maxBlock);   // audio must not be running (host contract)
     void releaseResources();
     void setParams (const EngineParamPtrs& p) { params = p; }
-    void publish (std::unique_ptr<KitSnapshot> s);  // wait-free hand-over; replaces an untaken pending snapshot
-    void collectGarbage();                          // frees retired snapshots; call from a timer and after publish
+    void publish (std::unique_ptr<KitSnapshot> s);  // wait-free for audio; replaces an untaken pending snapshot; any non-audio thread
+    void collectGarbage();                          // frees retired snapshots; any non-audio thread (serialised by a mutex)
     void setListening (bool on) { listening.store (on, std::memory_order_relaxed); }
     int readListen (ListenEvent* dest, int max);
     void audition (int pad, int velocity);          // UI pad click: lock-free, played at the next block start; velocity 0 = release
@@ -198,7 +199,8 @@ private:
     std::array<KitSnapshot*, 16> retiring {};             // audio thread: replaced but still referenced
     juce::AbstractFifo retireFifo { 64 };
     std::array<KitSnapshot*, 64> retireSlots {};
-    std::uint64_t generationCounter = 0;                  // message thread
+    std::atomic<std::uint64_t> generationCounter { 0 };
+    std::mutex reclaimMutex;                               // non-audio threads only: hosts may set state from a background thread
     bool pushRetired (KitSnapshot* s);
 
     // voices / trackers
