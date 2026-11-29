@@ -2,6 +2,12 @@
 #include "sd/RtCheck.h"
 #include <algorithm>
 #include <cmath>
+#if defined (__SSE2__) || defined (_M_X64) || (defined (_M_IX86_FP) && _M_IX86_FP >= 2)
+ #include <emmintrin.h>
+ #define SD_HAS_SSE 1
+#else
+ #define SD_HAS_SSE 0
+#endif
 
 namespace sd
 {
@@ -30,11 +36,13 @@ std::uint64_t selectionHash (juce::int64 msKey, int pad, int group, int ordinal)
 
 juce::int64 msKeyFromSamples (juce::int64 projectSample, double rate) noexcept
 {
-    // integer arithmetic: floor (sample * 1000 / rate) with the rate rounded to an integer (all real rates are)
+    // integer arithmetic: round-half-up (sample * 1000 / rate), the rate rounded to an integer (all real rates are).
+    // Rounding to nearest makes a note placed on a millisecond grid give the same key at every sample rate (X-15sr).
     const juce::int64 r = (juce::int64) std::llround (rate);
     if (r <= 0) return 0;
-    const juce::int64 num = projectSample * 1000;
-    return num >= 0 ? num / r : -((-num + r - 1) / r);
+    const juce::int64 num = projectSample * 1000 * 2 + r;      // 2x + r, then floor-divide by 2r
+    const juce::int64 den = 2 * r;
+    return num >= 0 ? num / den : -((-num + den - 1) / den);
 }
 
 std::unique_ptr<KitSnapshot> buildSnapshot (const Kit& kit, const std::vector<std::vector<std::shared_ptr<const SampleData>>>& samples)
@@ -454,7 +462,6 @@ void Engine::renderVoice (Voice& v, int from, int to, int n)
     const bool unity = std::abs (inc) == 1.0;
     const auto& band = sinc->band (sinc->bandFor (std::abs (inc)));
     const int taps = band.taps, half = taps / 2;
-    float kern[SincBank::kMaxTaps];
     double pos = v.pos;
     float amp = 0;
     for (int i = from; i < to; ++i)
@@ -482,12 +489,34 @@ void Engine::renderVoice (Voice& v, int from, int to, int n)
             const int p = (int) fp; const float w = (float) (fp - p);
             const float* r0 = band.table.data() + (size_t) p * (size_t) taps;
             const float* r1 = r0 + taps;
-            for (int t = 0; t < taps; ++t) kern[t] = r0[t] + w * (r1[t] - r0[t]);
             const float* s0 = sL + (ip - (half - 1));
-            float acc = 0; for (int t = 0; t < taps; ++t) acc += s0[t] * kern[t];
-            a = acc;
-            if (stereo) { const float* s1 = sR + (ip - (half - 1)); float acc2 = 0; for (int t = 0; t < taps; ++t) acc2 += s1[t] * kern[t]; b = acc2; }
-            else b = a;
+            // 4 independent partial sums in a fixed order. The SSE path and the scalar fallback perform the same IEEE
+            // single-precision operations in the same order (no FMA), so renders are bit-identical across platforms.
+            const float* s1 = stereo ? sR + (ip - (half - 1)) : s0;
+#if SD_HAS_SSE
+            const __m128 wv = _mm_set1_ps (w);
+            __m128 al = _mm_setzero_ps(), ar = _mm_setzero_ps();
+            for (int t = 0; t < taps; t += 4)
+            {
+                const __m128 k0 = _mm_loadu_ps (r0 + t), k1 = _mm_loadu_ps (r1 + t);
+                const __m128 kk = _mm_add_ps (k0, _mm_mul_ps (wv, _mm_sub_ps (k1, k0)));
+                al = _mm_add_ps (al, _mm_mul_ps (_mm_loadu_ps (s0 + t), kk));
+                if (stereo) ar = _mm_add_ps (ar, _mm_mul_ps (_mm_loadu_ps (s1 + t), kk));
+            }
+            alignas (16) float l4[4], r4[4];
+            _mm_store_ps (l4, al); _mm_store_ps (r4, ar);
+#else
+            float l4[4] = {}, r4[4] = {};
+            for (int t = 0; t < taps; t += 4)
+                for (int j = 0; j < 4; ++j)
+                {
+                    const float kk = r0[t + j] + w * (r1[t + j] - r0[t + j]);
+                    l4[j] += s0[t + j] * kk;
+                    if (stereo) r4[j] += s1[t + j] * kk;
+                }
+#endif
+            a = (l4[0] + l4[1]) + (l4[2] + l4[3]);
+            b = stereo ? (r4[0] + r4[1]) + (r4[2] + r4[3]) : a;
         }
         // region fades (source domain, relative to playback direction)
         float g = (float) v.envLevel * v.velGain * v.ramp;
