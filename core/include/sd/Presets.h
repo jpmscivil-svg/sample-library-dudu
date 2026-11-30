@@ -1,4 +1,5 @@
 #pragma once
+#include <map>
 // WS-B presets (13 §5.2, §5.4, §5.6). Everything here runs on the UI or loader thread, never on the audio thread.
 // All formats reuse the kit serialiser (kitToVar / kitFromVar) so migrations, validation and unknown-field
 // preservation are the same for every preset type.
@@ -108,14 +109,23 @@ bool validateMonolith (const juce::File& file, std::vector<MonolithEntry>& entri
 bool openMonolith (const juce::File& file, const juce::File& cacheRoot, Kit& kit, LoadReport& report, const MonolithLimits& lim = {}, juce::File* cacheDir = nullptr);
 // Keeps the monolith cache under `maxBytes`: removes whole cache folders, least recently used first, never `keep`, and
 // any leftover private/old folders older than an hour. Returns the number of folders removed.
-int pruneMonolithCache (const juce::File& cacheRoot, juce::int64 maxBytes, const juce::File& keep);
+int pruneMonolithCache (const juce::File& cacheRoot, juce::int64 maxBytes, const juce::File& keep);   // v0.2.2: NOT called
+                                       // automatically any more (GPT-V021-03) – kept for an explicit, owner-run cleanup
+// GPT-V021-03: re-extract a portable kit into the cache and return entry name -> extracted file (error: why some or all
+// could not be restored). Used when a sample that came from a .dudukitz is missing (e.g. the cache was cleared).
+std::map<juce::String, juce::File> restoreArchiveEntries (const juce::String& archive, const juce::File& cacheRoot, juce::String& error);
+// v0.2.2 (GPT-V021-03): a sample whose cached copy is gone is extracted again from the archive it came from (opens and
+// verifies the archive into the cache). Returns the extracted file, or {} with `error` (archive missing, entry damaged…).
+juce::File restoreFromArchive (const juce::String& archive, const juce::String& entry, const juce::File& cacheRoot, juce::String& error);
 // Moves `from` to `to` only if `to` does not exist – atomically (no window in which an existing file is replaced).
 bool moveFileNoReplace (const juce::File& from, const juce::File& to);
 
 // ------------------------------------------------------------------------------------------------ backups and recovery
 // Atomic save + .bak (saveKitFile) + rolling `keep` versions in <dir>/.dudu-backups/<stem>/. Also removes orphaned
 // temporary files left next to the kit by an interrupted save (older than 10 minutes, our naming pattern only).
-bool saveKitWithBackups (const Kit& kit, const juce::File& file, juce::String& error, int keep = 10);
+// v0.2.2 (GPT-V021-07): a rolling backup that cannot be written is reported in `warnings` (existing backups are never
+// damaged); the save itself still needs a verified ".bak" of the previous version.
+bool saveKitWithBackups (const Kit& kit, const juce::File& file, juce::String& error, int keep = 10, juce::StringArray* warnings = nullptr);
 extern std::function<juce::Time()> backupClockForTests;   // tests: fixed clock (several saves in one millisecond)
 juce::Array<juce::File> listBackups (const juce::File& kitFile);   // newest first (.bak excluded)
 int removeOrphanTempFiles (const juce::File& kitFile, juce::RelativeTime minAge = juce::RelativeTime::minutes (10));
@@ -131,7 +141,9 @@ class PresetIndex
 public:
     explicit PresetIndex (juce::File indexFile) : file (std::move (indexFile)) {}
     bool load();                       // false if the file was unreadable/corrupt (kept as .corrupt, index starts empty)
-    bool save() const;                 // atomic
+    bool save() const;                 // atomic; false (and lastError) if it cannot be written – or if a damaged index
+                                       // could not be preserved as .corrupt (then it is never overwritten: GPT-V021-07)
+    juce::String lastError() const { return error; }
     void setFavourite (const juce::File& preset, bool on);
     bool isFavourite (const juce::File& preset) const;
     void noteUsed (const juce::File& preset);              // most recent first, at most kMaxRecent
@@ -151,5 +163,6 @@ private:
     struct Item { bool fav = false; juce::StringArray tags; juce::int64 usedMs = 0; };
     juce::File file;
     std::map<juce::String, Item> items;   // key: full path
+    bool saveBlocked = false; mutable juce::String error;
 };
 } // namespace sd

@@ -41,6 +41,10 @@ struct SampleRef
     // its digest is never recorded silently. The plugin sets it on every digest-less reference when it saves a kit or
     // the host state (Processor::markUnverified); serialised as "identity": "pending".
     bool identityPending = false;
+    // v0.2.2 (GPT-V021-03): provenance of a sample that came out of a portable kit (.dudukitz): the archive and its entry.
+    // A cached copy is never the only record – if it is gone, the loader extracts the entry from the archive again.
+    // Serialised as "origin": { "archive": <absolute path>, "entry": <name inside the archive> }.
+    juce::String originArchive, originEntry;
 };
 
 struct Layer
@@ -173,5 +177,9 @@ bool saveKitFile (const Kit& kit, const juce::File& file, juce::String& error);
 // back before the target is replaced – a full disk or quota never leaves a truncated file in place of a good one.
 // `backupBeforeReplace`: copy an existing target to this file first (".bak").
 bool writeTextFileVerified (const juce::File& target, const juce::String& text, juce::String& error, const juce::File& backupBeforeReplace = {});
+// v0.2.2 (GPT-V021-07): copy through a temporary file, compared byte for byte (size + SHA-256) before the target is
+// replaced; an existing target is never damaged by a failed copy. NoReplace: fails if `dst` exists (atomic).
+bool copyFileVerified (const juce::File& src, const juce::File& dst, juce::String& error);
+bool copyFileVerifiedNoReplace (const juce::File& src, const juce::File& dst, juce::String& error);
 bool loadKitFile (const juce::File& file, Kit& kit, LoadReport& report);
 } // namespace sd

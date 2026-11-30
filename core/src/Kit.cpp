@@ -1,6 +1,7 @@
 #include "sd/Kit.h"
 #include "sd/Sha256.h"
 #include "sd/Dsp.h"
+#include "sd/Presets.h"
 #include <cstring>
 
 namespace sd
@@ -103,6 +104,11 @@ var sampleToVar (const SampleRef& s, const juce::File& kitDir)
     o->setProperty ("frames", s.frames);
     o->setProperty ("rate", s.rate);
     o->setProperty ("channels", s.channels);
+    if (s.originArchive.isNotEmpty())
+    {
+        auto* og = new juce::DynamicObject(); og->setProperty ("archive", s.originArchive); og->setProperty ("entry", s.originEntry);
+        o->setProperty ("origin", var (og));
+    }
     return var (o);
 }
 
@@ -112,6 +118,8 @@ SampleRef sampleFromVar (const var& v)
     s.absPath = r.str ("path"); s.relPath = r.str ("rel"); s.fileHash = r.str ("fileHash"); s.pcmDigest = r.str ("pcm");
     s.identityPending = s.pcmDigest.isEmpty() && r.str ("identity") == "pending";
     s.frames = r.int64 ("frames", 0); s.rate = r.num ("rate", 0); s.channels = r.integer ("channels", 0);
+    const var og = v.getProperty ("origin", {});
+    if (og.isObject()) { s.originArchive = og.getProperty ("archive", "").toString(); s.originEntry = og.getProperty ("entry", "").toString(); }
     return s;
 }
 } // namespace
@@ -592,8 +600,41 @@ bool writeTextFileVerified (const juce::File& target, const juce::String& text, 
     juce::MemoryBlock back;
     if (! tmp.getFile().loadFileAsData (back) || back.getSize() != bytes.size() || (bytes.size() > 0 && std::memcmp (back.getData(), bytes.data(), bytes.size()) != 0))
     { error = "the written copy of " + target.getFileName() + " is incomplete (disk full?) - the existing file was kept"; return false; }
-    if (backup != juce::File() && target.existsAsFile()) target.copyFileTo (backup);
+    if (backup != juce::File() && target.existsAsFile())
+    {   // GPT-V021-07: no new version without a good copy of the previous one
+        juce::String be;
+        if (! copyFileVerified (target, backup, be)) { error = "the previous version could not be backed up (" + be + ") - nothing was changed"; return false; }
+    }
     if (! tmp.overwriteTargetFileWithTemporary()) { error = "could not replace " + target.getFullPathName(); return false; }
+    return true;
+}
+
+namespace
+{
+bool copyToVerifiedTemp (const juce::File& src, juce::TemporaryFile& tmp, juce::String& error)
+{
+    if (! src.existsAsFile()) { error = src.getFileName() + " does not exist"; return false; }
+    const auto want = fileSha256 (src);
+    if (want.isEmpty()) { error = "cannot read " + src.getFileName(); return false; }
+    if (! src.copyFileTo (tmp.getFile()) || tmp.getFile().getSize() != src.getSize() || fileSha256 (tmp.getFile()) != want)
+    { error = "the copy of " + src.getFileName() + " is incomplete (disk full?)"; return false; }
+    return true;
+}
+} // namespace
+
+bool copyFileVerified (const juce::File& src, const juce::File& dst, juce::String& error)
+{
+    juce::TemporaryFile tmp (dst);
+    if (! copyToVerifiedTemp (src, tmp, error)) return false;
+    if (! tmp.overwriteTargetFileWithTemporary()) { error = "could not replace " + dst.getFullPathName(); return false; }
+    return true;
+}
+
+bool copyFileVerifiedNoReplace (const juce::File& src, const juce::File& dst, juce::String& error)
+{
+    juce::TemporaryFile tmp (dst);
+    if (! copyToVerifiedTemp (src, tmp, error)) return false;
+    if (! moveFileNoReplace (tmp.getFile(), dst)) { error = dst.exists() ? dst.getFileName() + " exists" : "could not create " + dst.getFullPathName(); return false; }
     return true;
 }
 

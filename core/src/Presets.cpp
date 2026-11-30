@@ -18,6 +18,8 @@ using juce::String;
 
 namespace
 {
+// GPT-V021-05/06: another instance may create the same folder at the same moment - that is success, not an error
+bool ensureDirectory (const juce::File& d) { return d.createDirectory().wasOk() || d.isDirectory(); }
 #include "MidiMapsBuiltin.inc"
 
 constexpr int kRoleCount = (int) (sizeof (kMapRoles) / sizeof (kMapRoles[0]));
@@ -75,7 +77,7 @@ bool parseDoc (const String& json, const char* format, var& doc, LoadReport& rep
 
 bool atomicWrite (const juce::File& f, const String& text, String& error)
 {
-    if (! f.getParentDirectory().createDirectory()) { error = "cannot create " + f.getParentDirectory().getFullPathName(); return false; }
+    if (! ensureDirectory (f.getParentDirectory())) { error = "cannot create " + f.getParentDirectory().getFullPathName(); return false; }
     return writeTextFileVerified (f, text, error);   // CLAUDE-V021-02
 }
 
@@ -359,7 +361,7 @@ bool collectKit (const Kit& kit, const juce::File& folder, CollectReport& rep, K
 {
     rep = {};
     const auto samples = folder.getChildFile ("Samples");
-    if (! samples.createDirectory()) { rep.errors.add ("cannot create " + samples.getFullPathName()); return false; }
+    if (! ensureDirectory (samples)) { rep.errors.add ("cannot create " + samples.getFullPathName()); return false; }
     Kit out = kit;
     std::map<String, juce::File> byHash;        // file SHA-256 -> copied file
     for (int pi = 0; pi < kMaxPads; ++pi)
@@ -381,17 +383,24 @@ bool collectKit (const Kit& kit, const juce::File& folder, CollectReport& rep, K
             if (it != byHash.end()) { dst = it->second; ++rep.shared; }
             else
             {
+                // GPT-V021-05: never check-then-replace. A name is either an identical file already there (shared) or is
+                // published with an atomic no-replace move; if another collect published that name first, its file is
+                // checked again (identical: shared; different: next name).
                 const auto stem = safeFileName (src.getFileNameWithoutExtension()); const auto ext = src.getFileExtension();
-                dst = samples.getChildFile (stem + ext);
-                for (int k = 2; dst.existsAsFile() && fileSha256 (dst) != h; ++k) dst = samples.getChildFile (stem + " (" + String (k) + ")" + ext);
-                if (! dst.existsAsFile())
+                bool placed = false; String lastErr;
+                for (int k = 1; k < 10000 && ! placed; )
                 {
-                    juce::TemporaryFile tmp (dst);
-                    if (! src.copyFileTo (tmp.getFile()) || fileSha256 (tmp.getFile()) != h || ! tmp.overwriteTargetFileWithTemporary())
-                    { rep.errors.add (where + ": copy to " + dst.getFullPathName() + " failed"); continue; }
-                    ++rep.copied;
+                    dst = samples.getChildFile (k == 1 ? stem + ext : stem + " (" + String (k) + ")" + ext);
+                    if (dst.existsAsFile())
+                    {
+                        if (fileSha256 (dst) == h) { ++rep.shared; placed = true; }   // identical file already there (re-collect)
+                        else ++k;
+                        continue;
+                    }
+                    if (copyFileVerifiedNoReplace (src, dst, lastErr)) { ++rep.copied; placed = true; continue; }
+                    if (! dst.existsAsFile()) break;            // a real copy failure (not a name taken meanwhile)
                 }
-                else ++rep.shared;   // identical file already in the folder (re-collect)
+                if (! placed) { rep.errors.add (where + ": copy to " + dst.getFullPathName() + " failed" + (lastErr.isNotEmpty() ? " (" + lastErr + ")" : String())); continue; }
                 byHash[h] = dst;
             }
             s.absPath = dst.getFullPathName(); s.relPath = {};
@@ -677,7 +686,12 @@ bool openMonolith (const juce::File& file, const juce::File& cacheRoot, Kit& kit
             }
             if (err.isNotEmpty()) { errs.add (e->name + ": " + err + " - not loaded"); part.getChildFile (nm).deleteFile(); }
         }
-        if (errs.isEmpty()) part.getChildFile ("complete").replaceWithText (stamp, false, false, "\n");   // CLAUDE-V021-01: "\n", or it never matches
+        if (errs.isEmpty())
+        {   // CLAUDE-V021-01: "\n" line endings, or it never matches; GPT-V021-07: a marker that cannot be written is
+            // reported (the copy is then re-extracted next time, never trusted without its marker)
+            String me;
+            if (! writeTextFileVerified (part.getChildFile ("complete"), stamp, me)) report.padErrors.add ("the cache marker could not be written (" + me + ") - this archive will be extracted again next time");
+        }
         for (int attempt = 0; attempt < 4 && ! cached; ++attempt)
         {
             if (! dir.exists() && moveFileNoReplace (part, dir)) { cached = true; break; }
@@ -702,6 +716,7 @@ bool openMonolith (const juce::File& file, const juce::File& cacheRoot, Kit& kit
             auto& s = pad.layers[li].sample;
             auto it = extracted.find (s.relPath);
             if (it == extracted.end()) { report.padErrors.add ("pad " + String (pi + 1) + " layer " + String ((int) li + 1) + ": \"" + s.relPath + "\" is not in the monolith – missing"); s.absPath = {}; continue; }
+            s.originArchive = file.getFullPathName(); s.originEntry = s.relPath;   // GPT-V021-03: provenance
             s.absPath = it->second.getFullPathName(); s.relPath = {};
         }
     }
@@ -738,14 +753,14 @@ int removeOrphanTempFiles (const juce::File& kitFile, juce::RelativeTime minAge)
 
 std::function<juce::Time()> backupClockForTests;
 
-bool saveKitWithBackups (const Kit& kit, const juce::File& file, String& error, int keep)
+bool saveKitWithBackups (const Kit& kit, const juce::File& file, String& error, int keep, juce::StringArray* warnings)
 {
     const auto now = backupClockForTests ? backupClockForTests() : juce::Time::getCurrentTime();
     removeOrphanTempFiles (file);
     if (file.existsAsFile() && keep > 0)
     {
         const auto dir = backupDir (file);
-        if (dir.createDirectory())
+        if (ensureDirectory (dir))
         {
             const auto stamp = now.formatted ("%Y%m%d-%H%M%S") + "-" + String (now.getMilliseconds()).paddedLeft ('0', 3);
             // BETA-B-03: every name carries a fixed-width sequence so name order == save order, even for several saves in
@@ -756,10 +771,17 @@ bool saveKitWithBackups (const Kit& kit, const juce::File& file, String& error, 
                 seq = juce::jmax (seq, existing.getFileNameWithoutExtension().fromLastOccurrenceOf ("-", false, false).getIntValue() + 1);
             auto dst = name (seq);
             while (dst.exists()) dst = name (++seq);
-            file.copyFileTo (dst);   // best effort: a failed backup never blocks the save
-            auto all = listBackups (file);
-            for (int i = keep; i < all.size(); ++i) all[i].deleteFile();
+            // GPT-V021-07: verified, published without replacing anything; a failure is reported (older backups are only
+            // pruned after a new one was written)
+            String be;
+            if (copyFileVerifiedNoReplace (file, dst, be))
+            {
+                auto all = listBackups (file);
+                for (int i = keep; i < all.size(); ++i) all[i].deleteFile();
+            }
+            else if (warnings != nullptr) warnings->add ("rolling backup not written: " + be);
         }
+        else if (warnings != nullptr) warnings->add ("rolling backup folder could not be created: " + dir.getFullPathName());
     }
     return saveKitFile (kit, file, error);
 }
@@ -797,7 +819,9 @@ bool PresetIndex::load()
     const var doc = juce::JSON::parse (file.loadFileAsString());
     if (! doc.isObject() || doc.getProperty ("format", "").toString() != "dudu.presetIndex")
     {
-        file.copyFileTo (file.withFileExtension (file.getFileExtension().substring (1) + ".corrupt"));
+        String ce;   // GPT-V021-07: the damaged index is kept; if it cannot be kept, it is never overwritten
+        if (! copyFileVerified (file, file.withFileExtension (file.getFileExtension().substring (1) + ".corrupt"), ce))
+        { saveBlocked = true; error = "the damaged favourites/recent index could not be preserved (" + ce + ") - it is left untouched"; }
         return false;
     }
     if (auto* a = doc.getProperty ("items", {}).getArray())
@@ -829,8 +853,36 @@ bool PresetIndex::save() const
         a.add (o);
     }
     doc.getDynamicObject()->setProperty ("items", a);
+    if (saveBlocked) return false;          // error says why (a damaged index that could not be preserved)
     String err;
-    return atomicWrite (file, juce::JSON::toString (doc, false), err);
+    if (! atomicWrite (file, juce::JSON::toString (doc, false), err)) { error = "favourites/recent not saved: " + err; return false; }
+    error = {};
+    return true;
+}
+
+std::map<String, juce::File> restoreArchiveEntries (const String& archive, const juce::File& cacheRoot, String& error)
+{
+    std::map<String, juce::File> out;
+    const juce::File a (archive);
+    if (archive.isEmpty()) { error = "no portable kit recorded for this sample"; return out; }
+    if (! a.existsAsFile()) { error = "its portable kit " + a.getFullPathName() + " is not there any more"; return out; }
+    Kit k; LoadReport r;
+    if (! openMonolith (a, cacheRoot, k, r)) { error = "its portable kit could not be opened: " + r.fatal; return out; }
+    for (auto& pad : k.pads)
+        for (auto& l : pad.layers)
+            if (l.sample.originEntry.isNotEmpty() && l.sample.absPath.isNotEmpty() && juce::File (l.sample.absPath).existsAsFile())
+                out[l.sample.originEntry] = juce::File (l.sample.absPath);
+    if (! r.padErrors.isEmpty()) error = r.padErrors.joinIntoString ("; ");
+    return out;
+}
+
+juce::File restoreFromArchive (const String& archive, const String& entry, const juce::File& cacheRoot, String& error)
+{
+    String e;
+    auto m = restoreArchiveEntries (archive, cacheRoot, e);
+    if (auto it = m.find (entry); it != m.end()) return it->second;
+    error = e.isNotEmpty() ? e : "\"" + entry + "\" is not in " + juce::File (archive).getFileName();
+    return {};
 }
 
 void PresetIndex::setFavourite (const juce::File& p, bool on) { items[p.getFullPathName()].fav = on; }
