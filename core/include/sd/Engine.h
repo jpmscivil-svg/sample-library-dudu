@@ -133,6 +133,7 @@ struct EngineStats
         missingSampleHits { 0 }, snapshotsTaken { 0 }, snapshotsRetired { 0 }, snapshotDeferred { 0 }, rrResets { 0 },
         // v0.1.1: transitions the host signalled with a reset (flush) instead of a position jump (GPT-M1-07/08)
         loopWrapsViaReset { 0 }, seeksViaReset { 0 }, startsViaReset { 0 },
+        stopAll { 0 },                // v0.2.1: "Stop all sounds" requests served
         stalePublishDropped { 0 },      // GPT-M1-05: snapshot with an older revision than one already published
         highRatioVoices { 0 },          // GPT-M1-12: voices started with a read ratio above the validated range (4)
         discardedOutputVoices { 0 },    // GPT-M1-09: voices started on a disabled output (rendered silently)
@@ -189,6 +190,9 @@ public:
     float takeBusPeak (int b) { return b >= 0 && b < kMaxBuses ? busPeak[(size_t) b].exchange (0.0f, std::memory_order_relaxed) : 0.0f; }
     int readListen (ListenEvent* dest, int max);
     void audition (int pad, int velocity);          // UI pad click: lock-free, played at the next block start; velocity 0 = release
+    // v0.2.1 (R3-01 decision): "Stop all sounds" – lock-free request; at the next block start every voice fades out over
+    // the 5 ms steal fade (no click), gate and one-shot alike. REAPER does not pass CC 120/123 to VST3 instruments.
+    void stopAllSounds() noexcept { stopAllRequested.store (true, std::memory_order_release); }
     const EngineStats& stats() const { return st; }
     size_t memoryFootprintBytes() const;            // engine allocations excluding sample data and shared SRC tables (B-05)
     int activeVoices() const { return activeVoiceCount.load (std::memory_order_relaxed); }
@@ -360,6 +364,7 @@ private:
 
     // listen
     std::atomic<bool> listening { false };
+    std::atomic<bool> stopAllRequested { false };
     std::atomic<bool> offline { false };
 public:
     std::int64_t slotRuns = 0;   // processing-slot runs that did work (audio thread; tests read it on that thread)

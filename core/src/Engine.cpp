@@ -1156,6 +1156,7 @@ void Engine::processPiece (float* const* outsL, float* const* outsR, int n, cons
     ++blockCounter;
     takePendingSnapshot();
     handleTransport (t, n);
+    if (stopAllRequested.exchange (false, std::memory_order_acq_rel)) { fadeAll (false); st.stopAll.fetch_add (1, std::memory_order_relaxed); }
     applyMacros();
     computePadGains (n);
     applyBudget (n);
