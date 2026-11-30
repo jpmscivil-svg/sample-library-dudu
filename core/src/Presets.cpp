@@ -1,4 +1,10 @@
 #include "sd/Presets.h"
+#if JUCE_WINDOWS
+extern "C" __declspec (dllimport) int __stdcall MoveFileExW (const wchar_t*, const wchar_t*, unsigned long);
+#else
+ #include <unistd.h>
+ #include <cstdio>
+#endif
 #include "sd/Sha256.h"
 #include <set>
 #include <map>
@@ -70,10 +76,7 @@ bool parseDoc (const String& json, const char* format, var& doc, LoadReport& rep
 bool atomicWrite (const juce::File& f, const String& text, String& error)
 {
     if (! f.getParentDirectory().createDirectory()) { error = "cannot create " + f.getParentDirectory().getFullPathName(); return false; }
-    juce::TemporaryFile tmp (f);
-    if (! tmp.getFile().replaceWithText (text, false, false, "\n")) { error = "could not write temporary file"; return false; }
-    if (! tmp.overwriteTargetFileWithTemporary()) { error = "could not replace " + f.getFullPathName(); return false; }
-    return true;
+    return writeTextFileVerified (f, text, error);   // CLAUDE-V021-02
 }
 
 String safeFileName (String s)
@@ -397,7 +400,8 @@ bool collectKit (const Kit& kit, const juce::File& folder, CollectReport& rep, K
     }
     rep.kitFile = folder.getChildFile (safeFileName (kit.name.isEmpty() ? String ("Kit") : kit.name) + ".dudukit");
     String err;
-    if (! saveKitWithBackups (out, rep.kitFile, err)) { rep.errors.add (err); return false; }
+    if (! saveKitWithBackups (out, rep.kitFile, err)) { rep.errors.add ("kit file not saved: " + err); return false; }
+    rep.saved = true;
     if (collectedKit != nullptr) *collectedKit = out;
     return rep.errors.isEmpty();
 }
@@ -521,6 +525,7 @@ bool validateMonolith (const juce::File& file, std::vector<MonolithEntry>& entri
     if (rd16 (e + 4) != 0 || rd16 (e + 6) != 0 || rd16 (e + 8) != count) { problems.add ("multi-disk archives are not supported"); return false; }
     if (cdOff == 0xFFFFFFFFu || cdSize == 0xFFFFFFFFu || count == 0xFFFF) { problems.add ("ZIP64 archives are not supported"); return false; }
     if (count > lim.maxEntries) { problems.add ("more than " + String (lim.maxEntries) + " entries"); return false; }
+    if ((juce::int64) cdSize > lim.maxCentralDirBytes) { problems.add ("central directory larger than " + String (lim.maxCentralDirBytes >> 20) + " MB"); return false; }
     const juce::int64 cdStart = (juce::int64) cdOff;
     if (cdStart + (juce::int64) cdSize > fileSize - (tailLen - eocd)) { problems.add ("central directory outside the file"); return false; }
     juce::HeapBlock<juce::uint8> cd ((size_t) cdSize + 1);
@@ -557,7 +562,7 @@ bool validateMonolith (const juce::File& file, std::vector<MonolithEntry>& entri
             if (! (lx == ".wav" || lx == ".wave" || lx == ".aif" || lx == ".aiff" || lx == ".flac" || lx == ".json")) problems.add (label + "file type not allowed");
             if ((juce::int64) me.size > lim.maxEntryBytes) problems.add (label + "larger than 1 GB");
             total += (juce::int64) me.size;
-            if (me.name == "kit.json") ++kitJson;
+            if (me.name == "kit.json") { ++kitJson; if ((juce::int64) me.size > lim.maxKitJsonBytes) problems.add (label + "kit.json larger than " + String (lim.maxKitJsonBytes >> 20) + " MB"); }
         }
         if (! lower.insert (me.name.toLowerCase()).second) problems.add (label + "name collides with another entry (case-insensitive)");
         entries.push_back (me);
@@ -593,12 +598,8 @@ bool openMonolith (const juce::File& file, const juce::File& cacheRoot, Kit& kit
     for (auto& e : entries) { const auto n = e.name.toStdString(); key.update (n.data(), n.size()); const juce::uint64 v[3] = { e.crc, e.size, e.compressedSize }; key.update (v, sizeof (v)); }
     const auto dir = cacheRoot.getChildFile (String (key.finishHex()).substring (0, 32));
     if (cacheDirOut != nullptr) *cacheDirOut = dir;
-    // the cache is reused only for the very archive file that was verified into it (path, size, mtime): any other file
-    // with the same directory – e.g. a copy with damaged sample data – is extracted and CRC-checked again
+    // the stamp names the very archive file verified into the folder (path, size, mtime)
     const String stamp = file.getFullPathName() + "\n" + String (file.getSize()) + "\n" + String (file.getLastModificationTime().toMilliseconds());
-    const bool cached = dir.getChildFile ("complete").existsAsFile() && dir.getChildFile ("complete").loadFileAsString() == stamp;
-    if (! cached) { dir.deleteRecursively(); if (! dir.createDirectory()) { report.ok = false; report.fatal = "cannot create cache folder"; return false; } }
-
     auto extract = [&] (const MonolithEntry& e, juce::OutputStream* to, juce::MemoryBlock* mem) -> String
     {
         juce::uint8 lh[30];
@@ -633,22 +634,65 @@ bool openMonolith (const juce::File& file, const juce::File& cacheRoot, Kit& kit
     kit = kitFromJson (kjson.toString(), report);
     if (! report.ok) return false;
 
-    std::map<String, juce::File> extracted;
-    int n = 0;
-    for (auto& e : entries)
+    // cache file names: <n>.<ext> in directory order (never a name from the archive)
+    std::vector<std::pair<const MonolithEntry*, String>> files;
+    { int n = 0; for (auto& e : entries) if (! (e.directory || e.name == "kit.json" || e.name.endsWithIgnoreCase (".json"))) files.push_back ({ &e, String (++n) + e.name.fromLastOccurrenceOf (".", true, false).toLowerCase() }); }
+    // GPT-BETA-08: a cache folder is used only if it is complete and every file still has the declared size and CRC
+    auto verifyDir = [&] (const juce::File& d) -> bool
     {
-        if (e.directory || e.name == "kit.json" || e.name.endsWithIgnoreCase (".json")) continue;
-        const auto out = dir.getChildFile (String (++n) + e.name.fromLastOccurrenceOf (".", true, false).toLowerCase());
-        if (! cached)
+        if (! d.getChildFile ("complete").existsAsFile()) return false;
+        juce::HeapBlock<char> buf (1 << 16);
+        for (auto& [e, nm] : files)
         {
-            juce::TemporaryFile tmp (out);
-            String err;
-            { juce::FileOutputStream os (tmp.getFile()); if (! os.openedOk()) err = "cannot write cache"; else err = extract (e, &os, nullptr); }
-            if (err.isNotEmpty() || ! tmp.overwriteTargetFileWithTemporary()) { report.padErrors.add (e.name + ": " + (err.isNotEmpty() ? err : String ("cannot write cache")) + " – not loaded"); continue; }
+            const auto f = d.getChildFile (nm);
+            if (! f.existsAsFile() || (juce::uint64) f.getSize() != e->size) return false;
+            juce::FileInputStream fi (f); if (! fi.openedOk()) return false;
+            juce::uint32 crc = 0;
+            for (;;) { const int r = fi.read (buf, 1 << 16); if (r <= 0) break; crc = crcUpdate (crc, buf, (size_t) r); }
+            if (crc != e->crc) return false;
         }
-        if (out.existsAsFile()) extracted[e.name] = out;
+        return true;
+    };
+    auto stampOf = [&] (const juce::File& d) { return d.getChildFile ("complete").existsAsFile() && d.getChildFile ("complete").loadFileAsString() == stamp; };
+    const bool stampOk = stampOf (dir);
+    bool cached = stampOk && verifyDir (dir);
+    if (stampOk && ! cached) report.padErrors.add ("the extracted copy of this monolith was damaged or changed - extracted again");
+    std::set<const MonolithEntry*> damaged;
+    if (cached)
+        for (auto& [e, nm] : files)   // the archive itself is still checked (read only): damage is reported, never hidden by the cache
+            if (auto err = extract (*e, nullptr, nullptr); err.isNotEmpty()) { damaged.insert (e); report.padErrors.add (e->name + ": " + err + " - not loaded"); }
+    if (! cached)
+    {
+        // extract into a private folder, then publish it with a no-replace rename (another instance may do the same)
+        const auto part = dir.getSiblingFile (dir.getFileName() + ".part-" + juce::Uuid().toString().substring (0, 12));
+        if (! part.createDirectory()) { report.ok = false; report.fatal = "cannot create cache folder"; return false; }
+        juce::StringArray errs;
+        for (auto& [e, nm] : files)
+        {
+            String err;
+            {
+                juce::FileOutputStream os (part.getChildFile (nm));
+                if (! os.openedOk()) err = "cannot write cache";
+                else { err = extract (*e, &os, nullptr); os.flush(); if (err.isEmpty() && os.getStatus().failed()) err = "cannot write cache"; }
+            }
+            if (err.isNotEmpty()) { errs.add (e->name + ": " + err + " - not loaded"); part.getChildFile (nm).deleteFile(); }
+        }
+        if (errs.isEmpty()) part.getChildFile ("complete").replaceWithText (stamp, false, false, "\n");   // CLAUDE-V021-01: "\n", or it never matches
+        for (int attempt = 0; attempt < 4 && ! cached; ++attempt)
+        {
+            if (! dir.exists() && moveFileNoReplace (part, dir)) { cached = true; break; }
+            if (dir.exists() && stampOf (dir) && verifyDir (dir)) { cached = true; errs.clear(); break; }   // another instance published a good copy
+            // a stale or damaged folder: move it aside atomically (it may be in use by nobody: samples load into memory)
+            const auto old = dir.getSiblingFile (dir.getFileName() + ".old-" + juce::Uuid().toString().substring (0, 12));
+            if (dir.exists() && moveFileNoReplace (dir, old)) old.deleteRecursively();
+        }
+        if (part.exists()) part.deleteRecursively();
+        report.padErrors.addArray (errs);
+        if (! cached) { report.ok = false; report.fatal = "cannot publish the extracted samples (cache folder busy)"; return false; }
     }
-    if (! cached && report.padErrors.isEmpty()) dir.getChildFile ("complete").replaceWithText (stamp);
+    std::map<String, juce::File> extracted;
+    for (auto& [e, nm] : files) { const auto out = dir.getChildFile (nm); if (out.existsAsFile() && damaged.count (e) == 0) extracted[e->name] = out; }
+    dir.getChildFile ("complete").setLastModificationTime (juce::Time::getCurrentTime());   // least-recently-used order for pruning
     for (int pi = 0; pi < kMaxPads; ++pi)
     {
         auto& pad = kit.pads[(size_t) pi];
@@ -862,5 +906,53 @@ std::vector<PresetIndex::Hit> PresetIndex::search (const juce::Array<juce::File>
                { if (a.favourite != b.favourite) return a.favourite; return a.file.getFileName().compareNatural (b.file.getFileName()) < 0; });
     if ((int) hits.size() > maxResults) hits.resize ((size_t) maxResults);
     return hits;
+}
+// ================================================================================================= v0.2.1 file helpers
+bool moveFileNoReplace (const juce::File& from, const juce::File& to)
+{
+    // GPT-BETA-10: never a check-then-replace. Windows: MoveFileExW without MOVEFILE_REPLACE_EXISTING fails if `to`
+    // exists. POSIX: files are published with link() (fails with EEXIST) + unlink; directories with rename(), which
+    // refuses a non-empty target, after an explicit check for an empty or file target.
+   #if JUCE_WINDOWS
+    return MoveFileExW (from.getFullPathName().toWideCharPointer(), to.getFullPathName().toWideCharPointer(), 0x8 /* MOVEFILE_WRITE_THROUGH, never MOVEFILE_REPLACE_EXISTING */) != 0;
+   #else
+    if (from.isDirectory())
+    {
+        if (to.exists()) return false;
+        return ::rename (from.getFullPathName().toRawUTF8(), to.getFullPathName().toRawUTF8()) == 0 && to.isDirectory();
+    }
+    if (::link (from.getFullPathName().toRawUTF8(), to.getFullPathName().toRawUTF8()) != 0) return false;
+    ::unlink (from.getFullPathName().toRawUTF8());
+    return true;
+   #endif
+}
+
+int pruneMonolithCache (const juce::File& cacheRoot, juce::int64 maxBytes, const juce::File& keep)
+{
+    if (! cacheRoot.isDirectory()) return 0;
+    struct D { juce::File f; juce::int64 bytes; juce::Time used; };
+    std::vector<D> dirs; juce::int64 total = 0; int removed = 0;
+    const auto now = juce::Time::getCurrentTime();
+    for (auto& d : cacheRoot.findChildFiles (juce::File::findDirectories, false))
+    {
+        const auto name = d.getFileName();
+        if (name.contains (".part-") || name.contains (".old-"))
+        {   // leftovers of an interrupted extraction (another instance may still be writing a fresh one)
+            if (now - d.getLastModificationTime() > juce::RelativeTime::hours (1) && d.deleteRecursively()) ++removed;
+            continue;
+        }
+        juce::int64 b = 0; for (auto& f : d.findChildFiles (juce::File::findFiles, false)) b += f.getSize();
+        const auto c = d.getChildFile ("complete");
+        dirs.push_back ({ d, b, c.existsAsFile() ? c.getLastModificationTime() : d.getLastModificationTime() });   // "complete" is touched on every use
+        total += b;
+    }
+    std::sort (dirs.begin(), dirs.end(), [] (const D& a, const D& b) { return a.used < b.used; });   // least recently used first
+    for (auto& d : dirs)
+    {
+        if (total <= maxBytes) break;
+        if (d.f == keep) continue;
+        if (d.f.deleteRecursively()) { total -= d.bytes; ++removed; }
+    }
+    return removed;
 }
 } // namespace sd

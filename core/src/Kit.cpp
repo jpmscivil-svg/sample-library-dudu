@@ -1,6 +1,7 @@
 #include "sd/Kit.h"
 #include "sd/Sha256.h"
 #include "sd/Dsp.h"
+#include <cstring>
 
 namespace sd
 {
@@ -572,10 +573,26 @@ bool decodeState (const void* data, size_t size, Kit& kit, juce::String& instanc
 bool saveKitFile (const Kit& kit, const juce::File& file, juce::String& error)
 {
     const auto json = juce::JSON::toString (kitToVar (kit, file.getParentDirectory()), false);
-    juce::TemporaryFile tmp (file);
-    if (! tmp.getFile().replaceWithText (json, false, false, "\n")) { error = "could not write temporary file"; return false; }
-    if (file.existsAsFile()) file.copyFileTo (file.withFileExtension (file.getFileExtension().substring (1) + ".bak"));
-    if (! tmp.overwriteTargetFileWithTemporary()) { error = "could not replace " + file.getFullPathName(); return false; }
+    return writeTextFileVerified (file, json, error, file.withFileExtension (file.getFileExtension().substring (1) + ".bak"));
+}
+
+bool writeTextFileVerified (const juce::File& target, const juce::String& text, juce::String& error, const juce::File& backup)
+{
+    const std::string bytes = text.replace ("\r\n", "\n").toStdString();
+    juce::TemporaryFile tmp (target);
+    {
+        juce::FileOutputStream os (tmp.getFile());
+        if (os.failedToOpen()) { error = "could not write temporary file: " + os.getStatus().getErrorMessage(); return false; }
+        os.setPosition (0); os.truncate();
+        const bool wrote = bytes.empty() || os.write (bytes.data(), bytes.size());
+        os.flush();
+        if (! wrote || os.getStatus().failed()) { error = "could not write " + target.getFileName() + ": " + os.getStatus().getErrorMessage() + " (disk full?)"; return false; }
+    }
+    juce::MemoryBlock back;
+    if (! tmp.getFile().loadFileAsData (back) || back.getSize() != bytes.size() || (bytes.size() > 0 && std::memcmp (back.getData(), bytes.data(), bytes.size()) != 0))
+    { error = "the written copy of " + target.getFileName() + " is incomplete (disk full?) - the existing file was kept"; return false; }
+    if (backup != juce::File() && target.existsAsFile()) target.copyFileTo (backup);
+    if (! tmp.overwriteTargetFileWithTemporary()) { error = "could not replace " + target.getFullPathName(); return false; }
     return true;
 }
 

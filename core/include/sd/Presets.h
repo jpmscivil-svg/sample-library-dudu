@@ -70,18 +70,23 @@ struct CollectReport
     int copied = 0, shared = 0;          // files copied; references that shared an already-copied file
     juce::StringArray missing, changed, errors, unverified;
     juce::File kitFile;
+    bool saved = false;                  // v0.2.1 (GPT-BETA-07): the kit file was written by THIS operation
+    bool complete() const { return saved && missing.isEmpty() && changed.isEmpty() && errors.isEmpty(); }
 };
 // Writes <folder>/<kit name>.dudukit + <folder>/Samples/… (copies, verified by SHA-256; originals untouched). A sample
 // that is missing or whose bytes no longer match its stored file hash is NOT copied and keeps its original reference.
 bool collectKit (const Kit& kit, const juce::File& folder, CollectReport& report, Kit* collectedKit = nullptr);
 
 // ------------------------------------------------------------------------------------------------ monolith (.dudukitz)
+#define SD_PRESETS_V021 1   // v0.2.1 API (tests compiled against the beta candidate check for it)
 struct MonolithLimits
 {
     int maxEntries = 4096;
     juce::int64 maxEntryBytes = (juce::int64) 1 << 30;   // 1 GB
     juce::int64 maxTotalBytes = (juce::int64) 4 << 30;   // 4 GB
     double maxRatio = 200.0;
+    juce::int64 maxCentralDirBytes = (juce::int64) 8 << 20;   // v0.2.1 (GPT-BETA-09): metadata bounded before allocation
+    juce::int64 maxKitJsonBytes = (juce::int64) 16 << 20;
 };
 struct MonolithEntry
 {
@@ -97,7 +102,15 @@ bool writeMonolith (const Kit& kit, const juce::File& file, juce::String& error,
 bool validateMonolith (const juce::File& file, std::vector<MonolithEntry>& entries, juce::StringArray& problems, const MonolithLimits& lim = {});
 // Validates, extracts (streamed, byte-capped, CRC-checked) to cacheRoot/<generated>/<n>.<ext> and returns the kit with
 // its layers pointing at the extracted files. Nothing is ever written to a path taken from the archive.
+// v0.2.1 (GPT-BETA-08): a cache folder is reused only if every extracted file still has the size and CRC the archive
+// declares; extraction goes to a private folder that is published with a no-replace rename, so several instances can
+// open the same archive at the same time.
 bool openMonolith (const juce::File& file, const juce::File& cacheRoot, Kit& kit, LoadReport& report, const MonolithLimits& lim = {}, juce::File* cacheDir = nullptr);
+// Keeps the monolith cache under `maxBytes`: removes whole cache folders, least recently used first, never `keep`, and
+// any leftover private/old folders older than an hour. Returns the number of folders removed.
+int pruneMonolithCache (const juce::File& cacheRoot, juce::int64 maxBytes, const juce::File& keep);
+// Moves `from` to `to` only if `to` does not exist – atomically (no window in which an existing file is replaced).
+bool moveFileNoReplace (const juce::File& from, const juce::File& to);
 
 // ------------------------------------------------------------------------------------------------ backups and recovery
 // Atomic save + .bak (saveKitFile) + rolling `keep` versions in <dir>/.dudu-backups/<stem>/. Also removes orphaned

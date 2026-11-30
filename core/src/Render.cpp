@@ -1,4 +1,5 @@
 #include "sd/Render.h"
+#include "sd/Presets.h"
 #include <cmath>
 
 namespace sd
@@ -105,8 +106,10 @@ RenderPadResult renderPadToNewFile (const Kit& kit, int pad, const std::vector<s
         const float* ch[2] = { l.data(), rr.data() };
         if (! w->writeFromFloatArrays (ch, 2, (int) l.size())) { r.ok = false; r.error = "write failed (disk full?)"; return r; }
     }
-    if (target.exists()) { r.ok = false; r.error = "a file with this name appeared during the render - not overwritten"; return r; }
-    if (! tmp.getFile().moveFileTo (target)) { r.ok = false; r.error = "could not move the render into place"; return r; }
+    // GPT-BETA-10: published with an atomic no-replace move – if another instance or program created the target
+    // meanwhile, this render fails and nothing is overwritten
+    if (! moveFileNoReplace (tmp.getFile(), target))
+    { r.ok = false; r.error = target.exists() ? "a file with this name appeared during the render - not overwritten" : "could not move the render into place"; return r; }
     return r;
 }
 } // namespace sd

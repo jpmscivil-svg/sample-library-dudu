@@ -169,5 +169,9 @@ void sanitizeMacros (Kit& kit, LoadReport* report);
 
 // Atomic file save with .bak (spec 13 §5.4)
 bool saveKitFile (const Kit& kit, const juce::File& file, juce::String& error);
+// v0.2.1 (CLAUDE-V021-02): writes `text` ("\n" line endings) to a temporary file, checks every write and reads the bytes
+// back before the target is replaced – a full disk or quota never leaves a truncated file in place of a good one.
+// `backupBeforeReplace`: copy an existing target to this file first (".bak").
+bool writeTextFileVerified (const juce::File& target, const juce::String& text, juce::String& error, const juce::File& backupBeforeReplace = {});
 bool loadKitFile (const juce::File& file, Kit& kit, LoadReport& report);
 } // namespace sd
