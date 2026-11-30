@@ -410,28 +410,44 @@ Kit kitFromJson (const juce::String& json, LoadReport& report)
 
 juce::String routingManifest (const Kit& kit, const juce::String& instanceId)
 {
-    // DUDU-ROUTING-V1 manifest read by the REAPER companion script (spec 13 §9). Only outputs actually used by a pad.
-    static const char* cols[] = { "#e4572e", "#29a3d1", "#9bc53d", "#f2b134", "#b07cc6", "#5bc0be", "#ff7aa2", "#c0c0c0" };
+    // DUDU-ROUTING-V1 manifest read by the REAPER companion script (spec 13 §9): one entry per aux output that something
+    // feeds. Proper JSON (names may hold quotes, backslashes, non-ASCII); colour = the bus's or the first pad's colour.
+    // Optional fields (beta): "sources" = pad/bus names feeding the output, for the script's preview.
     std::array<bool, kNumOutputs> used {};
     std::array<String, kNumOutputs> firstName;
-    for (auto& p : kit.pads)
+    std::array<juce::uint32, kNumOutputs> colour {};
+    std::array<juce::StringArray, kNumOutputs> sources;
+    auto feed = [&] (int o, const String& name, juce::uint32 col)
     {
-        if (! p.used) continue;
-        // v2: a pad routed into a bus feeds the bus's output; the output is named after the bus
-        const bool viaBus = p.bus >= 0 && p.bus < kMaxBuses && kit.buses[(size_t) p.bus].used;
-        const int o = viaBus ? kit.buses[(size_t) p.bus].output : p.output;
-        if (o > 0 && ! used[(size_t) o]) { used[(size_t) o] = true; firstName[(size_t) o] = viaBus ? kit.buses[(size_t) p.bus].name : p.name; }
+        if (o <= 0 || o >= kNumOutputs) return;
+        if (! used[(size_t) o]) { used[(size_t) o] = true; firstName[(size_t) o] = name; colour[(size_t) o] = col; }
+        sources[(size_t) o].addIfNotAlreadyThere (name);
+    };
+    for (int b = 0; b < kMaxBuses; ++b)
+    {
+        const auto& bu = kit.buses[(size_t) b];
+        bool fed = false; for (auto& p : kit.pads) fed |= p.used && p.bus == b;
+        if (bu.used && fed) feed (bu.output, bu.name.isNotEmpty() ? bu.name : "Bus " + String (b + 1), bu.colour);
     }
-    String m = "DUDU-ROUTING-V1{\"instance\":\"" + instanceId + "\",\"outs\":[";
-    bool first = true;
+    for (auto& p : kit.pads)
+        if (p.used && ! (p.bus >= 0 && p.bus < kMaxBuses && kit.buses[(size_t) p.bus].used))
+            feed (p.output, p.name, p.colour);
+    juce::Array<var> outs;
     for (int o = 1; o < kNumOutputs; ++o)
         if (used[(size_t) o])
         {
-            m << (first ? "" : ",") << "{\"ch\":" << (1 + 2 * o) << ",\"name\":\"" << ("Dudu " + String (o) + " " + firstName[(size_t) o]).replace ("\"", "'") << "\",\"color\":\"" << cols[(o - 1) % 8] << "\"}";
-            first = false;
+            auto* e = new juce::DynamicObject();
+            e->setProperty ("ch", 1 + 2 * o);
+            e->setProperty ("name", "Dudu " + String (o + 1) + " " + firstName[(size_t) o]);
+            e->setProperty ("color", "#" + String::toHexString ((int) (colour[(size_t) o] & 0xffffffu)).paddedLeft ('0', 6).toLowerCase());
+            juce::Array<var> src; for (auto& n : sources[(size_t) o]) src.add (n);
+            e->setProperty ("sources", src);
+            outs.add (var (e));
         }
-    m << "]}DUDU-END";
-    return m;
+    auto* root = new juce::DynamicObject();
+    root->setProperty ("instance", instanceId);
+    root->setProperty ("outs", outs);
+    return "DUDU-ROUTING-V1" + juce::JSON::toString (var (root), true) + "DUDU-END";
 }
 
 juce::MemoryBlock encodeState (const Kit& kit, const juce::String& instanceId, const juce::var& extraState)
