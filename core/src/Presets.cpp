@@ -605,7 +605,7 @@ bool openMonolith (const juce::File& file, const juce::File& cacheRoot, Kit& kit
     // generated cache folder: hash of the directory records (names, CRCs, sizes) – a different archive never reuses it
     Sha256 key;
     for (auto& e : entries) { const auto n = e.name.toStdString(); key.update (n.data(), n.size()); const juce::uint64 v[3] = { e.crc, e.size, e.compressedSize }; key.update (v, sizeof (v)); }
-    const auto dir = cacheRoot.getChildFile (String (key.finishHex()).substring (0, 32));
+    auto dir = cacheRoot.getChildFile (String (key.finishHex()).substring (0, 32));
     if (cacheDirOut != nullptr) *cacheDirOut = dir;
     // the stamp names the very archive file verified into the folder (path, size, mtime)
     const String stamp = file.getFullPathName() + "\n" + String (file.getSize()) + "\n" + String (file.getLastModificationTime().toMilliseconds());
@@ -684,7 +684,7 @@ bool openMonolith (const juce::File& file, const juce::File& cacheRoot, Kit& kit
                 if (! os.openedOk()) err = "cannot write cache";
                 else { err = extract (*e, &os, nullptr); os.flush(); if (err.isEmpty() && os.getStatus().failed()) err = "cannot write cache"; }
             }
-            if (err.isNotEmpty()) { errs.add (e->name + ": " + err + " - not loaded"); part.getChildFile (nm).deleteFile(); }
+            if (err.isNotEmpty()) { errs.add (e->name + ": " + err + " - not loaded"); part.getChildFile (nm).deleteFile(); damaged.insert (e); }
         }
         if (errs.isEmpty())
         {   // CLAUDE-V021-01: "\n" line endings, or it never matches; GPT-V021-07: a marker that cannot be written is
@@ -692,11 +692,21 @@ bool openMonolith (const juce::File& file, const juce::File& cacheRoot, Kit& kit
             String me;
             if (! writeTextFileVerified (part.getChildFile ("complete"), stamp, me)) report.padErrors.add ("the cache marker could not be written (" + me + ") - this archive will be extracted again next time");
         }
+        // GPT-V022-03: an operation never destroys the last verified copy. A folder that verifies (complete marker, every
+        // file the declared size and CRC) is kept and used, whoever published it - also when this archive is a damaged
+        // copy (its damaged entries are reported and not loaded). An existing folder is replaced only by a COMPLETE
+        // extraction; an incomplete one goes to its own folder beside it.
         for (int attempt = 0; attempt < 4 && ! cached; ++attempt)
         {
             if (! dir.exists() && moveFileNoReplace (part, dir)) { cached = true; break; }
-            if (dir.exists() && stampOf (dir) && verifyDir (dir)) { cached = true; errs.clear(); break; }   // another instance published a good copy
-            // a stale or damaged folder: move it aside atomically (it may be in use by nobody: samples load into memory)
+            if (dir.exists() && verifyDir (dir)) { cached = true; break; }
+            if (! errs.isEmpty())
+            {
+                const auto own = dir.getSiblingFile (dir.getFileName() + "-partial-" + juce::Uuid().toString().substring (0, 12));
+                if (moveFileNoReplace (part, own)) { dir = own; cached = true; }
+                break;
+            }
+            // a stale or damaged folder, and this extraction is complete: move it aside atomically, then publish
             const auto old = dir.getSiblingFile (dir.getFileName() + ".old-" + juce::Uuid().toString().substring (0, 12));
             if (dir.exists() && moveFileNoReplace (dir, old)) old.deleteRecursively();
         }
@@ -704,6 +714,7 @@ bool openMonolith (const juce::File& file, const juce::File& cacheRoot, Kit& kit
         report.padErrors.addArray (errs);
         if (! cached) { report.ok = false; report.fatal = "cannot publish the extracted samples (cache folder busy)"; return false; }
     }
+    if (cacheDirOut != nullptr) *cacheDirOut = dir;
     std::map<String, juce::File> extracted;
     for (auto& [e, nm] : files) { const auto out = dir.getChildFile (nm); if (out.existsAsFile() && damaged.count (e) == 0) extracted[e->name] = out; }
     dir.getChildFile ("complete").setLastModificationTime (juce::Time::getCurrentTime());   // least-recently-used order for pruning
@@ -715,7 +726,14 @@ bool openMonolith (const juce::File& file, const juce::File& cacheRoot, Kit& kit
         {
             auto& s = pad.layers[li].sample;
             auto it = extracted.find (s.relPath);
-            if (it == extracted.end()) { report.padErrors.add ("pad " + String (pi + 1) + " layer " + String ((int) li + 1) + ": \"" + s.relPath + "\" is not in the monolith – missing"); s.absPath = {}; continue; }
+            if (it == extracted.end())
+            {   // GPT-V022-05: say which it is - damaged inside the archive, or not in it at all
+                bool inArchive = false; for (auto& [e, nm] : files) inArchive = inArchive || e->name == s.relPath;
+                report.padErrors.add ("pad " + String (pi + 1) + " layer " + String ((int) li + 1) + ": \"" + s.relPath + "\" "
+                                      + (inArchive ? "is damaged inside the portable kit - not loaded (silent)" : "is not in the portable kit - missing (silent)"));
+                if (inArchive) { s.originArchive = file.getFullPathName(); s.originEntry = s.relPath; }   // still its provenance
+                s.absPath = {}; continue;
+            }
             s.originArchive = file.getFullPathName(); s.originEntry = s.relPath;   // GPT-V021-03: provenance
             s.absPath = it->second.getFullPathName(); s.relPath = {};
         }
@@ -860,7 +878,7 @@ bool PresetIndex::save() const
     return true;
 }
 
-std::map<String, juce::File> restoreArchiveEntries (const String& archive, const juce::File& cacheRoot, String& error)
+std::map<String, juce::File> restoreArchiveEntries (const String& archive, const juce::File& cacheRoot, String& error, juce::StringArray* damagedEntries)
 {
     std::map<String, juce::File> out;
     const juce::File a (archive);
@@ -872,6 +890,7 @@ std::map<String, juce::File> restoreArchiveEntries (const String& archive, const
         for (auto& l : pad.layers)
             if (l.sample.originEntry.isNotEmpty() && l.sample.absPath.isNotEmpty() && juce::File (l.sample.absPath).existsAsFile())
                 out[l.sample.originEntry] = juce::File (l.sample.absPath);
+            else if (damagedEntries != nullptr && l.sample.originEntry.isNotEmpty()) damagedEntries->addIfNotAlreadyThere (l.sample.originEntry);
     if (! r.padErrors.isEmpty()) error = r.padErrors.joinIntoString ("; ");
     return out;
 }

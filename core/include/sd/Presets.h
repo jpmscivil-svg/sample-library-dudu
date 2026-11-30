@@ -113,7 +113,8 @@ int pruneMonolithCache (const juce::File& cacheRoot, juce::int64 maxBytes, const
                                        // automatically any more (GPT-V021-03) – kept for an explicit, owner-run cleanup
 // GPT-V021-03: re-extract a portable kit into the cache and return entry name -> extracted file (error: why some or all
 // could not be restored). Used when a sample that came from a .dudukitz is missing (e.g. the cache was cleared).
-std::map<juce::String, juce::File> restoreArchiveEntries (const juce::String& archive, const juce::File& cacheRoot, juce::String& error);
+std::map<juce::String, juce::File> restoreArchiveEntries (const juce::String& archive, const juce::File& cacheRoot, juce::String& error,
+                                                       juce::StringArray* damagedEntries = nullptr);   // entries damaged inside the archive
 // v0.2.2 (GPT-V021-03): a sample whose cached copy is gone is extracted again from the archive it came from (opens and
 // verifies the archive into the cache). Returns the extracted file, or {} with `error` (archive missing, entry damaged…).
 juce::File restoreFromArchive (const juce::String& archive, const juce::String& entry, const juce::File& cacheRoot, juce::String& error);
