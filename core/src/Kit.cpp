@@ -578,7 +578,8 @@ bool saveKitFile (const Kit& kit, const juce::File& file, juce::String& error)
 
 bool writeTextFileVerified (const juce::File& target, const juce::String& text, juce::String& error, const juce::File& backup)
 {
-    const std::string bytes = text.replace ("\r\n", "\n").toStdString();
+    std::string bytes; { const std::string raw = text.toStdString(); bytes.reserve (raw.size());   // CRLF -> LF in one pass (String::replace is quadratic)
+      for (size_t i = 0; i < raw.size(); ++i) if (! (raw[i] == '\r' && i + 1 < raw.size() && raw[i + 1] == '\n')) bytes.push_back (raw[i]); }
     juce::TemporaryFile tmp (target);
     {
         juce::FileOutputStream os (tmp.getFile());
