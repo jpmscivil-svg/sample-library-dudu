@@ -87,6 +87,9 @@ struct Bus
 // "bus.<b>.fx.<slot>.<param>", "master.fx.<slot>.<param>". Unknown paths are kept and ignored.
 struct MacroTarget { juce::String path; double min = 0, max = 1; };
 struct Macro { juce::String name; std::vector<MacroTarget> targets; double value = 0.0; };   // value 0..1 (mirrors macroN parameter)
+// v0.2.1 (GPT-BETA-11): macro targets are bounded before they reach the engine
+constexpr int kMaxMacroTargetsPerMacro = 64;
+constexpr int kMaxMacroTargetsTotal = 256;
 
 struct Envelope
 {
@@ -158,6 +161,11 @@ juce::var migrateToCurrent (const juce::var& v, LoadReport& report);
 juce::MemoryBlock encodeState (const Kit& kit, const juce::String& instanceId, const juce::var& extraState);
 bool decodeState (const void* data, size_t size, Kit& kit, juce::String& instanceId, juce::var& extraState, LoadReport& report);
 juce::String routingManifest (const Kit& kit, const juce::String& instanceId);
+// Supported value range of a macro target path ("pad.3.level", "bus.0.fx.1.threshDb", …) in this kit; false if the
+// path does not name a target that exists (GPT-BETA-11).
+bool macroTargetRange (const Kit& kit, const juce::String& path, double& lo, double& hi);
+// Drops non-finite targets, clamps min/max into each target's range and caps the counts; problems go to `report`.
+void sanitizeMacros (Kit& kit, LoadReport* report);
 
 // Atomic file save with .bak (spec 13 §5.4)
 bool saveKitFile (const Kit& kit, const juce::File& file, juce::String& error);

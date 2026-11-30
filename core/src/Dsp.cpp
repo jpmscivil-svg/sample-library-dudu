@@ -137,9 +137,11 @@ bool process (SlotState& st, BlockType type, const float* p, double fs, float* L
         {
             if (changed)
             {
-                if (p[1] == 0) st.bq[0].setIdentity(); else st.bq[0].setLowShelf (fs, p[0], p[1]);
-                if (p[3] == 0) st.bq[1].setIdentity(); else st.bq[1].setPeak (fs, std::min<double> (p[2], 0.45 * fs), p[4], p[3]);
-                if (p[6] == 0) st.bq[2].setIdentity(); else st.bq[2].setHighShelf (fs, std::min<double> (p[5], 0.45 * fs), p[6]);
+                // GPT-BETA-01: a band at exactly 0 dB is bypassed AND its filter history cleared, so re-enabling it starts
+                // from rest (it never replays audio from before), and a silent block with the band off can sleep.
+                if (p[1] == 0) { st.bq[0].setIdentity(); st.bq[0].reset(); } else st.bq[0].setLowShelf (fs, p[0], p[1]);
+                if (p[3] == 0) { st.bq[1].setIdentity(); st.bq[1].reset(); } else st.bq[1].setPeak (fs, std::min<double> (p[2], 0.45 * fs), p[4], p[3]);
+                if (p[6] == 0) { st.bq[2].setIdentity(); st.bq[2].reset(); } else st.bq[2].setHighShelf (fs, std::min<double> (p[5], 0.45 * fs), p[6]);
                 st.coeffsValid = true;
             }
             if (p[1] != 0) biquadRun (st.bq[0], L, R, n);

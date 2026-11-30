@@ -122,11 +122,16 @@ std::unique_ptr<KitSnapshot> buildSnapshot (const Kit& kit, const std::vector<st
         s->anySoloBus |= kb.solo;
     }
     s->masterFx = rtSlots (kit.masterFx, true);
+    s->macroTargets.reserve ((size_t) kMaxMacroTargetsTotal);
     for (int m = 0; m < kNumMacros; ++m)
         for (auto& t : kit.macros[(size_t) m].targets)
         {
+            // GPT-BETA-11: bounded count, finite values, clamped into the target's range – also for kits built in code
+            if ((int) s->macroTargets.size() >= kMaxMacroTargetsTotal) break;
+            double lo, hi;
+            if (! std::isfinite (t.min) || ! std::isfinite (t.max) || ! macroTargetRange (kit, t.path, lo, hi)) continue;
             juce::StringArray tk; tk.addTokens (t.path, ".", "");
-            RtMacroTarget mt; mt.macro = (std::uint8_t) m; mt.min = (float) t.min; mt.max = (float) t.max;
+            RtMacroTarget mt; mt.macro = (std::uint8_t) m; mt.min = (float) juce::jlimit (lo, hi, t.min); mt.max = (float) juce::jlimit (lo, hi, t.max);
             auto slotParam = [&] (const std::vector<RtSlot>& fx, int kitSlot, const juce::String& name, std::int16_t& slotOut, std::int16_t& paramOut)
             {
                 for (size_t k = 0; k < fx.size(); ++k)
@@ -194,6 +199,7 @@ void Engine::prepare (double rate, int block)
     clearProcessingState();
     fadeSamples = std::max (1, (int) std::lround (cfg.fadeMs * 0.001 * hostRate));
     shortFadeSamples = std::max (1, (int) std::lround (cfg.shortFadeMs * 0.001 * hostRate));
+    gainRampLen = std::max (1, (int) std::lround (kGainRampMs * 0.001 * hostRate));
     resetSelection(); havePrev = false; firstBlock = true; prevWallMs = -1;
     takePendingSnapshot();
     collectGarbage();
@@ -778,8 +784,7 @@ void Engine::computePadGains (int)
         const double th = (pan + 1.0) * quarterPi;
         const float tl = g * (float) (std::cos (th) * 1.4142135623730951), tr = g * (float) (std::sin (th) * 1.4142135623730951);
         auto& pg = padGain[(size_t) i];
-        pg.l0 = firstBlock ? tl : lastL[(size_t) i]; pg.r0 = firstBlock ? tr : lastR[(size_t) i];
-        pg.l1 = tl; pg.r1 = tr; lastL[(size_t) i] = tl; lastR[(size_t) i] = tr;
+        pg.gl.set (tl, gainRampLen, firstBlock); pg.gr.set (tr, gainRampLen, firstBlock);
         pg.tuneMul = tune == 0.0f ? 1.0f : (float) std::pow (2.0, (double) tune / 12.0);
     }
     firstBlock = false;
@@ -836,7 +841,6 @@ void Engine::renderVoice (Voice& v, int from, int to, int n)
     juce::int64 rendered = 0;
     const double start = (double) l.start, end = (double) l.end;
     const auto& env = v.snap->pads[(size_t) v.pad].env;
-    const float invN = 1.0f / (float) n;
     const bool unity = std::abs (inc) == 1.0 && ! penvPad;
     const auto& band = sinc->band (sinc->bandFor (std::abs (inc) * penvMax));
     const int taps = band.taps, half = taps / 2;
@@ -846,7 +850,8 @@ void Engine::renderVoice (Voice& v, int from, int to, int n)
     const double distEnd = forward ? end - v.pos : v.pos - start + 1;
     const bool checkIn = fadeIn > 0 && distStart < fadeIn;
     const bool checkOut = fadeOut > 0 && distEnd - span < fadeOut;
-    const float l0 = unityGain ? 1.0f : pg.l0, dl = unityGain ? 0.0f : pg.l1 - pg.l0, r0 = unityGain ? 1.0f : pg.r0, dr = unityGain ? 0.0f : pg.r1 - pg.r0;
+    const bool rampG = ! unityGain && (pg.gl.ramping() || pg.gr.ramping());   // GPT-BETA-12: fixed-length ramps
+    const float cgl = unityGain ? 1.0f : pg.gl.target, cgr = unityGain ? 1.0f : pg.gr.target;
     const float velGain = v.velGain;
     const bool fading = v.fading;
     double pos = v.pos;
@@ -933,8 +938,7 @@ void Engine::renderVoice (Voice& v, int from, int to, int n)
             float g = (float) envLevel * velGain * ramp;
             if (checkIn) { const double dIn = forward ? pk - start : (end - 1) - pk; if (dIn < fadeIn) g *= (float) (dIn / fadeIn); }
             if (checkOut) { const double dOut = forward ? end - pk : pk - start + 1; if (dOut < fadeOut) g *= (float) (dOut / fadeOut); }
-            const float kf = (float) (i + 1) * invN;
-            const float gl = l0 + dl * kf, gr = r0 + dr * kf;
+            const float gl = rampG ? pg.gl.at (i) : cgl, gr = rampG ? pg.gr.at (i) : cgr;
             if (mix) { L[i] += a * g * gl; R[i] += b * g * gr; }
             amp = std::max (amp, std::abs (g));
             pos = cpos[k + 1];   // = pk + inc without a pitch envelope (identical arithmetic)
@@ -1079,12 +1083,11 @@ void Engine::finishMix (int n)
 {
     if (current == nullptr || mixCap <= 0) return;
     constexpr double quarterPi = 0.78539816339744830962;
-    const float invN = 1.0f / (float) n;
-    auto addInto = [n, invN] (float* dL, float* dR, const float* sL, const float* sR, float l0, float l1, float r0, float r1)
+    auto addInto = [n] (float* dL, float* dR, const float* sL, const float* sR, const GainRamp& gl, const GainRamp& gr)
     {
         if (dL == nullptr) return;
-        const float dl = l1 - l0, dr = r1 - r0;
-        for (int i = 0; i < n; ++i) { const float k = (float) (i + 1) * invN; dL[i] += sL[i] * (l0 + dl * k); dR[i] += sR[i] * (r0 + dr * k); }
+        if (! gl.ramping() && ! gr.ramping()) { const float a = gl.target, b = gr.target; for (int i = 0; i < n; ++i) { dL[i] += sL[i] * a; dR[i] += sR[i] * b; } return; }
+        for (int i = 0; i < n; ++i) { dL[i] += sL[i] * gl.at (i); dR[i] += sR[i] * gr.at (i); }
     };
     // 1. pads with processing: chain on the pad sum, then the pad's level/pan into its bus or output
     for (auto pi : current->fxPads)
@@ -1104,7 +1107,7 @@ void Engine::finishMix (int n)
             if (! busTouched[(size_t) rp.bus]) { std::fill (dL, dL + n, 0.0f); std::fill (dR, dR + n, 0.0f); busTouched[(size_t) rp.bus] = true; }
         }
         else { dL = oL[rp.output]; dR = oR[rp.output]; }
-        addInto (dL, dR, L, R, pg.l0, pg.l1, pg.r0, pg.r1);
+        addInto (dL, dR, L, R, pg.gl, pg.gr);
         padTouched[(size_t) pi] = false;
     }
     // 2. buses: chain, then bus level/pan (mute/solo) into the bus output
@@ -1119,9 +1122,9 @@ void Engine::finishMix (int n)
         const double th = (pan + 1.0) * quarterPi;
         const float tl = g * (float) (std::cos (th) * 1.4142135623730951), tr = g * (float) (std::sin (th) * 1.4142135623730951);
         auto& bg = busGain[(size_t) b];
-        const float l0 = busGainInit[(size_t) b] ? busLastL[(size_t) b] : tl, r0 = busGainInit[(size_t) b] ? busLastR[(size_t) b] : tr;
+        const float l0 = busGainInit[(size_t) b] ? bg.gl.current() : tl, r0 = busGainInit[(size_t) b] ? bg.gr.current() : tr;
+        bg.gl.set (tl, gainRampLen, ! busGainInit[(size_t) b]); bg.gr.set (tr, gainRampLen, ! busGainInit[(size_t) b]);
         busGainInit[(size_t) b] = true;
-        bg.l0 = l0; bg.r0 = r0; bg.l1 = tl; bg.r1 = tr; busLastL[(size_t) b] = tl; busLastR[(size_t) b] = tr;
         if (! busTouched[(size_t) b] && ! tail) continue;
         float* L = busBufPtr (b, 0); float* R = busBufPtr (b, 1);
         if (! busTouched[(size_t) b]) { std::fill (L, L + n, 0.0f); std::fill (R, R + n, 0.0f); }
@@ -1131,7 +1134,7 @@ void Engine::finishMix (int n)
             float pl = 0, pr = 0; for (int i = 0; i < n; ++i) { pl = std::max (pl, std::abs (L[i])); pr = std::max (pr, std::abs (R[i])); }
             bumpPeak (busPeak[(size_t) b], std::max (pl * std::max (l0, tl), pr * std::max (r0, tr)));
         }
-        addInto (oL[rb.output], oR[rb.output], L, R, l0, tl, r0, tr);
+        addInto (oL[rb.output], oR[rb.output], L, R, bg.gl, bg.gr);
         busTouched[(size_t) b] = false;
     }
     // 3. master chain on the main output
@@ -1194,6 +1197,8 @@ void Engine::processPiece (float* const* outsL, float* const* outsR, int n, cons
             bumpPeak (outPeak[(size_t) o], p);
         }
     sampleClock += (std::uint64_t) n;
+    for (auto& pg : padGain) { pg.gl.advance (n); pg.gr.advance (n); }
+    for (auto& bg : busGain) { bg.gl.advance (n); bg.gr.advance (n); }
     removeFinished (trackers); removeFinished (overflow);
     float pk = 0;
     for (int o = 0; o < kNumOutputs; ++o) if (outsL[o] != nullptr) pk = std::max (pk, std::max (std::abs (outsL[o][n - 1]), std::abs (outsR[o][n - 1])));

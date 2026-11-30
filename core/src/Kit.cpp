@@ -1,5 +1,6 @@
 #include "sd/Kit.h"
 #include "sd/Sha256.h"
+#include "sd/Dsp.h"
 
 namespace sd
 {
@@ -395,7 +396,78 @@ Kit kitFromVar (const juce::var& in, LoadReport& report)
     }
     else if (! padsVar.isVoid())
         report.padErrors.add ("\"pads\" is not a list – no pads loaded");
+    sanitizeMacros (kit, &report);   // GPT-BETA-11 (after the pads: slot ranges depend on their processing)
     return kit;
+}
+
+bool macroTargetRange (const Kit& kit, const juce::String& path, double& lo, double& hi)
+{
+    juce::StringArray tk; tk.addTokens (path, ".", "");
+    auto slotRange = [&] (const std::vector<Slot>& fx, int slot, const juce::String& name)
+    {
+        if (slot < 0 || slot >= (int) fx.size()) return false;
+        const auto t = dsp::blockTypeFromName (fx[(size_t) slot].type.toRawUTF8());
+        const int pi = dsp::paramIndex (t, name.toRawUTF8()); if (pi < 0) return false;
+        lo = dsp::paramInfo (t)[pi].min; hi = dsp::paramInfo (t)[pi].max; return true;
+    };
+    auto isInt = [] (const juce::String& x) { return x.isNotEmpty() && x.containsOnly ("0123456789"); };
+    if (tk.size() >= 3 && tk[0] == "pad" && isInt (tk[1]))
+    {
+        const int p = tk[1].getIntValue(); if (p < 0 || p >= kMaxPads) return false;
+        if (tk.size() == 3)
+        {
+            if (tk[2] == "level") { lo = -96; hi = 12; return true; }
+            if (tk[2] == "pan") { lo = -1; hi = 1; return true; }
+            if (tk[2] == "tune") { lo = -48; hi = 48; return true; }
+            if (tk[2] == "cutoff") { lo = 20; hi = 20000; return true; }
+            if (tk[2] == "res") { lo = 0; hi = 1; return true; }
+            return false;
+        }
+        return tk.size() == 5 && tk[2] == "fx" && isInt (tk[3]) && slotRange (kit.pads[(size_t) p].fx, tk[3].getIntValue(), tk[4]);
+    }
+    if (tk.size() >= 3 && tk[0] == "bus" && isInt (tk[1]))
+    {
+        const int b = tk[1].getIntValue(); if (b < 0 || b >= kMaxBuses) return false;
+        if (tk.size() == 3)
+        {
+            if (tk[2] == "level") { lo = -96; hi = 12; return true; }
+            if (tk[2] == "pan") { lo = -1; hi = 1; return true; }
+            return false;
+        }
+        return tk.size() == 5 && tk[2] == "fx" && isInt (tk[3]) && slotRange (kit.buses[(size_t) b].fx, tk[3].getIntValue(), tk[4]);
+    }
+    if (tk.size() == 4 && tk[0] == "master" && tk[1] == "fx" && isInt (tk[2])) return slotRange (kit.masterFx, tk[2].getIntValue(), tk[3]);
+    return false;
+}
+
+void sanitizeMacros (Kit& kit, LoadReport* report)
+{
+    int total = 0, dropped = 0, capped = 0, clamped = 0;
+    for (auto& m : kit.macros)
+    {
+        std::vector<MacroTarget> keep;
+        for (auto& t : m.targets)
+        {
+            if (! std::isfinite (t.min) || ! std::isfinite (t.max)) { ++dropped; continue; }
+            if ((int) keep.size() >= kMaxMacroTargetsPerMacro || total >= kMaxMacroTargetsTotal) { ++capped; continue; }
+            double lo, hi;
+            if (macroTargetRange (kit, t.path, lo, hi))
+            {
+                const double a = juce::jlimit (lo, hi, t.min), b = juce::jlimit (lo, hi, t.max);
+                if (a != t.min || b != t.max) ++clamped;
+                t.min = a; t.max = b;
+            }
+            keep.push_back (t); ++total;
+        }
+        m.targets = std::move (keep);
+    }
+    if (report != nullptr)
+    {
+        if (dropped > 0) report->padErrors.add ("macro targets with non-finite ranges dropped: " + juce::String (dropped));
+        if (capped > 0) report->padErrors.add ("macro targets over the limit (" + juce::String (kMaxMacroTargetsPerMacro) + " per macro, "
+                                               + juce::String (kMaxMacroTargetsTotal) + " in total) dropped: " + juce::String (capped));
+        if (clamped > 0) report->padErrors.add ("macro target ranges clamped to the target's range: " + juce::String (clamped));
+    }
 }
 
 juce::String kitToJson (const Kit& kit, const juce::File& kitDir) { return juce::JSON::toString (kitToVar (kit, kitDir), true); }   // compact

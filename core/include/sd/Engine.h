@@ -284,10 +284,27 @@ private:
     std::uint64_t ageCounter = 0;
     int fadeSamples = 240, shortFadeSamples = 24;
 
-    // per-block pad gains (smoothed, linear across the block)
-    struct PadGain { float l0 = 0, r0 = 0, l1 = 0, r1 = 0, tuneMul = 1; bool audible = false; dsp::SvfCoeffs svf; };
+    // v0.2.1 (GPT-BETA-12): gain smoothing with a fixed length in samples (kGainRampMs), independent of the callback
+    // size: a new target set at a block start ramps linearly from the current value; the ramp continues across blocks.
+    // Identical parameter changes at identical sample positions give identical output at any block size.
+    struct GainRamp
+    {
+        float g0 = 0, step = 0, target = 0; int pos = 0, len = 0;
+        float current() const noexcept { return pos >= len ? target : g0 + step * (float) pos; }
+        void set (float t, int rampLen, bool jump) noexcept
+        {
+            if (jump) { g0 = target = t; step = 0; pos = len = 0; return; }
+            if (t == target) return;                                  // a running ramp continues unchanged
+            const float c = current(); g0 = c; target = t; len = rampLen; pos = 0; step = (t - c) / (float) rampLen;
+        }
+        float at (int i) const noexcept { const int k = pos + i + 1; return k >= len ? target : g0 + step * (float) k; }
+        bool ramping() const noexcept { return pos < len; }
+        void advance (int n) noexcept { pos = pos + n >= len ? len : pos + n; }
+    };
+    static constexpr double kGainRampMs = 5.0;
+    int gainRampLen = 240;
+    struct PadGain { GainRamp gl, gr; float tuneMul = 1; bool audible = false; dsp::SvfCoeffs svf; };
     std::array<PadGain, kMaxPads> padGain {};
-    std::array<float, kMaxPads> lastL {}, lastR {};
     // v2 mixing: per-pad buffers (pads with processing) and bus buffers, preallocated in prepare (kMixCap samples);
     // blocks longer than kMixCap are processed in pieces
     int mixCap = 0;
@@ -303,8 +320,8 @@ private:
         std::array<std::array<float, dsp::kMaxParams>, kMaxSlots> masterEff {};
     };
     std::unique_ptr<MixState> mix { std::make_unique<MixState>() };
-    struct BusGain { float l0 = 0, r0 = 0, l1 = 0, r1 = 0; };
-    std::array<BusGain, kMaxBuses> busGain {}; std::array<float, kMaxBuses> busLastL {}, busLastR {}; std::array<bool, kMaxBuses> busGainInit {};
+    struct BusGain { GainRamp gl, gr; };
+    std::array<BusGain, kMaxBuses> busGain {}; std::array<bool, kMaxBuses> busGainInit {};
     void clearProcessingState();
     std::uint64_t sampleClock = 0;   // samples since prepare / reset (absolute control-rate phase of processing slots)
     std::array<float, kNumMacros> macroVal {};
