@@ -75,7 +75,7 @@ static std::vector<RtSlot> rtSlots (const std::vector<Slot>& fx, bool allowLimit
 std::unique_ptr<KitSnapshot> buildSnapshot (const Kit& kit, const std::vector<std::vector<std::shared_ptr<const SampleData>>>& samples)
 {
     auto s = std::make_unique<KitSnapshot>();
-    s->quality = kit.quality; s->rrResetNote = kit.rrResetNote; s->maxVoices = juce::jlimit (8, 128, kit.maxVoices);
+    s->quality = kit.quality; s->highQualityRender = kit.highQualityRender; s->rrResetNote = kit.rrResetNote; s->maxVoices = juce::jlimit (8, 128, kit.maxVoices);
     for (int i = 0; i < kMaxPads; ++i)
     {
         const auto& p = kit.pads[(size_t) i];
@@ -975,7 +975,8 @@ void Engine::renderVoice (Voice& v, int from, int to, int n)
 void Engine::renderRange (int from, int to, int n)
 {
     if (from >= to) return;
-    const bool high = current == nullptr || current->quality == Quality::High;
+    const bool high = current == nullptr || current->quality == Quality::High
+                      || (current->highQualityRender && offline.load (std::memory_order_relaxed));   // opt-in, off by default
     auto run = [&] (Voice& v)
     {
         if (! v.on) return;

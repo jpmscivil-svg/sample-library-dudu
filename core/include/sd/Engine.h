@@ -72,6 +72,7 @@ struct KitSnapshot
     std::array<RtPad, kMaxPads> pads;
     std::array<std::vector<NoteTarget>, 128> byNote;
     Quality quality = Quality::High;
+    bool highQualityRender = false;   // 13 §4.6: Draft live, High when rendering offline (opt-in)
     int rrResetNote = -1;
     int maxVoices = 64;
     std::array<RtBus, kMaxBuses> buses;        // v2
@@ -181,6 +182,7 @@ public:
     bool publish (std::unique_ptr<KitSnapshot> s);
     void collectGarbage();                          // frees retired snapshots; any non-audio thread (serialised by a mutex)
     void setListening (bool on) { listening.store (on, std::memory_order_relaxed); }
+    void setOffline (bool on) { offline.store (on, std::memory_order_relaxed); }   // host offline render (13 §4.6 switch)
     // Meters (beta, mixer/routing views): computed only while listening (editor open), so a closed editor costs nothing.
     // Peak since the last read, linear; read-and-clear from the UI thread.
     float takeOutputPeak (int o) { return o >= 0 && o < kNumOutputs ? outPeak[(size_t) o].exchange (0.0f, std::memory_order_relaxed) : 0.0f; }
@@ -341,6 +343,7 @@ private:
 
     // listen
     std::atomic<bool> listening { false };
+    std::atomic<bool> offline { false };
     std::array<std::atomic<float>, kNumOutputs> outPeak {};
     std::array<std::atomic<float>, kMaxBuses> busPeak {};
     static void bumpPeak (std::atomic<float>& a, float v) noexcept { if (v > a.load (std::memory_order_relaxed)) a.store (v, std::memory_order_relaxed); }
