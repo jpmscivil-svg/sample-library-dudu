@@ -344,6 +344,10 @@ private:
     // listen
     std::atomic<bool> listening { false };
     std::atomic<bool> offline { false };
+public:
+    std::int64_t slotRuns = 0;   // processing-slot runs that did work (audio thread; tests read it on that thread)
+    std::size_t fxPadCount() const { return current != nullptr ? current->fxPads.size() : 0; }
+private:
     std::array<std::atomic<float>, kNumOutputs> outPeak {};
     std::array<std::atomic<float>, kMaxBuses> busPeak {};
     static void bumpPeak (std::atomic<float>& a, float v) noexcept { if (v > a.load (std::memory_order_relaxed)) a.store (v, std::memory_order_relaxed); }

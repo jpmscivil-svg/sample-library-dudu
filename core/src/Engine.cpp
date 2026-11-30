@@ -1095,7 +1095,7 @@ void Engine::finishMix (int n)
         if (! padTouched[(size_t) pi] && ! tail) continue;   // silent and asleep: no work (the slot clocks are absolute)
         float* L = padBufPtr (pi, 0); float* R = padBufPtr (pi, 1);
         if (! padTouched[(size_t) pi]) { std::fill (L, L + n, 0.0f); std::fill (R, R + n, 0.0f); }
-        for (size_t k = 0; k < rp.fx.size(); ++k) dsp::process (slots[k], rp.fx[k].type, mix->padEff[(size_t) pi][k].data(), hostRate, L, R, n, sampleClock);
+        for (size_t k = 0; k < rp.fx.size(); ++k) slotRuns += dsp::process (slots[k], rp.fx[k].type, mix->padEff[(size_t) pi][k].data(), hostRate, L, R, n, sampleClock) ? 1 : 0;
         const auto& pg = padGain[(size_t) pi];
         float* dL; float* dR;
         if (rp.bus >= 0)
@@ -1125,7 +1125,7 @@ void Engine::finishMix (int n)
         if (! busTouched[(size_t) b] && ! tail) continue;
         float* L = busBufPtr (b, 0); float* R = busBufPtr (b, 1);
         if (! busTouched[(size_t) b]) { std::fill (L, L + n, 0.0f); std::fill (R, R + n, 0.0f); }
-        for (size_t k = 0; k < rb.fx.size(); ++k) dsp::process (slots[k], rb.fx[k].type, mix->busEff[(size_t) b][k].data(), hostRate, L, R, n, sampleClock);
+        for (size_t k = 0; k < rb.fx.size(); ++k) slotRuns += dsp::process (slots[k], rb.fx[k].type, mix->busEff[(size_t) b][k].data(), hostRate, L, R, n, sampleClock) ? 1 : 0;
         if (listening.load (std::memory_order_relaxed))
         {
             float pl = 0, pr = 0; for (int i = 0; i < n; ++i) { pl = std::max (pl, std::abs (L[i])); pr = std::max (pr, std::abs (R[i])); }
@@ -1136,7 +1136,7 @@ void Engine::finishMix (int n)
     }
     // 3. master chain on the main output
     if (! current->masterFx.empty() && oL[0] != nullptr)
-        for (size_t k = 0; k < current->masterFx.size(); ++k) dsp::process (mix->masterSlot[k], current->masterFx[k].type, mix->masterEff[k].data(), hostRate, oL[0], oR[0], n, sampleClock);
+        for (size_t k = 0; k < current->masterFx.size(); ++k) slotRuns += dsp::process (mix->masterSlot[k], current->masterFx[k].type, mix->masterEff[k].data(), hostRate, oL[0], oR[0], n, sampleClock) ? 1 : 0;
 }
 
 void Engine::processPiece (float* const* outsL, float* const* outsR, int n, const juce::MidiBuffer& midi, const Transport& t, int eventFrom, int eventTo)
