@@ -103,6 +103,7 @@ bool openMonolith (const juce::File& file, const juce::File& cacheRoot, Kit& kit
 // Atomic save + .bak (saveKitFile) + rolling `keep` versions in <dir>/.dudu-backups/<stem>/. Also removes orphaned
 // temporary files left next to the kit by an interrupted save (older than 10 minutes, our naming pattern only).
 bool saveKitWithBackups (const Kit& kit, const juce::File& file, juce::String& error, int keep = 10);
+extern std::function<juce::Time()> backupClockForTests;   // tests: fixed clock (several saves in one millisecond)
 juce::Array<juce::File> listBackups (const juce::File& kitFile);   // newest first (.bak excluded)
 int removeOrphanTempFiles (const juce::File& kitFile, juce::RelativeTime minAge = juce::RelativeTime::minutes (10));
 // Loads the kit; if the file itself is unusable (not JSON, not a kit), tries .bak and then the backups, newest first.

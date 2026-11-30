@@ -692,17 +692,26 @@ int removeOrphanTempFiles (const juce::File& kitFile, juce::RelativeTime minAge)
     return removed;
 }
 
+std::function<juce::Time()> backupClockForTests;
+
 bool saveKitWithBackups (const Kit& kit, const juce::File& file, String& error, int keep)
 {
+    const auto now = backupClockForTests ? backupClockForTests() : juce::Time::getCurrentTime();
     removeOrphanTempFiles (file);
     if (file.existsAsFile() && keep > 0)
     {
         const auto dir = backupDir (file);
         if (dir.createDirectory())
         {
-            const auto stamp = juce::Time::getCurrentTime().formatted ("%Y%m%d-%H%M%S") + "-" + String (juce::Time::getCurrentTime().getMilliseconds()).paddedLeft ('0', 3);
-            auto dst = dir.getChildFile (file.getFileNameWithoutExtension() + " " + stamp + file.getFileExtension());
-            for (int k = 2; dst.exists(); ++k) dst = dir.getChildFile (file.getFileNameWithoutExtension() + " " + stamp + "-" + String (k) + file.getFileExtension());
+            const auto stamp = now.formatted ("%Y%m%d-%H%M%S") + "-" + String (now.getMilliseconds()).paddedLeft ('0', 3);
+            // BETA-B-03: every name carries a fixed-width sequence so name order == save order, even for several saves in
+            // the same millisecond (a "-2" suffix used to sort before the plain name)
+            auto name = [&] (int k) { return dir.getChildFile (file.getFileNameWithoutExtension() + " " + stamp + "-" + String (k).paddedLeft ('0', 4) + file.getFileExtension()); };
+            int seq = 0;
+            for (auto& existing : dir.findChildFiles (juce::File::findFiles, false, file.getFileNameWithoutExtension() + " " + stamp + "-*" + file.getFileExtension()))
+                seq = juce::jmax (seq, existing.getFileNameWithoutExtension().fromLastOccurrenceOf ("-", false, false).getIntValue() + 1);
+            auto dst = name (seq);
+            while (dst.exists()) dst = name (++seq);
             file.copyFileTo (dst);   // best effort: a failed backup never blocks the save
             auto all = listBackups (file);
             for (int i = keep; i < all.size(); ++i) all[i].deleteFile();
