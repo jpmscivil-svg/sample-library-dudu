@@ -938,7 +938,10 @@ int pruneMonolithCache (const juce::File& cacheRoot, juce::int64 maxBytes, const
         const auto name = d.getFileName();
         if (name.contains (".part-") || name.contains (".old-"))
         {   // leftovers of an interrupted extraction (another instance may still be writing a fresh one)
-            if (now - d.getLastModificationTime() > juce::RelativeTime::hours (1) && d.deleteRecursively()) ++removed;
+            juce::Time newest = d.getLastModificationTime();   // a folder's own time cannot be set on every OS: its files decide
+            const auto kids = d.findChildFiles (juce::File::findFiles, false);
+            if (! kids.isEmpty()) { newest = kids[0].getLastModificationTime(); for (auto& f : kids) newest = std::max (newest, f.getLastModificationTime()); }
+            if (now - newest > juce::RelativeTime::hours (1) && d.deleteRecursively()) ++removed;
             continue;
         }
         juce::int64 b = 0; for (auto& f : d.findChildFiles (juce::File::findFiles, false)) b += f.getSize();

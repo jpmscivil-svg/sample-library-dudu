@@ -106,6 +106,12 @@ RenderPadResult renderPadToNewFile (const Kit& kit, int pad, const std::vector<s
         const float* ch[2] = { l.data(), rr.data() };
         if (! w->writeFromFloatArrays (ch, 2, (int) l.size())) { r.ok = false; r.error = "write failed (disk full?)"; return r; }
     }
+    {   // CLAUDE-V021-02: buffered writes can fail at the final flush – the file must hold every frame before it is published
+        std::unique_ptr<juce::AudioFormatReader> rd (juce::WavAudioFormat().createReaderFor (tmp.getFile().createInputStream().release(), true));
+        const juce::int64 dataBytes = (juce::int64) l.size() * 2 * (opt.bitsPerSample / 8);
+        if (rd == nullptr || rd->lengthInSamples != (juce::int64) l.size() || tmp.getFile().getSize() < dataBytes)
+        { r.ok = false; r.error = "the rendered file is incomplete (disk full?) - nothing was written"; return r; }
+    }
     // GPT-BETA-10: published with an atomic no-replace move – if another instance or program created the target
     // meanwhile, this render fails and nothing is overwritten
     if (! moveFileNoReplace (tmp.getFile(), target))
