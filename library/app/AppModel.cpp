@@ -22,26 +22,68 @@ fs::RootKind kindFrom (const std::string& s)
 }
 } // namespace
 
+// N09 SLD-G1a-003: protection first, writable stores second. Saved roots are read through a READ-ONLY connection and
+// registered before any writable store is created or migrated. A saved root that now overlaps, was swapped, or became
+// a link stops the session (fail closed: nothing writable is opened). A saved source that is offline keeps protecting
+// through its recorded identity. A failed save of a new root un-registers it again.
 bool AppModel::open (const std::string& dataDir, const std::string& exePath, std::string& error)
 {
     exe_ = exePath;
     appDir_ = s8 (p8 (exePath).parent_path());
     dataDir_ = dataDir;
     std::error_code ec;
-    fsys::create_directories (p8 (dataDir_), ec);                       // the data root itself (owner-chosen or portable default)
+    if (! fsys::exists (p8 (dataDir_), ec)) fsys::create_directory (p8 (dataDir_), ec);   // the data root itself only (its parent must exist)
     if (ec) { error = "cannot create the data folder: " + ec.message(); return false; }
     if (auto s = reg_.add ("data", dataDir_, fs::RootKind::Data); ! s.ok) { error = "data folder refused: " + s.error + " " + s.detail; return false; }
     writer_ = std::make_unique<fs::SafeWriter> (reg_);
+    // 1. bootstrap protection from the saved roots (read-only)
+    if (fsys::exists (p8 (dataDir_) / "userdata.sqlite", ec))
+    {
+        store::Db ro;
+        if (auto r = ro.openReadOnly (reg_, "data", "userdata.sqlite"); ! r.ok) { error = "user data unreadable: " + r.message; return false; }
+        std::vector<store::Row> cols;
+        ro.query ("SELECT name FROM pragma_table_info('roots')", {}, cols);
+        bool hasId = false; for (auto& c : cols) hasId |= std::get<std::string> (c[0]) == "fs_volume";
+        std::vector<store::Row> rows;
+        auto q = ro.query (hasId ? "SELECT id, path, kind, fs_volume, fs_id_hi, fs_id_lo FROM roots ORDER BY added_at"
+                                 : "SELECT id, path, kind, NULL, NULL, NULL FROM roots ORDER BY added_at", {}, rows);
+        if (! q.ok) { error = "saved roots unreadable: " + q.message; return false; }
+        for (auto& r : rows)
+        {
+            const auto id = std::get<std::string> (r[0]); const auto path = std::get<std::string> (r[1]); const auto kind = std::get<std::string> (r[2]);
+            const bool protectedKind = kind == "source" || kind == "protected";
+            fs::FileIdentity saved; const bool haveSaved = std::holds_alternative<std::int64_t> (r[3]);
+            if (haveSaved) { saved.volume = (std::uint64_t) std::get<std::int64_t> (r[3]); saved.idHigh = (std::uint64_t) std::get<std::int64_t> (r[4]); saved.idLow = (std::uint64_t) std::get<std::int64_t> (r[5]); }
+            auto s = reg_.add (id, path, kindFrom (kind));
+            if (s.ok && haveSaved && reg_.find (id)->identity != saved)
+            {   // a different folder now sits at the saved path
+                if (protectedKind)
+                {   // conservative: protect BOTH the new folder at the path and the old identity (it may reappear)
+                    reg_.addOffline (id + "-previous", path, kindFrom (kind), saved);
+                    failed_.push_back ({ id, path, kind, "replaced by another folder (both protected)" });
+                    continue;
+                }
+                reg_.remove (id);
+                failed_.push_back ({ id, path, kind, "replaced by another folder (not used)" });
+                continue;
+            }
+            if (s.ok) continue;
+            const bool unavailable = s.error == "open_failed" || s.error == "root_unavailable";
+            if (unavailable && protectedKind && haveSaved) { reg_.addOffline (id, path, kindFrom (kind), saved); failed_.push_back ({ id, path, kind, "offline (still protected)" }); continue; }
+            if (unavailable && ! protectedKind) { failed_.push_back ({ id, path, kind, "unavailable" }); continue; }
+            error = "protection unresolved for saved " + kind + " root " + path + ": " + s.error + " " + s.detail;
+            return false;                                                   // fail closed
+        }
+    }
+    // 2. writable stores, only now
     if (auto r = ud_.open (reg_, "data"); ! r.ok) { error = "user data: " + r.message; return false; }
     if (auto r = idx_.open (reg_, "data"); ! r.ok) { error = "index: " + r.message; return false; }
-    // saved roots: re-registered at every start (identity + disjointness checked again)
-    std::vector<store::Row> rows;
-    ud_.db().query ("SELECT id, path, kind FROM roots ORDER BY added_at", {}, rows);
-    for (auto& r : rows)
-    {
-        const auto id = std::get<std::string> (r[0]); const auto path = std::get<std::string> (r[1]); const auto kind = std::get<std::string> (r[2]);
-        if (auto s = reg_.add (id, path, kindFrom (kind)); ! s.ok) failed_.push_back ({ id, path, kind, s.error });
-    }
+    // record identities of roots saved before identities were stored
+    for (auto& root : reg_.roots())
+        if (root.kind != fs::RootKind::Data)
+            ud_.db().run ("UPDATE roots SET fs_volume=?, fs_id_hi=?, fs_id_lo=? WHERE id=? AND fs_volume IS NULL",
+                          { (std::int64_t) root.identity.volume, (std::int64_t) root.identity.idHigh, (std::int64_t) root.identity.idLow, root.id });
+    ud_.db().exec ("PRAGMA wal_checkpoint(TRUNCATE)");
     pool_ = std::make_unique<worker::WorkerPool> (exe_, writer_.get(), "data");
     return true;
 }
@@ -50,7 +92,16 @@ fs::Status AppModel::addRoot (const std::string& path, fs::RootKind kind, const 
 {
     const std::string id = prefix + "-" + std::to_string (std::time (nullptr)) + "-" + std::to_string (reg_.roots().size());
     if (auto s = reg_.add (id, path, kind); ! s.ok) return s;
-    ud_.db().run ("INSERT INTO roots (id, path, kind, added_at) VALUES (?,?,?,?)", { id, path, std::string (kindName (kind)), (std::int64_t) std::time (nullptr) });
+    const auto& ident = reg_.find (id)->identity;
+    store::Db::Tx tx (ud_.db());
+    auto r = tx.active() ? ud_.db().run ("INSERT INTO roots (id, path, kind, added_at, fs_volume, fs_id_hi, fs_id_lo) VALUES (?,?,?,?,?,?,?)",
+                                         { id, path, std::string (kindName (kind)), (std::int64_t) std::time (nullptr),
+                                           (std::int64_t) ident.volume, (std::int64_t) ident.idHigh, (std::int64_t) ident.idLow })
+                         : store::DbResult { false, 0, tx.beginResult().message };
+    if (r.ok) r = tx.commit();
+    if (r.ok) r = ud_.db().exec ("PRAGMA wal_checkpoint(TRUNCATE)");   // the read-only bootstrap reads the main file only
+    if (r.ok) r = ud_.db().verifyFiles();
+    if (! r.ok) { reg_.remove (id); return fs::Status::fail ("root_not_saved", r.message); }
     return fs::Status::good();
 }
 

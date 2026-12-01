@@ -264,6 +264,10 @@ Status RootRegistry::add (const std::string& id, const std::string& path, RootKi
     // disjointness: compare by identity along the ancestor chains (catches junction/symlink/subst aliases) and by
     // final normalised path (catches different spellings of the same location)
     const auto mine = ancestorIdentities (path);
+    if (isWritable (kind))
+        for (const auto& o : offline_)
+            if (std::find (mine.begin(), mine.end(), o.identity) != mine.end())
+                return Status::fail ("not_disjoint", path + " is inside offline " + toString (o.kind) + " root " + o.path);
     const auto myFinal = finalPath (h.h);
     for (const auto& o : roots_)
     {
@@ -559,6 +563,36 @@ Status deleteTreeWin (HANDLE dir, int depth)
 }
 } // namespace
 
+// ================================================================ directory locks (Windows)
+DirLock::~DirLock() { for (auto* h : handles_) if (h && h != INVALID_HANDLE_VALUE) CloseHandle ((HANDLE) h); }
+
+bool DirLock::stillValid() const
+{
+    if (! status.ok || handles_.empty()) return false;
+    HANDLE dir = (HANDLE) handles_.back();
+    FileIdentity id; DWORD a = 0;
+    if (! sld::fs::identityOf (dir, id, &a) || id != identity) return false;
+    return containedWin (dir, rootId_);
+}
+
+std::unique_ptr<DirLock> SafeWriter::lockDirectory (const std::string& rootId, const std::string& relDir) const
+{
+    std::unique_ptr<DirLock> L (new DirLock());
+    const Root* root = writableRoot (reg_, rootId, L->status); if (! root) return L;
+    L->rootId_ = root->identity;
+    std::vector<std::string> comps;
+    if (! relDir.empty()) { if (auto s = splitRelativePath (relDir, comps); ! s.ok) { L->status = s; return L; } }
+    comps.push_back ("x");                                       // openParentChain stops at the parent of the last component
+    OpenedParent parent;
+    if (auto s = openParentChain (*root, comps, true, parent); ! s.ok) { L->status = s; return L; }
+    for (auto& h : parent.locks) { L->handles_.push_back (h.h); h.h = INVALID_HANDLE_VALUE; }
+    DWORD a = 0; sld::fs::identityOf (parent.dir.h, L->identity, &a);
+    L->handles_.push_back (parent.dir.h); parent.dir.h = INVALID_HANDLE_VALUE;
+    L->absPath = relDir.empty() ? root->path : joinWin (root->path, relDir);
+    L->status = Status::good();
+    return L;
+}
+
 SafeWriter::DirResult SafeWriter::makePrivateDir (const std::string& rootId, const std::string& rel, bool lowLabel) const
 {
     DirResult d;
@@ -728,6 +762,10 @@ Status RootRegistry::add (const std::string& id, const std::string& path, RootKi
     struct stat st {}; ::fstat (h.fd, &st);
     const Root r { id, path, kind, identityOf (st) };
     const auto mine = ancestorIdentities (path);
+    if (isWritable (kind))
+        for (const auto& o : offline_)
+            if (std::find (mine.begin(), mine.end(), o.identity) != mine.end())
+                return Status::fail ("not_disjoint", path + " is inside offline " + toString (o.kind) + " root " + o.path);
     for (const auto& o : roots_)
     {
         if (isWritable (o.kind) == isWritable (kind)) continue;
@@ -943,6 +981,37 @@ Status deleteTreeP (int dirfd, int depth)
 }
 } // namespace
 
+// ================================================================ directory locks (POSIX: pins, re-proved on demand)
+DirLock::~DirLock() { if (fd_ >= 0) ::close (fd_); }
+
+bool DirLock::stillValid() const
+{
+    if (! status.ok || fd_ < 0) return false;
+    struct stat st {};
+    if (::fstat (fd_, &st) != 0 || sld::fs::identityOf (st) != identity) return false;
+    if (! containedPosix (fd_, rootId_)) return false;
+    struct stat byPath {};
+    return ::stat (absPath.c_str(), &byPath) == 0 && sld::fs::identityOf (byPath) == identity;   // the path still names it
+}
+
+std::unique_ptr<DirLock> SafeWriter::lockDirectory (const std::string& rootId, const std::string& relDir) const
+{
+    std::unique_ptr<DirLock> L (new DirLock());
+    const Root* root = writableRootP (reg_, rootId, L->status); if (! root) return L;
+    L->rootId_ = root->identity;
+    std::vector<std::string> comps;
+    if (! relDir.empty()) { if (auto s = splitRelativePath (relDir, comps); ! s.ok) { L->status = s; return L; } }
+    comps.push_back ("x");
+    Fd parent;
+    if (auto s = openParentP (*root, comps, true, parent); ! s.ok) { L->status = s; return L; }
+    struct stat st {}; ::fstat (parent.fd, &st);
+    L->identity = sld::fs::identityOf (st);
+    L->fd_ = parent.fd; parent.fd = -1;
+    L->absPath = relDir.empty() ? root->path : root->path + "/" + relDir;
+    L->status = Status::good();
+    return L;
+}
+
 SafeWriter::DirResult SafeWriter::makePrivateDir (const std::string& rootId, const std::string& rel, bool) const
 {
     DirResult d;
@@ -1060,6 +1129,17 @@ bool ownerTokenMatches (const RootRegistry& reg, const std::string& rootId, cons
     if (! f) return false;
     char buf[128]; const size_t n = std::fread (buf, 1, sizeof buf, f); std::fclose (f);
     return std::string (buf, n) == token;
+}
+
+
+void RootRegistry::remove (const std::string& id)
+{
+    roots_.erase (std::remove_if (roots_.begin(), roots_.end(), [&] (const Root& r) { return r.id == id; }), roots_.end());
+}
+
+void RootRegistry::addOffline (const std::string& id, const std::string& path, RootKind kind, const FileIdentity& identity)
+{
+    offline_.push_back ({ id, path, kind, identity });
 }
 
 const Root* RootRegistry::find (const std::string& id) const

@@ -1,7 +1,19 @@
 #include "Db.h"
 #include "sqlite3.h"
+#include <cctype>
+#include <cstdio>
 #include <filesystem>
 #include <system_error>
+#ifdef _WIN32
+ #ifndef NOMINMAX
+  #define NOMINMAX
+ #endif
+ #include <windows.h>
+#else
+ #include <cerrno>
+ #include <fcntl.h>
+ #include <unistd.h>
+#endif
 
 namespace sld::store
 {
@@ -29,8 +41,8 @@ DbResult validatedDbPath (const fs::RootRegistry& reg, const std::string& rootId
         if (! ec && fsys::is_symlink (st)) return { false, 0, "reparse_point: " + comps[i] };
         if (i + 1 < comps.size())
         {
-            if (ec || ! fsys::exists (st)) { fsys::create_directory (p, ec); if (ec) return { false, 0, "mkdir_failed" }; }
-            else if (! fsys::is_directory (st)) return { false, 0, "not_directory" };
+            if (ec || ! fsys::exists (st)) return { false, 0, "missing_directory: " + comps[i] };
+            if (! fsys::is_directory (st)) return { false, 0, "not_directory" };
         }
     }
     for (const char* suffix : { "", "-wal", "-shm", "-journal" })
@@ -53,13 +65,45 @@ void Db::close()
 {
     if (db_) sqlite3_close_v2 (db_);
     db_ = nullptr;
+    lock_.reset();
 }
 
+namespace
+{
+// creates an empty sidecar exclusively (never through a link); an existing one is left to the checks
+bool precreate (const std::string& path)
+{
+#ifdef _WIN32
+    const int n = MultiByteToWideChar (CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+    std::wstring w ((size_t) n, L'\0'); MultiByteToWideChar (CP_UTF8, 0, path.c_str(), -1, w.data(), n);
+    HANDLE h = CreateFileW (w.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_EXISTS;
+    CloseHandle (h); return true;
+#else
+    const int fd = ::open (path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return errno == EEXIST;
+    ::close (fd); return true;
+#endif
+}
+} // namespace
+
+// N09 SLD-G1a-003: the DB directory is locked (Windows) / pinned (POSIX) for the connection's lifetime; the -wal and
+// -shm sidecars are created by us exclusively before SQLite opens anything and kept (SQLITE_FCNTL_PERSIST_WAL), so no
+// later-created alias is ever adopted; verifyFiles() re-checks every file and the directory after each write phase and
+// callers fail closed when it fails.
 DbResult Db::open (const fs::RootRegistry& reg, const std::string& rootId, const std::string& relPath)
 {
     close();
+    if (const auto* root = reg.find (rootId); ! root || root->kind != fs::RootKind::Data) return { false, 0, root ? "db_outside_data_root" : "unknown_root" };
+    const fs::SafeWriter w (reg);
+    const auto slash = relPath.find_last_of ('/');
+    lock_ = w.lockDirectory (rootId, slash == std::string::npos ? std::string() : relPath.substr (0, slash));
+    if (! lock_->status.ok) { const auto e = lock_->status; lock_.reset(); return { false, 0, "db_directory: " + e.error + " " + e.detail }; }
     std::string p;
-    if (auto r = validatedDbPath (reg, rootId, relPath, p); ! r.ok) return r;
+    if (auto r = validatedDbPath (reg, rootId, relPath, p); ! r.ok) { lock_.reset(); return r; }
+    for (const char* sfx : { "-wal", "-shm" })
+        if (! precreate (p + sfx)) { lock_.reset(); return { false, 0, std::string ("sidecar_create_failed") + sfx }; }
+    if (auto r = validatedDbPath (reg, rootId, relPath, p); ! r.ok) { lock_.reset(); return r; }   // nothing swapped meanwhile
     const int rc = sqlite3_open_v2 (p.c_str(), &db_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOFOLLOW | SQLITE_OPEN_FULLMUTEX, nullptr);
     if (rc != SQLITE_OK)
     {
@@ -67,11 +111,50 @@ DbResult Db::open (const fs::RootRegistry& reg, const std::string& rootId, const
         close(); return r;
     }
     path_ = p;
+    reg_ = &reg; rootId_ = rootId; rel_ = relPath;
     sqlite3_extended_result_codes (db_, 1);
     sqlite3_busy_timeout (db_, 5000);
+    int persist = 1; sqlite3_file_control (db_, "main", SQLITE_FCNTL_PERSIST_WAL, &persist);
     // temp files in memory only; WAL for crash safety; full sync; foreign keys on; no extensions
     auto r = exec ("PRAGMA temp_store=MEMORY; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;");
     if (! r.ok) { close(); return r; }
+    if (auto v = verifyFiles(); ! v.ok) { close(); return v; }
+    return {};
+}
+
+DbResult Db::openReadOnly (const fs::RootRegistry& reg, const std::string& rootId, const std::string& relPath)
+{
+    close();
+    std::string p;
+    if (auto r = validatedDbPath (reg, rootId, relPath, p); ! r.ok) return r;
+    // immutable=1: no locks, no -shm, no -wal: guaranteed to write nothing anywhere (the data root may be the very thing
+    // whose protection is being decided). Roots are checkpointed into the main file whenever they change.
+    std::string uri = "file:";
+    for (unsigned char c : p)
+    {
+        if (std::isalnum (c) || c == '/' || c == '-' || c == '_' || c == '.' || c == '~' || c == ':' || c >= 0x80) uri += (char) c;
+        else if (c == '\\') uri += '/';
+        else { char b[4]; std::snprintf (b, sizeof b, "%%%02X", c); uri += b; }
+    }
+#ifdef _WIN32
+    if (uri.size() > 6 && uri[6] != '/') uri.insert (5, "/");    // file:/C:/...
+#endif
+    uri += "?immutable=1";
+    const int rc = sqlite3_open_v2 (uri.c_str(), &db_, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOFOLLOW | SQLITE_OPEN_FULLMUTEX, nullptr);
+    if (rc != SQLITE_OK) { DbResult r { false, rc, db_ ? sqlite3_errmsg (db_) : "open failed" }; close(); return r; }
+    path_ = p;
+    exec ("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;");
+    return {};
+}
+
+DbResult Db::verifyFiles() const
+{
+    if (! db_) return { false, 0, "not open" };
+    if (! reg_) return {};                                          // read-only bootstrap connection
+    if (! lock_ || ! lock_->stillValid()) return { false, 0, "db_directory_moved" };
+    std::string p;
+    if (auto r = validatedDbPath (*reg_, rootId_, rel_, p); ! r.ok) return { false, 0, "db_files_invalid: " + r.message };
+    if (p != path_) return { false, 0, "db_path_changed" };
     return {};
 }
 

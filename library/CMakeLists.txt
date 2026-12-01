@@ -47,8 +47,9 @@ add_library(sld_safety STATIC
   src/worker/WorkerHost.cpp
   src/worker/Dispatcher.cpp
   src/facts/ExactFacts.cpp
+  app/AppModel.cpp
   ${SLD_REPO_ROOT}/core/src/Sha256.cpp)
-target_include_directories(sld_safety PUBLIC src ${SLD_REPO_ROOT}/core/include)
+target_include_directories(sld_safety PUBLIC src app ${SLD_REPO_ROOT}/core/include)
 target_link_libraries(sld_safety PUBLIC sld_sqlite)
 
 if(WIN32)
@@ -82,7 +83,7 @@ if(SLD_WITH_JUCE)
 
   # The product exe. Workers are this exe with --worker <role>; the JUCE build adds the "fingerprint" op (PcmId).
   juce_add_gui_app(SampleLibraryDudu PRODUCT_NAME "SampleLibraryDudu" COMPANY_NAME "Dudu" VERSION 0.0.1)
-  target_sources(SampleLibraryDudu PRIVATE app/Main.cpp app/AppModel.cpp src/worker/WorkerMain.cpp)
+  target_sources(SampleLibraryDudu PRIVATE app/Main.cpp src/worker/WorkerMain.cpp)
   target_include_directories(SampleLibraryDudu PRIVATE app)
   target_compile_definitions(SampleLibraryDudu PRIVATE SLD_WORKER_JUCE=1 JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0 JUCE_APPLICATION_NAME_STRING="Sample Library Dudu"
     JUCE_APPLICATION_VERSION_STRING="0.0.1")
@@ -131,7 +132,7 @@ target_compile_definitions(sld_testworker PRIVATE SLD_WORKER_TEST_OPS=1)
 target_link_libraries(sld_testworker PRIVATE sld_safety)
 
 enable_testing()
-add_executable(sld_tests tests/TMain.cpp tests/test_safewriter.cpp tests/test_stores.cpp tests/test_preflight.cpp tests/test_worker.cpp tests/test_facts.cpp)
+add_executable(sld_tests tests/TMain.cpp tests/test_safewriter.cpp tests/test_stores.cpp tests/test_preflight.cpp tests/test_worker.cpp tests/test_facts.cpp tests/test_appmodel.cpp)
 add_dependencies(sld_tests SampleLibraryDudu sld_testworker)
 target_compile_definitions(sld_tests PRIVATE SLD_PRODUCT_EXE="$<TARGET_FILE:SampleLibraryDudu>" SLD_TEST_WORKER_EXE="$<TARGET_FILE:sld_testworker>")
 target_include_directories(sld_tests PRIVATE tests)

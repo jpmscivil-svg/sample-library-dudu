@@ -34,6 +34,10 @@ public:
 
     // Opens (creating if needed) `relPath` inside the data root `rootId` of `reg`.
     DbResult open (const fs::RootRegistry& reg, const std::string& rootId, const std::string& relPath);
+    // Read-only, no sidecars created, nothing written (bootstrap: read saved roots BEFORE any writable store opens).
+    DbResult openReadOnly (const fs::RootRegistry& reg, const std::string& rootId, const std::string& relPath);
+    // Re-checks the database files and their directory (no links, single link, same location). Fail closed on error.
+    DbResult verifyFiles() const;
     void close();
     bool isOpen() const { return db_ != nullptr; }
 
@@ -68,6 +72,9 @@ public:
 private:
     sqlite3* db_ = nullptr;
     std::string path_;
+    std::unique_ptr<fs::DirLock> lock_;
+    const fs::RootRegistry* reg_ = nullptr;
+    std::string rootId_, rel_;
 };
 
 // Returns the absolute OS path of rootId/relPath after validating every component and the files SQLite will touch.

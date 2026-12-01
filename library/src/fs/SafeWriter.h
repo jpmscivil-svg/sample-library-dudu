@@ -9,6 +9,7 @@
 #pragma once
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -72,9 +73,16 @@ public:
     // Re-checks every root: identity unchanged and writable roots still disjoint (run at start and before writes).
     Status revalidate() const;
     Located locate (const std::string& filePath) const;
+    // Removes a root again (e.g. its record could not be saved: N09 SLD-G1a-003).
+    void remove (const std::string& id);
+    // A saved SOURCE/PROTECTED root whose folder is not available now (offline drive). Its recorded identity still
+    // protects it: no writable root may be registered inside it if it reappears under another path.
+    void addOffline (const std::string& id, const std::string& path, RootKind kind, const FileIdentity& identity);
+    const std::vector<Root>& offline() const { return offline_; }
 
 private:
     std::vector<Root> roots_;
+    std::vector<Root> offline_;
 };
 
 // Supplies the bytes of a new file: fills buf (capacity cap) and returns the count, 0 at the end, -1 on a read error.
@@ -88,6 +96,26 @@ struct WriteResult
     FileIdentity identity;
     std::uint64_t bytes = 0;
     std::string sha256Hex;      // hash of the bytes read back from disk after fsync
+};
+
+// Holds a directory under a writable root for as long as it lives (N09 SLD-G1a-003, used for the stores).
+// Windows: the directory, the path to it and the root's ancestors are open WITHOUT FILE_SHARE_DELETE, so none of them
+// can be moved or renamed. POSIX: cannot lock; stillValid() re-proves the location (real parent chain to the root and
+// the path still naming the same directory) and callers check it after every write phase.
+class DirLock
+{
+public:
+    ~DirLock();
+    Status status;
+    FileIdentity identity;
+    std::string absPath;
+    bool stillValid() const;
+private:
+    friend class SafeWriter;
+    DirLock() = default;
+    FileIdentity rootId_;
+    std::vector<void*> handles_;   // Windows HANDLEs
+    int fd_ = -1;                  // POSIX directory fd
 };
 
 class SafeWriter
@@ -120,6 +148,8 @@ public:
     // Renames an owned file or directory inside one writable root, never replacing: used to publish a fully verified
     // staging folder or file in one step. `expected` must be the identity of `fromRel`.
     Status publishOwned (const std::string& rootId, const std::string& fromRel, const std::string& toRel, const FileIdentity& expected) const;
+    // Locks (Windows) / pins (POSIX) a directory under a writable root; relDir "" = the root itself.
+    std::unique_ptr<DirLock> lockDirectory (const std::string& rootId, const std::string& relDir) const;
     // Identity of an existing entry under a root (no links followed).
     Status identityOf (const std::string& rootId, const std::string& relPath, FileIdentity& out) const;
 

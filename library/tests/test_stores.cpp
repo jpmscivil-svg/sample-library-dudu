@@ -44,7 +44,7 @@ void populate (UserData& u)
     CHECK (d.run ("INSERT INTO tags (name) VALUES (?)", { std::string ("tight") }).ok);
     CHECK (d.run ("INSERT INTO item_tags VALUES (?,?,?)", { d.lastInsertId(), std::string ("pcm"), std::string ("pcmB") }).ok);
     CHECK (d.run ("INSERT INTO saved_searches (name, query, created_at) VALUES (?,?,?)", { std::string ("dark kicks"), std::string ("{\"class\":\"kick\",\"bright\":-0.5}"), std::int64_t (106) }).ok);
-    CHECK (d.run ("INSERT INTO roots VALUES (?,?,?,?,?,?)", { std::string ("src"), std::string ("D:/Samples"), std::string ("source"), std::monostate {}, std::monostate {}, std::int64_t (107) }).ok);
+    CHECK (d.run ("INSERT INTO roots (id, path, kind, volume_guid, marker_hash, added_at) VALUES (?,?,?,?,?,?)", { std::string ("src"), std::string ("D:/Samples"), std::string ("source"), std::monostate {}, std::monostate {}, std::int64_t (107) }).ok);
     CHECK (d.run ("INSERT INTO settings VALUES (?,?)", { std::string ("audition.gain_db"), std::string ("-3.5") }).ok);
     CHECK (d.run ("INSERT INTO history (at, kind, payload) VALUES (?,?,?)", { std::int64_t (108), std::string ("audition"), std::string ("pcmA") }).ok);
 }
@@ -111,19 +111,19 @@ TEST (Stores, RestoreRejectsTamperedBackup)
 TEST (Stores, MigrationsAreTransactionalAndOrdered)
 {
     Env e ("st-migrate");
-    std::vector<Migration> extra { { 2, "ALTER TABLE item_user ADD COLUMN colour TEXT; UPDATE item_user SET colour = 'red';" },
-                                   { 3, "CREATE TABLE ok_part (x INTEGER); THIS IS NOT SQL;" } };
+    std::vector<Migration> extra { { 3, "ALTER TABLE item_user ADD COLUMN colour TEXT; UPDATE item_user SET colour = 'red';" },
+                                   { 4, "CREATE TABLE ok_part (x INTEGER); THIS IS NOT SQL;" } };
     {
         UserData u; CHECK (u.open (e.reg, "data").ok); populate (u);
     }
     UserData u; const auto r = u.open (e.reg, "data", "userdata.sqlite", &extra);
     CHECK (! r.ok);
-    CHECK_EQ (u.version(), 2);                                                                   // v2 applied, v3 rolled back
-    CHECK_EQ (schemaVersion (u.db()), 2);
+    CHECK_EQ (u.version(), 3);                                                                   // v3 applied, v4 rolled back
+    CHECK_EQ (schemaVersion (u.db()), 3);
     CHECK_EQ (u.db().scalarInt ("SELECT count(*) FROM sqlite_master WHERE name='ok_part'").value_or (-1), (std::int64_t) 0);
     CHECK_EQ (u.db().scalarInt ("SELECT count(*) FROM item_user WHERE colour='red'").value_or (-1), (std::int64_t) 2);
-    std::vector<Migration> gap { { 5, "SELECT 1" } };
-    int v = 0; CHECK (! migrate (u.db(), gap, v).ok); CHECK_EQ (v, 2);
+    std::vector<Migration> gap { { 6, "SELECT 1" } };
+    int v = 0; CHECK (! migrate (u.db(), gap, v).ok); CHECK_EQ (v, 3);
 }
 
 TEST (Stores, DiskFullRollsBackAndKeepsData)
@@ -330,4 +330,45 @@ TEST (Stores, N09_009_RestoreTrustsNothingFromTheBackup)
     }
     // the untouched backup still restores exactly
     { auto x = fresh ("ok.sqlite"); CHECK (x->importJson (json).ok); CHECK_EQ (x->contentDigest(), u.contentDigest()); }
+}
+
+// ---------------------------------------------------------------------------------------------------- N09 SLD-G1a-003
+TEST (Stores, N09_003_LateSidecarAliasAndMovedDirectoryFailClosed)
+{
+    Env e ("st-sidecar");
+    std::error_code ec;
+    {
+        Db d; CHECK (d.open (e.reg, "data", "u.sqlite").ok);
+        CHECK (d.exec ("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);").ok);
+        CHECK (fsys::exists (e.data / "u.sqlite-wal")); CHECK (fsys::exists (e.data / "u.sqlite-shm"));   // created by us, kept
+        // a late hard-link alias at the -wal name while the store is open
+        fsys::remove (e.data / "u.sqlite-wal");
+        fsys::create_hard_link (e.src / "Kicks" / "k.wav", e.data / "u.sqlite-wal", ec);
+        if (! ec)
+        {
+            const auto v = d.verifyFiles();
+            CHECK (! v.ok); sldt::note ("late_alias", v.message);
+        }
+    }
+    // reopening with the alias in place is refused before SQLite touches anything
+    if (! ec)
+    {
+        Db d2; const auto r = d2.open (e.reg, "data", "u.sqlite");
+        CHECK (! r.ok); CHECK (r.message.find ("hard_link") != std::string::npos);
+        std::ifstream f (e.src / "Kicks" / "k.wav"); std::string s; f >> s; CHECK_EQ (s, std::string ("RIFF"));
+    }
+    // a store in a sub-directory whose directory is moved away while open
+    {
+        Db d; CHECK (d.open (e.reg, "data", "stores/x.sqlite").ok);
+        const bool moved = ! [&] { std::error_code m; fsys::rename (e.data / "stores", e.data / "stores-moved", m); return (bool) m; }();
+        sldt::note ("moved", moved ? "yes" : "no (refused)");
+        if (moved) { const auto v = d.verifyFiles(); CHECK (! v.ok); sldt::note ("moved_dir", v.message); }
+#if defined(_WIN32)
+        CHECK (! moved);
+#endif
+    }
+    // a store directory that is a link is refused
+    fsys::create_directory_symlink (e.src, e.data / "linked", ec);
+    if (! ec) { Db d; const auto r = d.open (e.reg, "data", "linked/y.sqlite"); CHECK (! r.ok); sldt::note ("linked_dir", r.message); }
+    CHECK (! fsys::exists (e.src / "y.sqlite"));
 }

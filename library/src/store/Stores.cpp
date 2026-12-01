@@ -26,7 +26,7 @@ DbResult migrate (Db& db, const std::vector<Migration>& steps, int& outVersion)
         v = m.toVersion;
     }
     outVersion = v;
-    return {};
+    return db.verifyFiles();
 }
 
 const std::vector<Migration>& userDataMigrations()
@@ -52,6 +52,11 @@ CREATE TABLE roots (id TEXT PRIMARY KEY, path TEXT NOT NULL, kind TEXT NOT NULL,
 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE history (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, kind TEXT NOT NULL, payload TEXT);
 INSERT INTO meta VALUES ('store','userdata'),('created_by','SampleLibraryDudu');
+)SQL" },
+        { 2, R"SQL(
+ALTER TABLE roots ADD COLUMN fs_volume INTEGER;
+ALTER TABLE roots ADD COLUMN fs_id_hi INTEGER;
+ALTER TABLE roots ADD COLUMN fs_id_lo INTEGER;
 )SQL" } };
     return steps;
 }
@@ -173,7 +178,8 @@ DbResult UserData::exportJson (std::string& out)
     }
     root.set ("tables", tables); root.set ("manifest", manifest);
     out = mj::write (root);
-    return tx.commit();
+    if (auto c = tx.commit(); ! c.ok) return c;
+    return db_.verifyFiles();
 }
 
 namespace
@@ -274,7 +280,8 @@ DbResult UserData::importJson (const std::string& json, const RestoreLimits& lim
         if (tableDigest (cols, rows) != manifest.get (t).s) return { false, 0, "restored_content_mismatch: " + t };
     }
     if (auto fk = db_.scalarInt ("SELECT count(*) FROM pragma_foreign_key_check"); ! fk || *fk != 0) return { false, 0, "foreign_key_violation" };
-    return tx.commit();
+    if (auto c = tx.commit(); ! c.ok) return c;
+    return db_.verifyFiles();
 }
 
 DbResult UserData::writeBackup (const fs::SafeWriter& w, const std::string& dataRootId, const std::string& stamp, std::string& outRel)
