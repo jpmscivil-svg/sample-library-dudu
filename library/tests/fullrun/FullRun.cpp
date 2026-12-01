@@ -9,6 +9,7 @@
 #include "store/Stores.h"
 #include "worker/Dispatcher.h"
 #include "sd/Render.h"
+#include "sd/Presets.h"
 #include <cstdio>
 #include <filesystem>
 
@@ -48,11 +49,6 @@ int setup (const fsys::path& base)
 
 int run (const fsys::path& base, const std::string& exe, bool negativeControl)
 {
-    if (negativeControl)
-    {   // the monitor's negative control: a deliberate write into the SOURCE root that the monitor must catch
-        std::FILE* f = std::fopen (s8 (base / "Samples" / "planted-by-negative-control.txt").c_str(), "wb");
-        if (f) { std::fputs ("x", f); std::fclose (f); }
-    }
     fs::RootRegistry reg;
     if (! reg.add ("src", s8 (base / "Samples"), fs::RootKind::Source).ok) return fail ("src root");
     if (! reg.add ("data", s8 (base / "AppData"), fs::RootKind::Data).ok) return fail ("data root");
@@ -118,6 +114,20 @@ int run (const fsys::path& base, const std::string& exe, bool negativeControl)
     if (! x.collected (kit, "exp", "Collected").ok) return fail ("collected");
     if (! x.monolith (kit, "exp", "Full run.dudukitz").ok) return fail ("monolith");
     if (! x.referencedPad (kit.pads[8], true, "exp", "Pads/Rendered.dudupad").ok) return fail ("pad preset");
+    {
+        sd::Pad fxPad = kit.pads[8]; sd::Slot sl; sl.type = "comp"; sl.params.set ("threshDb", -21.0); fxPad.fx.push_back (sl);
+        if (! x.fxPreset (sd::fxPresetFromPad (fxPad), "exp", "Presets/Comp.dudufx").ok) return fail ("fx preset");
+        if (! x.midiMap (sd::midiMapFromKit (kit, "Full run map"), "exp", "Maps/Full run.dudumap").ok) return fail ("midi map");
+    }
+    if (negativeControl)
+    {   // N09 SLD-G1a-014: the monitor's negative control runs AFTER a complete, successful session, so the session's
+        // own result is unchanged (exit 0) and only the monitor can turn it into a failure: one deliberate write into
+        // the SOURCE root, outside every allowed root
+        std::FILE* f = std::fopen (s8 (base / "Samples" / "planted-by-negative-control.txt").c_str(), "wb");
+        if (! f) return fail ("negative control could not plant");
+        std::fputs ("x", f); std::fclose (f);
+        std::printf ("negative control planted\n");
+    }
     std::printf ("full run ok\n");
     return 0;
 }

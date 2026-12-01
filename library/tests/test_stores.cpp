@@ -342,15 +342,26 @@ TEST (Stores, N09_003_LateSidecarAliasAndMovedDirectoryFailClosed)
         CHECK (d.exec ("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);").ok);
         CHECK (fsys::exists (e.data / "u.sqlite-wal")); CHECK (fsys::exists (e.data / "u.sqlite-shm"));   // created by us, kept
         // a late hard-link alias at the -wal name while the store is open
-        fsys::remove (e.data / "u.sqlite-wal");
+        std::error_code rm; fsys::remove (e.data / "u.sqlite-wal", rm);
+#if defined(_WIN32)
+        CHECK ((bool) rm);                       // Windows: the open sidecar cannot be removed or replaced at all
+        sldt::note ("late_alias_while_open", "refused: " + rm.message());
+#else
+        CHECK (! rm);
         fsys::create_hard_link (e.src / "Kicks" / "k.wav", e.data / "u.sqlite-wal", ec);
         if (! ec)
         {
             const auto v = d.verifyFiles();
             CHECK (! v.ok); sldt::note ("late_alias", v.message);
         }
+#endif
     }
-    // reopening with the alias in place is refused before SQLite touches anything
+    // with the store closed, an alias planted at the -wal name is refused on reopen before SQLite touches anything
+    if (fsys::is_regular_file (e.data / "u.sqlite-wal") && fsys::hard_link_count (e.data / "u.sqlite-wal") == 1)
+    {
+        fsys::remove (e.data / "u.sqlite-wal");
+        fsys::create_hard_link (e.src / "Kicks" / "k.wav", e.data / "u.sqlite-wal", ec);
+    }
     if (! ec)
     {
         Db d2; const auto r = d2.open (e.reg, "data", "u.sqlite");
