@@ -240,6 +240,7 @@ jobs:
             & $FR --run $base $P @extra | Out-Host
             $rc = $LASTEXITCODE
             if ($stRc -ne 0 -or -not ($stOut -match '"screenshot":true')) { $rc = 100 + $stRc }
+            Start-Sleep -Seconds 3   # let the driver deliver the session's last events before the capture stops
             & pm\Procmon64.exe /AcceptEula /Terminate | Out-Null
             Start-Sleep -Seconds 3
             Start-Process pm\Procmon64.exe -ArgumentList '/AcceptEula','/Quiet','/OpenLog',$pml,'/SaveAs',$csv -Wait
@@ -247,6 +248,9 @@ jobs:
             $stOut | Out-File (Join-Path $env:GITHUB_WORKSPACE "out\$name-selftest.json"); $stOut | Out-Host
             python library\tools\write_monitor.py procmon $base $csv (Join-Path $env:GITHUB_WORKSPACE "out\write-monitor-$name") | Out-Host
             $mon = $LASTEXITCODE
+            Write-Output "::group::capture rows naming the negative-control file ($name)"
+            Select-String -Path $csv -Pattern 'planted-by-negative-control' -SimpleMatch | ForEach-Object { $_.Line } | Out-Host
+            Write-Output "::endgroup::"
             Compress-Archive $csv "$csv.zip"; Remove-Item $csv
             return @($rc, $mon)
           }
