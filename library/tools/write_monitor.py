@@ -87,7 +87,10 @@ def procmon(base, csvfile, out):
     procs = {"sld_fullrun.exe", "samplelibrarydudu.exe"}
     write_ops = {"WriteFile", "SetRenameInformationFile", "SetDispositionInformationFile", "SetDispositionInformationEx",
                  "SetEndOfFileInformationFile", "SetAllocationInformationFile", "SetBasicInformationFile", "SetLinkInformationFile",
-                 "CreateFileMapping", "SetSecurityFile"}
+                 "SetSecurityFile"}
+    # NTFS metadata files ($LogFile, $Mft, $Bitmap ...) are written by the file system itself (journal / MFT updates for
+    # the process's own allowed writes); image-section mappings (CreateFileMapping) are DLL loads, not writes
+    ntfs_meta = re.compile(r'^[a-zA-Z]:\\\$')
     writes, outside, sockets, seen = 0, [], [], set()
     with open(csvfile, encoding="utf-8-sig", errors="replace", newline="") as f:
         for row in csv.DictReader(f):
@@ -108,9 +111,11 @@ def procmon(base, csvfile, out):
                 is_write = bool(re.search(r'Write|Delete|Generic All|Append', acc)) or disp in ("Create", "Supersede", "Overwrite", "OverwriteIf")
             if not is_write or not path or path.startswith("\\\\.\\") or path.upper().startswith("\\DEVICE\\") or path.startswith("HK"):
                 continue
+            if ntfs_meta.match(path):
+                continue
             writes += 1
             if not under(path, allowed, win=True):
-                outside.append(f"{name} {op} {path} [{row.get('Result')}] {detail[:120]}")
+                outside.append(f"{name} {op} {path} [{row.get('Result')}]")
     return {"processes_seen": sorted(seen), "write_operations": writes, "outside_allowed_roots": outside,
             "network_sockets": sockets, "allowed_roots": allowed}
 
@@ -128,9 +133,15 @@ def main():
         rep = procmon(base, csvfile, out)
         ok = not rep["outside_allowed_roots"] and not rep["network_sockets"] and rep["write_operations"] > 0 and len(rep["processes_seen"]) == 2
     rep["pass"] = ok
+    # aggregate repeated entries so the log shows every distinct offender
+    for key in ("outside_allowed_roots", "network_sockets"):
+        agg = {}
+        for e in rep[key]:
+            agg[e] = agg.get(e, 0) + 1
+        rep[key] = [f"{k}  x{v}" if v > 1 else k for k, v in agg.items()]
     with open(os.path.join(out, f"write-monitor-{mode}.json"), "w") as f:
         json.dump(rep, f, indent=1)
-    print(json.dumps({k: (v if not isinstance(v, list) or len(v) < 20 else v[:20] + ["..."]) for k, v in rep.items()}, indent=1))
+    print(json.dumps({k: (v if not isinstance(v, list) or len(v) < 200 else v[:200] + ["..."]) for k, v in rep.items()}, indent=1))
     sys.exit(0 if ok else 1)
 
 

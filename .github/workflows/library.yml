@@ -101,7 +101,7 @@ jobs:
       - if: steps.juce.outputs.cache-hit != 'true'
         run: git clone --depth 1 --branch $JUCE_VERSION https://github.com/juce-framework/JUCE.git JUCE
       - run: test "$(git -C JUCE rev-parse HEAD)" = "$JUCE_COMMIT"
-      - run: sudo apt-get update -q && sudo apt-get install -yq ninja-build libasound2-dev libfreetype-dev libfontconfig1-dev
+      - run: sudo apt-get update -q && sudo apt-get install -yq ninja-build libasound2-dev libfreetype-dev libfontconfig1-dev libx11-dev libxext-dev libxi-dev libxrandr-dev libxinerama-dev libxcursor-dev libxcomposite-dev xvfb strace
       - name: Build (Release, JUCE + pinned core) and test
         run: |
           set -e
@@ -115,10 +115,14 @@ jobs:
           if nm -D --undefined-only "$P" | grep -E '\b(socket|connect|getaddrinfo|gethostbyname|sendto|recvfrom|bind|listen|accept)\b' | tee out/network-symbols-linux-juce.txt; then
             echo "::error::network symbols imported by the JUCE product exe"; exit 1; fi
           echo "no network symbols" | tee -a out/network-symbols-linux-juce.txt
+          # portable shell: headless self-test (session, roots, stores, backup, worker, main view rendered into the data root)
+          mkdir -p "$RUNNER_TEMP/shell/src"
+          xvfb-run -a "$P" --selftest "$RUNNER_TEMP/shell/data" "$RUNNER_TEMP/shell/src" | tee out/shell-selftest-linux.json
+          grep -q '"ok":true' out/shell-selftest-linux.json && grep -q '"screenshot":true' out/shell-selftest-linux.json
+          cp "$RUNNER_TEMP/shell/data/selftest/main-view.png" out/shell-main-view-linux.png
       - name: File-write and socket monitor over a full session (strace) + negative control
         run: |
           set -e
-          sudo apt-get install -yq strace
           FR=$(find build -name sld_fullrun -type f | head -1); P=$(find build -name SampleLibraryDudu -type f | head -1)
           $FR --setup "$RUNNER_TEMP/fullrun/base"
           python3 library/tools/write_monitor.py linux "$RUNNER_TEMP/fullrun/base" "$FR" "$P" out/write-monitor
@@ -176,6 +180,13 @@ jobs:
           $net = $imports | Select-String -Pattern '(?i)^\s+(ws2_32|wsock32|mswsock|wininet|winhttp|urlmon|dnsapi|iphlpapi|webio)\.dll'
           if ($net) { $net; throw "network DLL imported by SampleLibraryDudu.exe" }
           "no network DLL imports" | Tee-Object out\network-imports-windows.txt
+          # portable shell: headless self-test
+          $sd = Join-Path $env:GITHUB_WORKSPACE "shell"; New-Item -ItemType Directory -Force "$sd\src" | Out-Null
+          Start-Process $P -ArgumentList '--selftest',"$sd\data","$sd\src" -Wait -NoNewWindow -RedirectStandardOutput out\shell-selftest-windows.json
+          Get-Content out\shell-selftest-windows.json
+          if (-not (Select-String -Path out\shell-selftest-windows.json -Pattern '"screenshot":true' -Quiet)) { throw "shell self-test failed" }
+          if (-not (Select-String -Path out\shell-selftest-windows.json -Pattern 'Low integrity' -Quiet)) { throw "shell worker is not Low integrity" }
+          Copy-Item "$sd\data\selftest\main-view.png" out\shell-main-view-windows.png
           "runner $env:ImageOS $env:ImageVersion`ncommit $env:GITHUB_SHA`nJUCE $env:JUCE_COMMIT`nVST3 $env:SLD_TEST_VST3" | Out-File out\TOOLCHAIN-windows.txt
       - name: File-write and socket monitor over a full session (Process Monitor) + negative control
         shell: pwsh

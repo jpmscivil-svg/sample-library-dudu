@@ -115,4 +115,8 @@ private:
 };
 
 std::string sha256Hex (const std::vector<std::uint8_t>& data);
+
+// True if directory `path` is `container` or lies inside it, decided by IDENTITY along the real ancestor chain (links,
+// junctions and subst drives resolve to the real location). Used e.g. to keep the assets root out of the app folder.
+bool insideByIdentity (const std::string& path, const std::string& container);
 } // namespace sld::fs

@@ -666,6 +666,14 @@ WriteResult SafeWriter::replaceOwn (const std::string& rootId, const std::string
 { return writeImpl (reg_, rootId, rel, vectorProducer (bytes), {}, true, testHook); }
 #endif
 
+bool insideByIdentity (const std::string& path, const std::string& container)
+{
+    const auto chain = ancestorIdentities (path);
+    const auto c = ancestorIdentities (container);
+    if (chain.empty() || c.empty()) return false;
+    return std::find (chain.begin(), chain.end(), c.front()) != chain.end();
+}
+
 const Root* RootRegistry::find (const std::string& id) const
 {
     for (const auto& r : roots_) if (r.id == id) return &r;

@@ -80,10 +80,16 @@ if(SLD_WITH_JUCE)
   target_link_libraries(sld_core INTERFACE juce::juce_audio_formats juce::juce_audio_basics juce::juce_core)
 
   # The product exe. Workers are this exe with --worker <role>; the JUCE build adds the "fingerprint" op (PcmId).
-  juce_add_console_app(SampleLibraryDudu PRODUCT_NAME "SampleLibraryDudu")
-  target_sources(SampleLibraryDudu PRIVATE app/Main.cpp src/worker/WorkerMain.cpp)
-  target_compile_definitions(SampleLibraryDudu PRIVATE SLD_WORKER_JUCE=1)
-  target_link_libraries(SampleLibraryDudu PRIVATE sld_safety sld_core juce::juce_recommended_config_flags)
+  juce_add_gui_app(SampleLibraryDudu PRODUCT_NAME "SampleLibraryDudu" COMPANY_NAME "Dudu" VERSION 0.0.1)
+  target_sources(SampleLibraryDudu PRIVATE app/Main.cpp app/AppModel.cpp src/worker/WorkerMain.cpp)
+  target_include_directories(SampleLibraryDudu PRIVATE app)
+  target_compile_definitions(SampleLibraryDudu PRIVATE SLD_WORKER_JUCE=1 JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0 JUCE_APPLICATION_NAME_STRING="Sample Library Dudu"
+    JUCE_APPLICATION_VERSION_STRING="0.0.1")
+  target_link_libraries(SampleLibraryDudu PRIVATE sld_safety sld_core juce::juce_gui_basics juce::juce_graphics juce::juce_events
+    juce::juce_recommended_config_flags)
+  if(WIN32)
+    target_link_libraries(SampleLibraryDudu PRIVATE shell32)
+  endif()
   # C-4: no network code in the product exe. JUCE compiles each module as one translation unit, so unreferenced code
   # (juce_core's sockets / WinINet URL streams) is only dropped with function-level linking + dead-code removal.
   if(MSVC)
@@ -115,7 +121,7 @@ if(SLD_WITH_JUCE)
   endif()
 else()
   # JUCE-free product exe (sanitizer CI): no fingerprint op.
-  add_executable(SampleLibraryDudu app/Main.cpp src/worker/WorkerMain.cpp)
+  add_executable(SampleLibraryDudu app/MainStub.cpp src/worker/WorkerMain.cpp)
   target_link_libraries(SampleLibraryDudu PRIVATE sld_safety)
 endif()
 # Test worker: the same worker code plus adversarial ops; never shipped.
