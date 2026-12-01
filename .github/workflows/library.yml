@@ -248,9 +248,9 @@ jobs:
             $stOut | Out-File (Join-Path $env:GITHUB_WORKSPACE "out\$name-selftest.json"); $stOut | Out-Host
             python library\tools\write_monitor.py procmon $base $csv (Join-Path $env:GITHUB_WORKSPACE "out\write-monitor-$name") | Out-Host
             $mon = $LASTEXITCODE
-            Write-Output "::group::capture rows naming the negative-control file ($name)"
+            Write-Host "::group::capture rows naming the negative-control file ($name)"
             Select-String -Path $csv -Pattern 'planted-by-negative-control' -SimpleMatch | ForEach-Object { $_.Line } | Out-Host
-            Write-Output "::endgroup::"
+            Write-Host "::endgroup::"
             Compress-Archive $csv "$csv.zip"; Remove-Item $csv
             return @($rc, $mon)
           }
