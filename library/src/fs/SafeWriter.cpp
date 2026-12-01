@@ -563,6 +563,46 @@ Status deleteTreeWin (HANDLE dir, int depth)
 }
 } // namespace
 
+ReadHandle openReadBeneath (const std::string& rootPath, const FileIdentity& rootId, const std::string& rel)
+{
+    ReadHandle r;
+    std::vector<std::string> comps;
+    if (auto s = splitRelativePath (rel, comps); ! s.ok) { r.status = s; return r; }
+    HANDLE rh = CreateFileW (widen (rootPath).c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    Handle cur (rh);
+    FileIdentity id; DWORD a = 0;
+    if (! cur.valid() || ! sld::fs::identityOf (cur.h, id, &a)) { r.status = Status::fail ("root_unavailable", rootPath); return r; }
+    if (id != rootId || (a & FILE_ATTRIBUTE_REPARSE_POINT)) { r.status = Status::fail ("root_swapped", rootPath); return r; }
+    for (size_t i = 0; i + 1 < comps.size(); ++i)
+    {
+        LONG st = 0;
+        Handle next = openRel (cur.h, widen (comps[i]), FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES, kFILE_OPEN, kFILE_DIRECTORY_FILE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &st);
+        if (! next.valid()) { r.status = Status::fail (st == (LONG) 0xC0000034 || st == (LONG) 0xC000003A ? "missing" : "open_failed", comps[i]); return r; }
+        DWORD na = 0; FileIdentity nid;
+        if (! sld::fs::identityOf (next.h, nid, &na) || (na & FILE_ATTRIBUTE_REPARSE_POINT)) { r.status = Status::fail ("link", comps[i]); return r; }
+        cur = std::move (next);
+    }
+    LONG st = 0;
+    Handle f = openRel (cur.h, widen (comps.back()), FILE_READ_DATA | FILE_READ_ATTRIBUTES, kFILE_OPEN, kFILE_NON_DIRECTORY_FILE, FILE_SHARE_READ, &st);
+    if (! f.valid())
+    {
+        r.status = Status::fail (st == (LONG) 0xC0000043 ? "busy" : (st == (LONG) 0xC0000034 || st == (LONG) 0xC000003A) ? "missing"
+                                 : st == (LONG) 0xC00000BA ? "not_regular" : "open_failed", rel);
+        return r;
+    }
+    DWORD fa = 0;
+    if (! sld::fs::identityOf (f.h, r.identity, &fa)) { r.status = Status::fail ("identity_failed", rel); return r; }
+    if (fa & FILE_ATTRIBUTE_REPARSE_POINT) { r.status = Status::fail ("link", rel); return r; }
+    if (fa & FILE_ATTRIBUTE_DIRECTORY) { r.status = Status::fail ("not_regular", rel); return r; }
+    r.native = (std::intptr_t) f.h; f.h = INVALID_HANDLE_VALUE;
+    r.status = Status::good();
+    return r;
+}
+
+void closeReadHandle (ReadHandle& h) { if (h.native != -1 && h.native != 0) CloseHandle ((HANDLE) h.native); h.native = -1; }
+
 // ================================================================ directory locks (Windows)
 DirLock::~DirLock() { for (auto* h : handles_) if (h && h != INVALID_HANDLE_VALUE) CloseHandle ((HANDLE) h); }
 
@@ -980,6 +1020,34 @@ Status deleteTreeP (int dirfd, int depth)
     return Status::good();
 }
 } // namespace
+
+ReadHandle openReadBeneath (const std::string& rootPath, const FileIdentity& rootId, const std::string& rel)
+{
+    ReadHandle r;
+    std::vector<std::string> comps;
+    if (auto s = splitRelativePath (rel, comps); ! s.ok) { r.status = s; return r; }
+    Fd cur = openRootDir (rootPath);
+    struct stat st {};
+    if (! cur.valid() || ::fstat (cur.fd, &st) != 0) { r.status = Status::fail ("root_unavailable", rootPath); return r; }
+    if (identityOf (st) != rootId) { r.status = Status::fail ("root_swapped", rootPath); return r; }
+    for (size_t i = 0; i + 1 < comps.size(); ++i)
+    {
+        Fd next (::openat (cur.fd, comps[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        if (! next.valid()) { r.status = Status::fail (errno == ENOENT ? "missing" : (errno == ELOOP || errno == ENOTDIR) ? "link" : "open_failed", comps[i]); return r; }
+        cur = std::move (next);
+    }
+    Fd f (::openat (cur.fd, comps.back().c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY | O_NONBLOCK));
+    if (! f.valid()) { r.status = Status::fail (errno == ENOENT ? "missing" : errno == ELOOP ? "link" : "open_failed", rel); return r; }
+    struct stat fs {};
+    if (::fstat (f.fd, &fs) != 0 || ! S_ISREG (fs.st_mode)) { r.status = Status::fail ("not_regular", rel); return r; }
+    ::fcntl (f.fd, F_SETFL, ::fcntl (f.fd, F_GETFL) & ~O_NONBLOCK);
+    r.identity = identityOf (fs);
+    r.native = f.fd; f.fd = -1;
+    r.status = Status::good();
+    return r;
+}
+
+void closeReadHandle (ReadHandle& h) { if (h.native >= 0) ::close ((int) h.native); h.native = -1; }
 
 // ================================================================ directory locks (POSIX: pins, re-proved on demand)
 DirLock::~DirLock() { if (fd_ >= 0) ::close (fd_); }

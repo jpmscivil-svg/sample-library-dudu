@@ -39,6 +39,13 @@ void writeWav (const fsys::path& p)
     std::ofstream (p, std::ios::binary) << v;
 }
 mj::Value req (const std::string& op) { mj::Value r = mj::Value::object(); r.set ("op", mj::Value::string (op)); return r; }
+// a request for a file, opened by the worker beneath its folder (the folder acts as the root)
+mj::Value reqFor (const std::string& op, const fsys::path& file)
+{
+    auto r = req (op);
+    for (auto& kv : sourceRefIn (file.parent_path().string(), file.filename().string()).o) r.set (kv.first, kv.second);
+    return r;
+}
 std::string snapshot (const fsys::path& root)
 {
     std::string s;
@@ -88,19 +95,19 @@ TEST (Worker, ProductExeSelfcheckHashAndPreflight)
 #else
     sldt::note ("token", "Linux CI: no integrity levels; NO_NEW_PRIVS + PDEATHSIG + RSS-enforced limit");
 #endif
-    auto r = req ("hash"); r.set ("path", mj::Value::string ((e.src / "big.bin").string()));
+    auto r = reqFor ("hash", e.src / "big.bin");
     auto h = w->call (r, 0);
     CHECK_EQ (std::string (kindName (h.kind)), std::string ("ok"));
     CHECK_EQ (h.result.get ("sha256").s, expect);
     CHECK (h.result.get ("stable").b);
-    auto p = req ("preflight"); p.set ("path", mj::Value::string ((e.src / "tone.wav").string()));
+    auto p = reqFor ("preflight", e.src / "tone.wav");
     auto pr = w->call (p, 10000);
     CHECK (pr.result.get ("supported").b); CHECK_EQ (pr.result.get ("frames").i, (std::int64_t) 100);
     // links are never followed by the worker
     std::error_code ec; fsys::create_symlink (e.src / "big.bin", e.src / "link.bin", ec);
     if (! ec)
     {
-        auto l = req ("hash"); l.set ("path", mj::Value::string ((e.src / "link.bin").string()));
+        auto l = reqFor ("hash", e.src / "link.bin");
         auto lr = w->call (l, 10000);
         CHECK_EQ (lr.detail, std::string ("link"));
         fsys::remove (e.src / "link.bin");
@@ -123,7 +130,7 @@ TEST (Worker, CrashQuarantinesUntilTheFileChanges)
     Quarantine q (idx.db());
     fs::SafeWriter sw (e.reg);
     WorkerPool pool (kTestWorker, &sw, "data");
-    Dispatcher d (pool, q);
+    Dispatcher d (pool, q, e.reg);
     const auto path = (e.src / "evil.wav").string();
     auto r1 = d.run ("test_crash", path, "src:evil.wav", 10000);
     CHECK_EQ ((int) r1.status, (int) ItemResult::Quarantined);
@@ -254,7 +261,7 @@ TEST (Worker, StableReadDeniesOrDetectsConcurrentWrites)
     std::string err;
     auto w = Worker::spawn (kTestWorker, "scan", {}, "", err);
     CHECK (w != nullptr); if (! w) return;
-    auto r = req ("hash"); r.set ("path", mj::Value::string ((e.src / "s.wav").string())); r.set ("test_hold_ms", mj::Value::integer (1500));
+    auto r = reqFor ("hash", e.src / "s.wav"); r.set ("test_hold_ms", mj::Value::integer (1500));
     std::int64_t id = 0; CHECK (w->post (r, id));
     auto holding = w->wait (id, 10000, true);
     CHECK (holding.result.get ("holding").b);
@@ -371,4 +378,37 @@ TEST (Worker, N09_002_ScratchNeverFollowsALinkIntoASource)
     sldt::note ("remove", rr.error + " | " + rr.detail);
     CHECK (rr.error.rfind ("not_owned", 0) == 0);
     CHECK (fsys::exists (fsys::path (d2.absPath) / "keep.txt"));
+}
+
+
+// ---------------------------------------------------------------------------------------------------- N09 SLD-G1a-008
+TEST (Worker, N09_008_WorkerOpensBeneathTheRootByHandles)
+{
+    Env e ("w-beneath");
+    std::ofstream (e.src / "a.wav") << "RIFF....";
+    fsys::create_directories (e.base / "Elsewhere"); std::ofstream (e.base / "Elsewhere" / "secret.wav") << "SECRET";
+    std::string err;
+    auto w = Worker::spawn (kProduct, "scan", {}, "", err);
+    CHECK (w != nullptr); if (! w) return;
+    // a bare path is no longer accepted
+    { auto r = req ("hash"); r.set ("path", mj::Value::string ((e.src / "a.wav").string())); CHECK_EQ (w->call (r, 10000).detail, std::string ("bad_request")); }
+    // a parent redirect: a directory link inside the root pointing outside it is never followed
+    std::error_code ec; fsys::create_directory_symlink (e.base / "Elsewhere", e.src / "redirect", ec);
+    if (! ec)
+    {
+        auto r = req ("hash"); for (auto& kv : sourceRefIn (e.src.string(), "redirect/secret.wav").o) r.set (kv.first, kv.second);
+        CHECK_EQ (w->call (r, 10000).detail, std::string ("link"));
+    }
+    // a swapped root (same path, different folder) is refused
+    {
+        auto r = reqFor ("hash", e.src / "a.wav");
+        fsys::rename (e.src, e.base / "SamplesOld"); fsys::create_directories (e.src); std::ofstream (e.src / "a.wav") << "OTHER";
+        CHECK_EQ (w->call (r, 10000).detail, std::string ("root_swapped"));
+    }
+    // "..", absolute and device names in rel are refused
+    for (const std::string bad : { "../Elsewhere/secret.wav", "/etc/passwd", "a/../../x" })
+    {
+        auto r = req ("hash"); for (auto& kv : sourceRefIn (e.src.string(), bad).o) r.set (kv.first, kv.second);
+        CHECK (w->call (r, 10000).kind == CallResult::Error);
+    }
 }

@@ -10,6 +10,7 @@
 #include "fs/SafeWriter.h"
 #include "worker/WorkerHost.h"
 #include "sd/Presets.h"
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -20,7 +21,7 @@ struct Issue { std::string where, code, detail; };
 // ------------------------------------------------------------------------------------------------ identity via worker
 struct SampleIdentity { bool ok = false; std::string contentHash, pcmId, status, error; bool stable = false; };
 // Asks a scan worker of the pool for ContentHash (+ PcmId when withPcm). Never parses audio in this process.
-SampleIdentity identify (worker::WorkerPool& pool, const std::string& path, bool withPcm);
+SampleIdentity identify (worker::WorkerPool& pool, const fs::RootRegistry& reg, const std::string& path, bool withPcm);
 
 // ------------------------------------------------------------------------------------------------ assets
 struct AssetRef { std::string rel, absPath, contentHash; bool reused = false; };
@@ -83,6 +84,9 @@ public:
     // Asset-independent formats: processing presets (.dudufx) and MIDI maps (.dudumap). No samples, nothing to validate.
     ExportResult fxPreset (const sd::FxPreset& p, const std::string& exportRootId, const std::string& fileRel);
     ExportResult midiMap (const sd::MidiMap& m, const std::string& exportRootId, const std::string& fileRel);
+    // Test hook: "validated" (all layers checked, nothing written yet) and "staged" (everything written to staging,
+    // before verification). Not for production use.
+    std::function<void (const std::string& stage, const std::string& stagingAbs)> testHook;
 private:
     ExportResult writeText (const std::string& text, const std::string& exportRootId, const std::string& fileRel);
     const fs::RootRegistry& reg_; const fs::SafeWriter& w_; worker::WorkerPool& pool_; std::string data_;

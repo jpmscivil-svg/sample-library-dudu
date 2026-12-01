@@ -89,6 +89,14 @@ CREATE TABLE quarantine (   -- N01 §3: keyed by FsInstanceId + size + LastWrite
   fs_volume INTEGER NOT NULL, fs_id_hi INTEGER NOT NULL, fs_id_lo INTEGER NOT NULL, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL,
   location TEXT, op TEXT NOT NULL, reason TEXT NOT NULL, detail TEXT, at INTEGER NOT NULL,
   PRIMARY KEY (fs_volume, fs_id_hi, fs_id_lo));
+)SQL" },
+        { 3, R"SQL(
+-- N09 SLD-G1a-015: container facts (declared format, bit depth, grid, ...) belong to the FILE (ContentHash): the same
+-- audio (PcmId) in a WAV and a FLAC can have different container facts. Acoustic descriptors belong to the audio
+-- (PcmId) and carry the version of the analysis that produced them.
+DROP TABLE facts;
+CREATE TABLE container_facts (content_hash TEXT PRIMARY KEY, format TEXT NOT NULL, json TEXT NOT NULL, facts_version INTEGER NOT NULL);
+CREATE TABLE audio_descriptors (pcm_id TEXT NOT NULL, descriptor_version INTEGER NOT NULL, json TEXT NOT NULL, PRIMARY KEY (pcm_id, descriptor_version));
 )SQL" } };
     return steps;
 }
@@ -107,21 +115,35 @@ DbResult Index::open (const fs::RootRegistry& reg, const std::string& dataRootId
     int v = 0; return migrate (db_, indexMigrations(), v);
 }
 
-std::vector<DuplicateGroup> Index::exactGroups (bool byPcm, int limitGroups)
+DbResult Index::exactGroups (bool byPcm, const GroupPage& page, std::vector<DuplicateGroup>& out)
 {
-    const std::string col = byPcm ? "pcm_id" : "content_hash";
-    std::vector<DuplicateGroup> out;
+    out.clear();
+    if (page.offset < 0 || page.limit < 1 || page.limit > 10000 || page.memberLimit < 1 || page.memberLimit > 100000)
+        return { false, 0, "bad_page" };
+    const std::string col = byPcm ? "pcm_id" : "content_hash";        // fixed column names, never caller text
+    // one read transaction: groups and their members come from the same snapshot
+    if (auto r = db_.exec ("BEGIN"); ! r.ok) return r;
+    struct End { Db& d; ~End() { d.exec ("COMMIT"); } } end { db_ };
     std::vector<Row> keys;
-    db_.query ("SELECT " + col + " FROM files WHERE state='present' AND " + col + " IS NOT NULL GROUP BY " + col + " HAVING count(*) > 1 ORDER BY count(*) DESC, " + col + " LIMIT ?",
-               { (std::int64_t) limitGroups }, keys);
+    if (auto r = db_.query ("SELECT " + col + ", count(*) FROM files WHERE state='present' AND " + col + " IS NOT NULL GROUP BY " + col +
+                            " HAVING count(*) > 1 ORDER BY count(*) DESC, " + col + " LIMIT ? OFFSET ?",
+                            { (std::int64_t) page.limit, (std::int64_t) page.offset }, keys); ! r.ok) return r;
     for (auto& k : keys)
     {
-        DuplicateGroup g; g.key = std::get<std::string> (k[0]);
+        DuplicateGroup g; g.key = std::get<std::string> (k[0]); g.total = std::get<std::int64_t> (k[1]);
         std::vector<Row> m;
-        db_.query ("SELECT root_id || ':' || rel_path FROM files WHERE state='present' AND " + col + "=? ORDER BY root_id, rel_path", { g.key }, m);
+        if (auto r = db_.query ("SELECT root_id || ':' || rel_path FROM files WHERE state='present' AND " + col + "=? ORDER BY root_id, rel_path LIMIT ?",
+                                { g.key, (std::int64_t) page.memberLimit }, m); ! r.ok) return r;
         for (auto& r : m) g.members.push_back (std::get<std::string> (r[0]));
         out.push_back (std::move (g));
     }
+    return {};
+}
+
+std::vector<DuplicateGroup> Index::exactGroups (bool byPcm, int limitGroups)
+{
+    std::vector<DuplicateGroup> out; GroupPage p; p.limit = limitGroups;
+    exactGroups (byPcm, p, out);
     return out;
 }
 

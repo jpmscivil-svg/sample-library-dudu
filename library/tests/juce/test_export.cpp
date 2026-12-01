@@ -64,7 +64,7 @@ bool identifyKit (World& W, sd::Kit& k)
         if (pad.used)
             for (auto& l : pad.layers)
             {
-                const auto id = kit::identify (*W.pool, l.sample.absPath.toStdString(), true);
+                const auto id = kit::identify (*W.pool, W.reg, l.sample.absPath.toStdString(), true);
                 if (! id.ok) { sldt::note ("identify_failed", l.sample.absPath.toStdString() + " " + id.error); return false; }
                 l.sample.fileHash = id.contentHash; l.sample.pcmDigest = id.pcmId;
             }
@@ -128,7 +128,7 @@ Built buildKit (World& W)
         sd::Kit opened; sd::LoadReport lr;
         CHECK (sd::openMonolith (jf (W.src / "Found.dudukitz"), jf (W.data / "cache" / "monolith"), opened, lr));
         const auto extracted = opened.pads[0].layers[0].sample;
-        const auto id = kit::identify (*W.pool, extracted.absPath.toStdString(), true);
+        const auto id = kit::identify (*W.pool, W.reg, extracted.absPath.toStdString(), true);
         CHECK (id.ok);
         kit::AssetStore as (W.reg, *W.w, "assets"); kit::AssetRef ar;
         CHECK (as.putFile (extracted.absPath.toStdString(), id.contentHash, "materialised", ".wav", ar).ok);
@@ -359,4 +359,71 @@ TEST (Export, AssetIndependentFxAndMidiMapRoundTrip)
     sd::applyFxPreset (a.pads[1], fx); sd::applyMidiMap (a, map);
     sd::applyFxPreset (b.pads[1], fx2); sd::applyMidiMap (b, m2);
     CHECK_EQ (sd::kitToJson (a, {}).toStdString(), sd::kitToJson (b, {}).toStdString());
+}
+
+// ---------------------------------------------------------------------------------------------------- N09 SLD-G1a-010/011
+namespace
+{
+size_t visibleEntries (const fsys::path& p)   // ignores nothing: staging folders must be gone too
+{
+    size_t n = 0; std::error_code ec;
+    for (auto it = fsys::directory_iterator (p, ec); ! ec && it != fsys::directory_iterator(); ++it) ++n;
+    return n;
+}
+} // namespace
+
+TEST (Export, N09_010_EveryLayerIsVerifiedBeforeCopyOrDedup)
+{
+    World W ("x-n010");
+    auto B = buildKit (W);
+    kit::Exporter x (W.reg, *W.w, *W.pool, "data");
+    // B is a DIFFERENT file that claims A's hash and PcmId: it must never silently become A
+    auto k = B.kit;
+    k.pads[1].layers[0].sample.fileHash = k.pads[0].layers[0].sample.fileHash;
+    k.pads[1].layers[0].sample.pcmDigest = k.pads[0].layers[0].sample.pcmDigest;
+    for (int mode = 0; mode < 2; ++mode)
+    {
+        auto r = mode == 0 ? x.collected (k, "exp1", "Claimed") : x.monolith (k, "exp1", "Claimed.dudukitz");
+        CHECK (! r.ok);
+        bool caught = false; for (auto& i : r.issues) caught |= i.where == "pad 2 layer 1" && i.code == "content_hash_mismatch";
+        CHECK (caught);
+    }
+    CHECK_EQ (visibleEntries (W.exp1), (size_t) 0);
+    // wrong PcmId with the right file hash; missing PcmId; a file that changed after it was recorded
+    auto k2 = B.kit; k2.pads[2].layers[0].sample.pcmDigest = k2.pads[3].layers[0].sample.pcmDigest;
+    CHECK (! x.collected (k2, "exp1", "WrongPcm").ok);
+    auto k3 = B.kit; k3.pads[2].layers[0].sample.pcmDigest = {};
+    { auto r = x.collected (k3, "exp1", "NoPcm"); CHECK (! r.ok); CHECK (! r.issues.empty() && r.issues[0].code == "no_recorded_pcm"); }
+    { std::ofstream f (W.src / "Kicks" / "kick.wav", std::ios::binary | std::ios::app); f << "x"; }
+    { auto r = x.monolith (B.kit, "exp1", "Stale.dudukitz"); CHECK (! r.ok); }
+    CHECK_EQ (visibleEntries (W.exp1), (size_t) 0);
+}
+
+TEST (Export, N09_011_NoPartialExportOnAnyFailure)
+{
+    World W ("x-n011");
+    auto B = buildKit (W);
+    kit::Exporter x (W.reg, *W.w, *W.pool, "data");
+    // a staged copy is damaged after it was written: verification catches it, nothing is published, staging is removed
+    x.testHook = [&] (const std::string& stage, const std::string& abs)
+    {
+        if (stage != "staged") return;
+        for (auto& e : fsys::recursive_directory_iterator (fsys::path (abs))) if (e.path().extension() == ".aif") { std::ofstream (e.path(), std::ios::app) << "corrupt"; break; }
+    };
+    { auto r = x.collected (B.kit, "exp1", "Damaged"); CHECK (! r.ok); for (auto& i : r.issues) sldt::note ("collected_issue", i.where + " " + i.code); }
+    CHECK_EQ (visibleEntries (W.exp1), (size_t) 0);
+    // a source changes between validation and the core archive writer: the writer refuses, nothing is published
+    x.testHook = [&] (const std::string& stage, const std::string&) { if (stage == "validated") { std::ofstream (W.src / "Hats" / "hat.aif", std::ios::app) << "late"; } };
+    { auto r = x.monolith (B.kit, "exp1", "Late.dudukitz"); CHECK (! r.ok); for (auto& i : r.issues) sldt::note ("monolith_issue", i.where + " " + i.code); }
+    CHECK_EQ (visibleEntries (W.exp1), (size_t) 0);
+    // collisions: an existing destination is never replaced and nothing else is left behind
+    x.testHook = nullptr;
+    fsys::create_directories (W.exp1 / "Taken");
+    std::ofstream (W.exp1 / "Taken.dudukitz") << "someone else's";
+    CHECK (! x.collected (B.kit, "exp1", "Taken").ok);
+    CHECK (! x.monolith (B.kit, "exp1", "Taken.dudukitz").ok);
+    std::ifstream f (W.exp1 / "Taken.dudukitz"); std::string s; f >> s; CHECK_EQ (s, std::string ("someone"));
+    CHECK_EQ (visibleEntries (W.exp1), (size_t) 2);
+    // no staging folders or scratch remain anywhere
+    for (auto& e : fsys::recursive_directory_iterator (W.base)) CHECK (e.path().filename().string().rfind (".sld-staging", 0) != 0);
 }

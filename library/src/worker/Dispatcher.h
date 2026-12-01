@@ -23,6 +23,13 @@ private:
     store::Db& db_;
 };
 
+// N09 SLD-G1a-008: workers are given {root, root_id, rel}, never a bare path: they open the file beneath the root by
+// handles. The host derives rel from a path the registry has LOCATED inside a registered root (by identity); a path
+// that is not lexically beneath that root's registered path is refused (the worker would refuse links anyway).
+bool sourceRef (const fs::RootRegistry& reg, const std::string& path, mj::Value& req, std::string& error);
+// Same for an explicit directory (tests, single-folder tools): the directory acts as the root.
+mj::Value sourceRefIn (const std::string& dirPath, const std::string& rel);
+
 struct ItemResult
 {
     enum Status { Done, WorkerError, Quarantined, Skipped, NoWorker, NotARegularFile } status = NoWorker;
@@ -33,11 +40,12 @@ struct ItemResult
 class Dispatcher
 {
 public:
-    Dispatcher (WorkerPool& pool, Quarantine& q) : pool_ (pool), q_ (q) {}
+    Dispatcher (WorkerPool& pool, Quarantine& q, const fs::RootRegistry& reg) : pool_ (pool), q_ (q), reg_ (reg) {}
     // op: "hash" | "preflight" (role scan). location is recorded with the quarantine entry.
     ItemResult run (const std::string& op, const std::string& path, const std::string& location, int totalTimeoutMs = 0);
 private:
     WorkerPool& pool_;
     Quarantine& q_;
+    const fs::RootRegistry& reg_;
 };
 } // namespace sld::worker

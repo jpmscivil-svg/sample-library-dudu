@@ -1,5 +1,7 @@
 #include "Dispatcher.h"
 #include <chrono>
+#include <cctype>
+#include <filesystem>
 #include <ctime>
 
 namespace sld::worker
@@ -41,6 +43,48 @@ void Quarantine::release (const plat::FileStat& st)
 
 std::int64_t Quarantine::count() { return db_.scalarInt ("SELECT count(*) FROM quarantine").value_or (-1); }
 
+namespace
+{
+mj::Value idJson (const fs::FileIdentity& id)
+{
+    mj::Value v = mj::Value::object();
+    v.set ("volume", mj::Value::integer ((std::int64_t) id.volume)); v.set ("id_hi", mj::Value::integer ((std::int64_t) id.idHigh));
+    v.set ("id_lo", mj::Value::integer ((std::int64_t) id.idLow));
+    return v;
+}
+std::string generic (std::string p) { for (auto& c : p) if (c == '\\') c = '/'; while (p.size() > 1 && p.back() == '/') p.pop_back(); return p; }
+} // namespace
+
+bool sourceRef (const fs::RootRegistry& reg, const std::string& path, mj::Value& req, std::string& error)
+{
+    const auto loc = reg.locate (path);
+    if (! loc.status.ok) { error = loc.status.error; return false; }
+    if (! loc.root) { error = "outside_library_roots"; return false; }
+    const auto fp = generic (path);
+    const auto rootG = generic (loc.root->path);
+#ifdef _WIN32
+    auto lower = [] (std::string s) { for (auto& c : s) c = (char) std::tolower ((unsigned char) c); return s; };
+    const bool beneath = fp.size() > rootG.size() + 1 && lower (fp.substr (0, rootG.size())) == lower (rootG) && fp[rootG.size()] == '/';
+#else
+    const bool beneath = fp.size() > rootG.size() + 1 && fp.compare (0, rootG.size(), rootG) == 0 && fp[rootG.size()] == '/';
+#endif
+    if (! beneath) { error = "not_beneath_root"; return false; }
+    req.set ("root", mj::Value::string (loc.root->path));
+    req.set ("root_id", idJson (loc.root->identity));
+    req.set ("rel", mj::Value::string (fp.substr (rootG.size() + 1)));
+    return true;
+}
+
+mj::Value sourceRefIn (const std::string& dir, const std::string& rel)
+{
+    mj::Value v = mj::Value::object();
+    const auto st = plat::statNoFollow (dir);
+    v.set ("root", mj::Value::string (dir));
+    v.set ("root_id", idJson ({ st.volume, st.idHigh, st.idLow }));
+    v.set ("rel", mj::Value::string (rel));
+    return v;
+}
+
 ItemResult Dispatcher::run (const std::string& op, const std::string& path, const std::string& location, int totalTimeoutMs)
 {
     ItemResult r;
@@ -51,7 +95,8 @@ ItemResult Dispatcher::run (const std::string& op, const std::string& path, cons
     Worker* w = pool_.get ("scan", err);
     if (! w) { r.status = ItemResult::NoWorker; r.detail = err; return r; }
     mj::Value req = mj::Value::object();
-    req.set ("op", mj::Value::string (op)); req.set ("path", mj::Value::string (path));
+    req.set ("op", mj::Value::string (op));
+    if (std::string e; ! sourceRef (reg_, path, req, e)) { r.status = ItemResult::NotARegularFile; r.detail = e; return r; }
     r.call = w->call (req, totalTimeoutMs);
     if (r.call.fatal())
     {

@@ -162,6 +162,18 @@ private:
 
 std::string sha256Hex (const std::vector<std::uint8_t>& data);
 
+// N09 SLD-G1a-008: read-only open of rootPath/rel BENEATH a root, by handles: the root must have `rootId`; every
+// component is opened relative to its parent without following links (a link anywhere fails); the file is opened
+// deny-write (Windows: FILE_SHARE_READ only). error: "busy" | "missing" | "link" | "not_regular" | "root_swapped" | ...
+struct ReadHandle
+{
+    Status status;
+    std::intptr_t native = -1;     // Windows HANDLE / POSIX fd; close with closeReadHandle
+    FileIdentity identity;
+};
+ReadHandle openReadBeneath (const std::string& rootPath, const FileIdentity& rootId, const std::string& rel);
+void closeReadHandle (ReadHandle& h);
+
 // True if directory `path` is `container` or lies inside it, decided by IDENTITY along the real ancestor chain (links,
 // junctions and subst drives resolve to the real location). Used e.g. to keep the assets root out of the app folder.
 bool insideByIdentity (const std::string& path, const std::string& container);

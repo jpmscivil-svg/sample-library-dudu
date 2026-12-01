@@ -372,3 +372,35 @@ TEST (Stores, N09_003_LateSidecarAliasAndMovedDirectoryFailClosed)
     if (! ec) { Db d; const auto r = d.open (e.reg, "data", "linked/y.sqlite"); CHECK (! r.ok); sldt::note ("linked_dir", r.message); }
     CHECK (! fsys::exists (e.src / "y.sqlite"));
 }
+
+// ---------------------------------------------------------------------------------------------------- N09 SLD-G1a-015
+TEST (Stores, N09_015_ContainerFactsByFileAndBoundedGroups)
+{
+    Env e ("st-groups");
+    Index idx; CHECK (idx.open (e.reg, "data").ok);
+    // the same audio in two containers keeps two different container-fact records
+    CHECK (idx.db().run ("INSERT INTO container_facts VALUES (?,?,?,1)", { std::string ("hashWAV"), std::string ("wav"), std::string ("{\"bits\":24}") }).ok);
+    CHECK (idx.db().run ("INSERT INTO container_facts VALUES (?,?,?,1)", { std::string ("hashFLAC"), std::string ("flac"), std::string ("{\"bits\":16}") }).ok);
+    CHECK (idx.db().run ("INSERT INTO audio_descriptors VALUES (?,1,?)", { std::string ("pcmX"), std::string ("{}") }).ok);
+    CHECK_EQ (idx.db().scalarInt ("SELECT count(*) FROM container_facts").value_or (-1), (std::int64_t) 2);
+    CHECK_EQ (idx.db().scalarInt ("SELECT count(*) FROM sqlite_master WHERE name='facts'").value_or (-1), (std::int64_t) 0);
+    // a large group is paginated and bounded; negative or huge pages are refused
+    {
+        Db::Tx tx (idx.db());
+        for (int i = 0; i < 5000; ++i) idx.db().run ("INSERT INTO files (root_id, rel_path, content_hash, pcm_id, generation) VALUES ('src',?,?,?,1)", { "c/" + std::to_string (i), std::string ("H"), std::string ("P") });
+        for (int g = 0; g < 30; ++g) for (int i = 0; i < 2; ++i) idx.db().run ("INSERT INTO files (root_id, rel_path, content_hash, pcm_id, generation) VALUES ('src',?,?,?,1)", { "g" + std::to_string (g) + "/" + std::to_string (i), "H" + std::to_string (g), "P" + std::to_string (g) });
+        CHECK (tx.commit().ok);
+    }
+    std::vector<DuplicateGroup> out;
+    GroupPage p; p.limit = 10; p.memberLimit = 100;
+    CHECK (idx.exactGroups (false, p, out).ok);
+    CHECK_EQ (out.size(), (size_t) 10);
+    CHECK_EQ (out[0].total, (std::int64_t) 5000); CHECK_EQ (out[0].members.size(), (size_t) 100);
+    p.offset = 25; CHECK (idx.exactGroups (false, p, out).ok); CHECK_EQ (out.size(), (size_t) 6);
+    GroupPage bad; bad.limit = -1; CHECK (! idx.exactGroups (false, bad, out).ok);
+    bad.limit = 10; bad.offset = -5; CHECK (! idx.exactGroups (false, bad, out).ok);
+    bad.offset = 0; bad.memberLimit = 0; CHECK (! idx.exactGroups (false, bad, out).ok);
+    // SQL errors propagate (table gone)
+    CHECK (idx.db().exec ("DROP TABLE files").ok);
+    CHECK (! idx.exactGroups (true, GroupPage {}, out).ok);
+}

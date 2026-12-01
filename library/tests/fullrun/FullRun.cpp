@@ -63,7 +63,7 @@ int run (const fsys::path& base, const std::string& exe, bool negativeControl)
     store::Index idx; if (auto r = idx.open (reg, "data"); ! r.ok) return fail ("index " + r.message);
     worker::WorkerPool pool (exe, &w, "data");
     worker::Quarantine q (idx.db());
-    worker::Dispatcher d (pool, q);
+    worker::Dispatcher d (pool, q, reg);
     // scan every file through the workers
     sd::Kit kit = sd::Kit::makeDefault(); kit.name = "Full run";
     for (auto& p : kit.pads) { p.used = false; p.layers.clear(); }
@@ -76,7 +76,7 @@ int run (const fsys::path& base, const std::string& exe, bool negativeControl)
         const auto path = s8 (f); ++n;
         auto pre = d.run ("preflight", path, "src:" + s8 (fsys::relative (f, base / "Samples")));
         if (pre.status != worker::ItemResult::Done || ! pre.call.result.get ("supported").b) { ++rejected; continue; }
-        const auto id = kit::identify (pool, path, true);
+        const auto id = kit::identify (pool, reg, path, true);
         if (! id.ok) { ++rejected; continue; }
         idx.db().run ("INSERT INTO files (root_id, rel_path, size, content_hash, pcm_id, generation) VALUES ('src',?,?,?,?,1)",
                       { s8 (fsys::relative (f, base / "Samples")), (std::int64_t) fsys::file_size (f), id.contentHash, id.pcmId });
@@ -108,7 +108,7 @@ int run (const fsys::path& base, const std::string& exe, bool negativeControl)
         }
         kit::AssetStore as (reg, w, "assets"); kit::AssetRef ar;
         if (! as.put (std::vector<std::uint8_t> ((const std::uint8_t*) mb.getData(), (const std::uint8_t*) mb.getData() + mb.getSize()), "rendered", ".wav", ar).ok) return fail ("asset");
-        const auto aid = kit::identify (pool, ar.absPath, true);
+        const auto aid = kit::identify (pool, reg, ar.absPath, true);
         auto& p = kit.pads[8]; p.used = true; p.name = "Rendered"; p.notes = { { 44, 0 } };
         sd::Layer l; l.sample.absPath = juce::String::fromUTF8 (ar.absPath.c_str()); l.sample.fileHash = aid.contentHash; l.sample.pcmDigest = aid.pcmId; p.layers = { l };
     }

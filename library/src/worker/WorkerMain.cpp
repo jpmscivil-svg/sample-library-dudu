@@ -4,6 +4,7 @@
 #include "sd/Sha256.h"
 #include "util/MiniJson.h"
 #include "util/Platform.h"
+#include "fs/SafeWriter.h"
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
@@ -14,6 +15,8 @@
 #include <vector>
 #ifdef SLD_WORKER_JUCE
  #include "sd/Audio.h"
+ #include "sd/Md5.h"
+ #include <array>
  #include "facts/ExactFacts.h"
 #endif
 
@@ -62,27 +65,20 @@ struct SourceFile
     std::string error;   // "busy", "not_found", "link", "not_regular", "open_failed"
     struct Meta { std::uint64_t volume = 0, idHi = 0, idLo = 0, size = 0; std::int64_t mtime = 0, ctime = 0; bool ok = false; };
 
-    bool open (const std::string& path)
+    // N09 SLD-G1a-008: {root, root_id:{volume,id_hi,id_lo}, rel}; opened beneath the root by handles, no link
+    // anywhere, deny-write; this ONE handle serves every pass (admission, hash, decode) of the request.
+    bool open (const mj::Value& req)
     {
+        const auto& rid = req.get ("root_id");
+        if (req.get ("root").type != mj::Type::String || req.get ("rel").type != mj::Type::String || rid.type != mj::Type::Object)
+        { error = "bad_request"; return false; }
+        fs::FileIdentity id { (std::uint64_t) rid.get ("volume").i, (std::uint64_t) rid.get ("id_hi").i, (std::uint64_t) rid.get ("id_lo").i };
+        auto r = fs::openReadBeneath (req.get ("root").s, id, req.get ("rel").s);
+        if (! r.status.ok) { error = r.status.error; return false; }
 #ifdef _WIN32
-        h = CreateFileW (plat::widen (path).c_str(), GENERIC_READ, FILE_SHARE_READ /* deny write + delete */, nullptr, OPEN_EXISTING,
-                         FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-        if (h == INVALID_HANDLE_VALUE)
-        {
-            const DWORD e = GetLastError();
-            error = e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION ? "busy" : e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? "not_found" : "open_failed";
-            return false;
-        }
-        FILE_BASIC_INFO b {}; FILE_STANDARD_INFO s {};
-        if (! GetFileInformationByHandleEx (h, FileBasicInfo, &b, sizeof b) || ! GetFileInformationByHandleEx (h, FileStandardInfo, &s, sizeof s))
-        { error = "open_failed"; return false; }
-        if (b.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) { error = "link"; return false; }
-        if (s.Directory) { error = "not_regular"; return false; }
+        h = (HANDLE) r.native;
 #else
-        fd = ::open (path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
-        if (fd < 0) { error = errno == ELOOP ? "link" : errno == ENOENT ? "not_found" : "open_failed"; return false; }
-        struct stat st {}; if (fstat (fd, &st) != 0 || ! S_ISREG (st.st_mode)) { error = "not_regular"; return false; }
-        fcntl (fd, F_SETFL, fcntl (fd, F_GETFL) & ~O_NONBLOCK);
+        fd = (int) r.native;
 #endif
         return true;
     }
@@ -154,7 +150,7 @@ bool sameMeta (const SourceFile::Meta& a, const SourceFile::Meta& b)
 void opHash (std::int64_t id, const mj::Value& req)
 {
     SourceFile f;
-    if (! f.open (req.get ("path").s)) { sendError (id, f.error); return; }
+    if (! f.open (req)) { sendError (id, f.error); return; }
     const auto before = f.meta();
     if (! before.ok) { sendError (id, "stat_failed"); return; }
     sd::Sha256 h;
@@ -191,7 +187,7 @@ void opHash (std::int64_t id, const mj::Value& req)
 void opPreflight (std::int64_t id, const mj::Value& req)
 {
     SourceFile f;
-    if (! f.open (req.get ("path").s)) { sendError (id, f.error); return; }
+    if (! f.open (req)) { sendError (id, f.error); return; }
     const auto m = f.meta();
     FileByteSource src (f, m.size);
     const auto p = preflight (src);
@@ -210,63 +206,207 @@ void opPreflight (std::int64_t id, const mj::Value& req)
 }
 
 #ifdef SLD_WORKER_JUCE
-// PcmId (DUDU-PCM-2) through the pinned core decoder, with the deny-write sentinel held for the whole decode.
-const char* statusCode (sd::SampleStatus s)
+// ---- N09 SLD-G1a-008: admission and decoding on the SAME deny-write handle -----------------------------------------
+// The pinned core's fingerprintFile() opens files by path, so the DUDU-PCM-2 computation is ported here onto a
+// juce::InputStream over our handle (byte-for-byte the same algorithm; parity with the core is a test). Admission is
+// the header preflight on that handle; only admitted files are decoded. Progress is reported during every pass.
+class HandleStream : public juce::InputStream
 {
-    switch (s)
+public:
+    HandleStream (const SourceFile& f, std::uint64_t size) : f_ (f), size_ ((juce::int64) size) {}
+    juce::int64 getTotalLength() override { return size_; }
+    bool isExhausted() override { return pos_ >= size_; }
+    juce::int64 getPosition() override { return pos_; }
+    bool setPosition (juce::int64 p) override { pos_ = juce::jlimit<juce::int64> (0, size_, p); return true; }
+    int read (void* dest, int n) override
     {
-        case sd::SampleStatus::Ok: return "ok"; case sd::SampleStatus::Missing: return "missing"; case sd::SampleStatus::Changed: return "changed";
-        case sd::SampleStatus::Unreadable: return "unreadable"; case sd::SampleStatus::Truncated: return "truncated"; case sd::SampleStatus::Empty: return "empty";
-        case sd::SampleStatus::NonFinite: return "nonfinite"; case sd::SampleStatus::Unsupported: return "unsupported"; case sd::SampleStatus::TooLarge: return "too_large";
-        case sd::SampleStatus::Damaged: return "damaged";
+        if (n <= 0 || pos_ >= size_) return 0;
+        const auto got = f_.readAt ((std::uint64_t) pos_, dest, (size_t) std::min<juce::int64> (n, size_ - pos_));
+        pos_ += (juce::int64) got; return (int) got;
     }
-    return "unknown";
+private:
+    const SourceFile& f_; juce::int64 size_, pos_ = 0;
+};
+
+std::string reasonToStatus (const PreflightInfo& p)
+{
+    if (p.truncated) return "truncated";
+    if (p.reason == "float64_not_supported" || p.reason == "too_many_channels" || p.reason == "unsupported_bit_depth" || p.reason == "unsupported_encoding") return "unsupported";
+    if (p.reason == "no_audio_frames") return "empty";
+    return "unreadable";
 }
+
+struct Admitted
+{
+    PreflightInfo pf;
+    std::unique_ptr<juce::AudioFormatReader> reader;
+    std::string status = "ok";
+};
+
+Admitted admit (const SourceFile& f, std::uint64_t size)
+{
+    Admitted a;
+    FileByteSource src (f, size);
+    a.pf = preflight (src);
+    if (! a.pf.supported) { a.status = reasonToStatus (a.pf); return a; }
+    a.reader.reset (sd::formatManager().createReaderFor (std::make_unique<HandleStream> (f, size)));
+    if (! a.reader) { a.status = "unreadable"; return a; }
+    if ((int) a.reader->numChannels != a.pf.channels || a.reader->lengthInSamples <= 0) { a.status = "unreadable"; a.reader.reset(); }
+    return a;
+}
+
+std::string fileSha (const SourceFile& f, std::int64_t id, std::uint64_t& bytes)
+{
+    sd::Sha256 h; std::vector<unsigned char> buf (1u << 20); std::uint64_t off = 0; auto last = plat::nowMs();
+    for (;;)
+    {
+        const auto n = f.readAt (off, buf.data(), buf.size()); if (n == 0) break;
+        h.update (buf.data(), n); off += n;
+        if (plat::nowMs() - last >= 50) { sendProgress (id, off); last = plat::nowMs(); }
+    }
+    bytes = off; return h.finishHex();
+}
+
+void writeLe (sd::Sha256& h, std::uint64_t v, int bytes) { std::uint8_t b[8]; for (int i = 0; i < bytes; ++i) b[i] = (std::uint8_t) (v >> (8 * i)); h.update (b, (size_t) bytes); }
 
 void opFingerprint (std::int64_t id, const mj::Value& req)
 {
     SourceFile f;
-    const auto& path = req.get ("path").s;
-    if (! f.open (path)) { sendError (id, f.error); return; }
+    if (! f.open (req)) { sendError (id, f.error); return; }
     const auto before = f.meta();
-    const auto d = sd::fingerprintFile (juce::File (juce::String::fromUTF8 (path.c_str())));
-    const auto after = f.meta();
     mj::Value r = mj::Value::object();
-    r.set ("status", mj::Value::string (statusCode (d.status)));
-    r.set ("pcm_id", mj::Value::string (d.fp.digest)); r.set ("domain", mj::Value::string (d.fp.domain));
-    r.set ("layout", mj::Value::integer ((std::int64_t) d.fp.layout)); r.set ("nonfinite", mj::Value::integer ((std::int64_t) d.fp.nonFinite));
-    r.set ("content_hash", mj::Value::string (d.fileHash));
-    r.set ("frames", mj::Value::integer ((std::int64_t) d.frames)); r.set ("rate", mj::Value::real (d.rate)); r.set ("channels", mj::Value::integer (d.fileChannels));
-    r.set ("unverified", mj::Value::boolean (d.unverified));
-    r.set ("stable", mj::Value::boolean (sameMeta (before, after)));
+    std::uint64_t fileBytes = 0;
+    const auto contentHash = fileSha (f, id, fileBytes);
+    r.set ("content_hash", mj::Value::string (contentHash));
+    auto a = admit (f, before.size);
+    std::string status = a.status, digest, domainName; std::uint32_t layout = 0; std::int64_t nonFinite = 0; bool unverified = false;
+    juce::int64 frames = 0; double rate = 0; int nch = 0;
+    if (a.reader)
+    {
+        auto& rd = *a.reader;
+        nch = (int) rd.numChannels; frames = rd.lengthInSamples; rate = rd.sampleRate;
+        const bool isFloat = rd.usesFloatingPointData;
+        if (frames > ((juce::int64) 1 << 31)) status = "too_large";
+        else if (rd.bitsPerSample > 32 || (isFloat && rd.bitsPerSample == 64)) status = "unsupported";
+        else
+        {
+            layout = a.pf.hasMask ? a.pf.channelMask : (nch == 1 ? 0x4u : nch == 2 ? 0x3u : 0u);
+            constexpr int kBlock = 65536;
+            std::vector<std::vector<int>> buf ((size_t) nch, std::vector<int> (kBlock));
+            std::vector<int*> ptrs; for (auto& b : buf) ptrs.push_back (b.data());
+            bool is24 = true, is32 = true, anyNonFinite = false;
+            auto last = plat::nowMs(); std::uint64_t done = 0, total = (std::uint64_t) frames * 2;
+            for (juce::int64 pos = 0; pos < frames && status == "ok"; pos += kBlock)          // pass 1: domain
+            {
+                const int n = (int) std::min<juce::int64> (kBlock, frames - pos);
+                if (! rd.read (ptrs.data(), nch, pos, n, false)) { status = "truncated"; break; }
+                for (int c = 0; c < nch; ++c)
+                    for (int i = 0; i < n; ++i)
+                    {
+                        if (! isFloat) { if ((ptrs[(size_t) c][i] & 0xff) != 0) is24 = false; continue; }
+                        const float fl = reinterpret_cast<const float*> (ptrs[(size_t) c])[i];
+                        if (! std::isfinite (fl)) { anyNonFinite = true; ++nonFinite; continue; }
+                        const double x = (double) fl;
+                        if (is24) { const double q = x * 8388608.0; if (q != std::round (q) || std::abs (q) > 8388608.0) is24 = false; }
+                        if (is32) { const double q = x * 2147483648.0; if (q != std::round (q) || std::abs (q) > 2147483648.0) is32 = false; }
+                    }
+                done += (std::uint64_t) n;
+                if (plat::nowMs() - last >= 50) { sendProgress (id, fileBytes + done); last = plat::nowMs(); }
+            }
+            if (anyNonFinite) is24 = is32 = false;
+            const char* dom = is24 ? "I24" : (is32 || ! isFloat) ? "I32" : "F32";
+            domainName = dom;
+            sd::Sha256 h;
+            h.update ("DUDU-PCM-2", 10); h.update (dom, 3);
+            writeLe (h, (std::uint32_t) juce::roundToInt (rd.sampleRate), 4); writeLe (h, (std::uint16_t) nch, 2);
+            writeLe (h, (std::uint64_t) frames, 8); writeLe (h, layout, 4);
+            // FLAC: verify the STREAMINFO MD5 over the decoded integer audio (as the core does)
+            std::array<std::uint8_t, 16> flacMd5 {}; bool hasMd5 = false;
+            if (a.pf.format == "flac") { if (f.readAt (26, flacMd5.data(), 16) == 16) for (auto x : flacMd5) hasMd5 |= x != 0; }
+            const bool checkMd5 = a.pf.format == "flac" && hasMd5 && ! isFloat;
+            sd::Md5 md5;
+            const int fbits = (int) rd.bitsPerSample, fbytes = (fbits + 7) / 8;
+            std::vector<std::uint8_t> md5row (checkMd5 ? (size_t) nch * (size_t) fbytes * kBlock : 0);
+            for (juce::int64 pos = 0; pos < frames && status == "ok"; pos += kBlock)          // pass 2: hash
+            {
+                const int n = (int) std::min<juce::int64> (kBlock, frames - pos);
+                if (! rd.read (ptrs.data(), nch, pos, n, false)) { status = "truncated"; break; }
+                if (checkMd5)
+                {
+                    size_t k = 0;
+                    for (int i = 0; i < n; ++i)
+                        for (int c = 0; c < nch; ++c)
+                        {
+                            const juce::int32 v = ptrs[(size_t) c][i] >> (32 - fbits);
+                            for (int b = 0; b < fbytes; ++b) md5row[k++] = (std::uint8_t) ((juce::uint32) v >> (8 * b));
+                        }
+                    md5.update (md5row.data(), k);
+                }
+                for (int i = 0; i < n; ++i)
+                    for (int c = 0; c < nch; ++c)
+                    {
+                        const int iv = ptrs[(size_t) c][i];
+                        if (! isFloat)
+                        {
+                            if (dom[1] == '2') writeLe (h, (juce::uint32) (iv >> 8), 4);
+                            else writeLe (h, (juce::uint64) (juce::int64) iv, 8);
+                        }
+                        else
+                        {
+                            const float fl = reinterpret_cast<const float*> (ptrs[(size_t) c])[i];
+                            if (dom[0] == 'I' && dom[1] == '2') writeLe (h, (juce::uint32) (juce::int32) std::llround ((double) fl * 8388608.0), 4);
+                            else if (dom[0] == 'I') writeLe (h, (juce::uint64) std::llround ((double) fl * 2147483648.0), 8);
+                            else { juce::uint32 bits; std::memcpy (&bits, &fl, 4); if (std::isnan (fl)) bits = 0x7FC00000u; writeLe (h, bits, 4); }
+                        }
+                    }
+                done += (std::uint64_t) n;
+                if (plat::nowMs() - last >= 50) { sendProgress (id, fileBytes + done); last = plat::nowMs(); }
+            }
+            (void) total;
+            if (status == "ok")
+            {
+                digest = h.finishHex();
+                if (checkMd5 && md5.finish() != flacMd5) status = "damaged";
+                else if (anyNonFinite) status = "nonfinite";
+                unverified = a.pf.format == "flac" && ! hasMd5;
+            }
+        }
+    }
+    const auto after = f.meta();
+    r.set ("status", mj::Value::string (status));
+    r.set ("pcm_id", mj::Value::string (digest)); r.set ("domain", mj::Value::string (domainName));
+    r.set ("layout", mj::Value::integer ((std::int64_t) layout)); r.set ("nonfinite", mj::Value::integer (nonFinite));
+    r.set ("frames", mj::Value::integer ((std::int64_t) frames)); r.set ("rate", mj::Value::real (rate)); r.set ("channels", mj::Value::integer (nch));
+    r.set ("unverified", mj::Value::boolean (unverified));
+    r.set ("admission", mj::Value::string (a.pf.supported ? "admitted" : a.pf.reason));
+    r.set ("stable", mj::Value::boolean (sameMeta (before, after) && fileBytes == before.size));
     r.set ("fs", metaJson (before));
     sendResult (id, r);
 }
-// Exact facts: the whole file, streamed in blocks through the pinned core's format readers (sentinel held).
+
+// Exact facts: the whole file, streamed in blocks from the same admitted handle.
 void opFacts (std::int64_t id, const mj::Value& req)
 {
     SourceFile f;
-    const auto& path = req.get ("path").s;
-    if (! f.open (path)) { sendError (id, f.error); return; }
+    if (! f.open (req)) { sendError (id, f.error); return; }
     const auto before = f.meta();
-    std::unique_ptr<juce::AudioFormatReader> rd (sd::formatManager().createReaderFor (juce::File (juce::String::fromUTF8 (path.c_str()))));
-    if (! rd) { sendError (id, "unreadable"); return; }
-    const int nch = (int) rd->numChannels, bits = (int) rd->bitsPerSample;
-    const bool isFloat = rd->usesFloatingPointData;
-    if (nch < 1 || nch > 64 || rd->lengthInSamples <= 0) { sendError (id, "unsupported"); return; }
-    if (! isFloat && (bits < 1 || bits > 32)) { sendError (id, "unsupported"); return; }
-    if (isFloat && bits != 32) { sendError (id, "unsupported"); return; }
-    facts::Accumulator acc (nch, bits, isFloat, rd->sampleRate);
+    auto a = admit (f, before.size);
+    if (! a.reader) { sendError (id, "not_admitted: " + a.status + " " + a.pf.reason); return; }
+    auto& rd = *a.reader;
+    const int nch = (int) rd.numChannels, bits = (int) rd.bitsPerSample;
+    const bool isFloat = rd.usesFloatingPointData;
+    if ((! isFloat && (bits < 1 || bits > 32)) || (isFloat && bits != 32)) { sendError (id, "unsupported"); return; }
+    facts::Accumulator acc (nch, bits, isFloat, rd.sampleRate);
     constexpr int kBlock = 65536;
     std::vector<std::vector<int>> buf ((size_t) nch, std::vector<int> (kBlock));
     std::vector<int*> ptr; for (auto& b : buf) ptr.push_back (b.data());
     std::vector<const std::int32_t*> ip; for (auto& b : buf) ip.push_back (reinterpret_cast<const std::int32_t*> (b.data()));
     std::vector<const float*> fp; for (auto& b : buf) fp.push_back (reinterpret_cast<const float*> (b.data()));
     auto lastSend = plat::nowMs();
-    for (juce::int64 pos = 0; pos < rd->lengthInSamples; pos += kBlock)
+    for (juce::int64 pos = 0; pos < rd.lengthInSamples; pos += kBlock)
     {
-        const int n = (int) std::min<juce::int64> (kBlock, rd->lengthInSamples - pos);
-        if (! rd->read (ptr.data(), nch, pos, n, false)) { sendError (id, "truncated"); return; }
+        const int n = (int) std::min<juce::int64> (kBlock, rd.lengthInSamples - pos);
+        if (! rd.read (ptr.data(), nch, pos, n, false)) { sendError (id, "truncated"); return; }
         if (isFloat) acc.addFloat (fp.data(), n);
         else
         {
