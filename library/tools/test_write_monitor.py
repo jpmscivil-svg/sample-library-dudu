@@ -71,6 +71,8 @@ def linux_cases():
         got = verdict(line)
         check(f"linux: {name} -> {got}", got == want)
 
+    check("linux: tail sentinel seen", run([f'openat(AT_FDCWD</>, "{A}/{wm.TAIL_SENTINEL}", O_WRONLY|O_CREAT|O_TRUNC, 0666) = 3'])["tail_sentinel_seen"] is True)
+    check("linux: no tail sentinel", run([f'openat(AT_FDCWD</>, "{A}/x", O_WRONLY|O_CREAT, 0666) = 3'])["tail_sentinel_seen"] is False)
     # split call (unfinished / resumed) is joined and judged
     r = run([f'openat(AT_FDCWD</>, "{S}/split", O_WRONLY|O_CREAT <unfinished ...>', '<... openat resumed>, 0644) = 3'])
     check("linux: unfinished/resumed joined", len(r["outside_allowed_roots"]) == 1)
@@ -150,6 +152,9 @@ def windows_cases():
     r = rows((P, 1, "CreateFile", base + "\\AppData\\a", "Disposition: Create"), (P, 2, "CreateFile", base + "\\AppData\\b", "Disposition: Create"),
              ("sld_fullrun.exe", 3, "CreateFile", base + "\\Exports\\c", "Disposition: Create"))
     check("procmon: process tree counted", r["process_count"].get("samplelibrarydudu.exe") == 2 and len(r["processes_seen"]) == 2)
+    check("procmon: no tail sentinel -> capture incomplete", r["tail_sentinel_seen"] is False)
+    r = rows(("sld_fullrun.exe", 3, "CreateFile", base + "\\AppData\\" + wm.TAIL_SENTINEL, "Desired Access: Generic Write, Disposition: OverwriteIf"))
+    check("procmon: tail sentinel seen", r["tail_sentinel_seen"] is True and not r["outside_allowed_roots"])
     if os.name == "nt":
         subprocess.call(["cmd", "/c", "rmdir", junction])
         shutil.rmtree(base)

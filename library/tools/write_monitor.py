@@ -30,6 +30,7 @@ LINUX_CALLS = ("open,openat,openat2,creat,open_by_handle_at,mkdir,mkdirat,mknod,
 # Linux CI only (the product ships for Windows): JUCE's X11 back end asks the desktop for its theme/scale by running
 # /usr/bin/gsettings, and gsettings (a system tool, not product code) refreshes the user's dconf cache. Writes are
 # exempt ONLY when the writing process image is that tool AND the target is that cache; they are listed in the report.
+TAIL_SENTINEL = "zz-monitor-tail-sentinel.txt"   # written by sld_fullrun as its very last act
 PLATFORM_EXCEPTIONS = [("/usr/bin/gsettings", os.path.join(os.path.expanduser("~"), ".cache"))]
 FD_CALLS = {"ftruncate", "fallocate", "fchmod", "fchown", "fsetxattr", "fremovexattr"}
 PATH_FIRST = {"mkdir", "mknod", "unlink", "rmdir", "truncate", "chmod", "chown", "lchown", "utime", "utimes",
@@ -170,7 +171,7 @@ def is_exempt(p):
 
 
 def parse_strace_dir(files, allowed, cwd, root_image="?"):
-    writes, outside, sockets, excepted = 0, [], [], []
+    writes, outside, sockets, excepted, sentinel = 0, [], [], [], False
     parsed, image, parent, execs = {}, {}, {}, []
     for path in sorted(files):
         pid = path.rsplit(".", 1)[-1]
@@ -213,6 +214,8 @@ def parse_strace_dir(files, allowed, cwd, root_image="?"):
                 if is_exempt(t):
                     continue
                 writes += 1
+                if t is not None and os.path.basename(t) == TAIL_SENTINEL:
+                    sentinel = True
                 if t is None or re.match(r'^/proc/', t):
                     outside.append(f"{call} <unresolvable> = {res} (pid {pid}, {img})")
                     continue
@@ -224,7 +227,7 @@ def parse_strace_dir(files, allowed, cwd, root_image="?"):
                     excepted.append(entry)
                 else:
                     outside.append(entry)
-    return {"threads_traced": len(parsed), "processes_executed": execs, "write_syscalls": writes,
+    return {"threads_traced": len(parsed), "processes_executed": execs, "write_syscalls": writes, "tail_sentinel_seen": sentinel,
             "outside_allowed_roots": outside, "network_sockets": sockets, "platform_exceptions": excepted}
 
 
@@ -291,7 +294,7 @@ def procmon_row_targets(op, path, detail):
 
 def parse_procmon(csvfile, allowed, procs=("sld_fullrun.exe", "samplelibrarydudu.exe")):
     procs = set(procs)
-    writes, outside, sockets, seen, pids = 0, [], [], set(), {}
+    writes, outside, sockets, seen, pids, sentinel = 0, [], [], set(), {}, False
     with open(csvfile, encoding="utf-8-sig", errors="replace", newline="") as f:
         for row in csv.DictReader(f):
             name = (row.get("Process Name") or "").lower()
@@ -308,6 +311,8 @@ def parse_procmon(csvfile, allowed, procs=("sld_fullrun.exe", "samplelibrarydudu
                                       or t.upper() in ("CONIN$", "CONOUT$") or NTFS_META.match(t)):
                     continue
                 writes += 1
+                if t is not None and t.lower().endswith("\\" + TAIL_SENTINEL):
+                    sentinel = True
                 if t is None:
                     outside.append(f"{name} {op} {path} <destination unknown> [{row.get('Result')}]")
                     continue
@@ -315,6 +320,7 @@ def parse_procmon(csvfile, allowed, procs=("sld_fullrun.exe", "samplelibrarydudu
                 if not under(rt, allowed, win=True):
                     outside.append(f"{name} {op} {t} [{row.get('Result')}]")
     return {"processes_seen": sorted(seen), "process_count": {k: len(v) for k, v in pids.items()}, "write_operations": writes,
+            "tail_sentinel_seen": sentinel,
             "outside_allowed_roots": outside, "network_sockets": sockets}
 
 
@@ -348,6 +354,7 @@ def main():
             workers = sum(1 for e in r["processes_executed"] if "--worker" in e["argv"])
             r["worker_processes_traced"] = workers
             ok = ok and r["exit_code"] == 0 and not r["outside_allowed_roots"] and not r["network_sockets"] and r["write_syscalls"] > 0 and workers >= 1
+        ok = ok and rep["runs"]["full_session"]["tail_sentinel_seen"]     # the capture covered the whole session
     else:
         _, _, base, csvfile, out = sys.argv
         os.makedirs(out, exist_ok=True)
@@ -355,7 +362,8 @@ def main():
         rep["outside_allowed_roots"] = aggregate(rep["outside_allowed_roots"])
         rep["network_sockets"] = aggregate(rep["network_sockets"])
         ok = (not rep["outside_allowed_roots"] and not rep["network_sockets"] and rep["write_operations"] > 0
-              and len(rep["processes_seen"]) == 2 and rep["process_count"].get("samplelibrarydudu.exe", 0) >= 2)
+              and len(rep["processes_seen"]) == 2 and rep["process_count"].get("samplelibrarydudu.exe", 0) >= 2
+              and rep["tail_sentinel_seen"])
     rep["pass"] = ok
     with open(os.path.join(out, f"write-monitor-{mode}.json"), "w") as f:
         json.dump(rep, f, indent=1)

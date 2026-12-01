@@ -82,6 +82,7 @@ jobs:
           cmake --build build -j4
           mkdir -p out
           ./build/sld_tests --results out/sld_tests-linux.jsonl | tee out/sld_tests-linux.txt
+          echo "::group::machine-readable results (JSONL)"; cat out/sld_tests-linux.jsonl; echo "::endgroup::"
           # C-4: no network code linked into the product exe
           if nm -D --undefined-only build/SampleLibraryDudu | grep -E '\b(socket|connect|getaddrinfo|gethostbyname|sendto|recvfrom)\b'; then
             echo "::error::network symbols imported by SampleLibraryDudu"; exit 1; fi

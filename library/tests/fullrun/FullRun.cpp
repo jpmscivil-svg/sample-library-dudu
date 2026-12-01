@@ -128,6 +128,13 @@ int run (const fsys::path& base, const std::string& exe, bool negativeControl)
         std::fputs ("x", f); std::fclose (f);
         std::printf ("negative control planted\n");
     }
+    {   // N09 SLD-G1a-014: the LAST act of the session is a write of a known sentinel inside the data root. The monitor
+        // fails unless it sees this write, which proves the capture covered the whole session (a capture stopped
+        // early once lost the session's final events on Windows).
+        std::FILE* f = std::fopen (s8 (base / "AppData" / "zz-monitor-tail-sentinel.txt").c_str(), "wb");
+        if (! f) return fail ("tail sentinel");
+        std::fputs ("end", f); std::fclose (f);
+    }
     std::printf ("full run ok\n");
     return 0;
 }
