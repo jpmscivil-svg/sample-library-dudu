@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <random>
 
@@ -291,25 +293,23 @@ Status openParentChain (const Root& root, const std::vector<std::string>& comps,
     return Status::good();
 }
 
-bool renameNoReplace (HANDLE file, HANDLE dir, const std::wstring& newName)
+// rename the open file to `newName` inside the open directory `dir` via NtSetInformationFile(FileRenameInformation),
+// which honours RootDirectory (the Win32 wrapper does not reliably). Returns the NTSTATUS.
+using NtSetInformationFile_t = LONG (NTAPI*) (HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, ULONG);
+LONG renameRelative (HANDLE file, HANDLE dir, const std::wstring& newName, bool replaceIfExists)
 {
-    const size_t bytes = sizeof (FILE_RENAME_INFO) + newName.size() * sizeof (wchar_t);
-    std::vector<std::uint8_t> buf (bytes, 0);
-    auto* ri = reinterpret_cast<FILE_RENAME_INFO*> (buf.data());
-    ri->ReplaceIfExists = FALSE; ri->RootDirectory = dir; ri->FileNameLength = (DWORD) (newName.size() * sizeof (wchar_t));
+    static auto fn = (NtSetInformationFile_t) (void*) GetProcAddress (GetModuleHandleW (L"ntdll.dll"), "NtSetInformationFile");
+    if (! fn) return (LONG) 0xC0000002;   // STATUS_NOT_IMPLEMENTED
+    struct RenameInfo { BOOLEAN ReplaceIfExists; HANDLE RootDirectory; ULONG FileNameLength; WCHAR FileName[1]; };
+    const size_t bytes = offsetof (RenameInfo, FileName) + newName.size() * sizeof (wchar_t);
+    std::vector<std::uint8_t> buf (bytes + sizeof (wchar_t), 0);
+    auto* ri = reinterpret_cast<RenameInfo*> (buf.data());
+    ri->ReplaceIfExists = replaceIfExists ? TRUE : FALSE; ri->RootDirectory = dir; ri->FileNameLength = (ULONG) (newName.size() * sizeof (wchar_t));
     std::memcpy (ri->FileName, newName.data(), newName.size() * sizeof (wchar_t));
-    return SetFileInformationByHandle (file, FileRenameInfo, ri, (DWORD) bytes) != 0;
+    IO_STATUS_BLOCK io {};
+    return fn (file, &io, ri, (ULONG) bytes, 10 /* FileRenameInformation */);
 }
-
-bool renameReplace (HANDLE file, HANDLE dir, const std::wstring& newName)
-{
-    const size_t bytes = sizeof (FILE_RENAME_INFO) + newName.size() * sizeof (wchar_t);
-    std::vector<std::uint8_t> buf (bytes, 0);
-    auto* ri = reinterpret_cast<FILE_RENAME_INFO*> (buf.data());
-    ri->ReplaceIfExists = TRUE; ri->RootDirectory = dir; ri->FileNameLength = (DWORD) (newName.size() * sizeof (wchar_t));
-    std::memcpy (ri->FileName, newName.data(), newName.size() * sizeof (wchar_t));
-    return SetFileInformationByHandle (file, FileRenameInfo, ri, (DWORD) bytes) != 0;
-}
+constexpr LONG kSTATUS_OBJECT_NAME_COLLISION = (LONG) 0xC0000035;
 
 bool deleteByHandle (HANDLE file)
 {
@@ -371,11 +371,11 @@ WriteResult writeImpl (const RootRegistry& reg, const std::string& rootId, const
         if (total != bytes.size() || r.sha256Hex != sha256Hex (bytes)) return abortTmp (Status::fail ("verify_failed"));
     }
     if (hook) hook ("before_publish");
-    const bool ok = replace ? renameReplace (tmp.h, parent.dir.h, parent.leaf) : renameNoReplace (tmp.h, parent.dir.h, parent.leaf);
-    if (! ok)
+    const LONG rs = renameRelative (tmp.h, parent.dir.h, parent.leaf, replace);
+    if (rs < 0)
     {
-        const DWORD e = GetLastError();
-        return abortTmp (Status::fail (e == ERROR_ALREADY_EXISTS || e == ERROR_FILE_EXISTS ? "exists" : "publish_failed", rel));
+        char code[16]; std::snprintf (code, sizeof code, "0x%08lX", (unsigned long) rs);
+        return abortTmp (Status::fail (rs == kSTATUS_OBJECT_NAME_COLLISION ? "exists" : "publish_failed", rel + " ntstatus " + code));
     }
     DWORD links = 0, a = 0; identityOf (tmp.h, r.identity, &a, &links);
     r.finalRelPath = rel; r.status = Status::good();
