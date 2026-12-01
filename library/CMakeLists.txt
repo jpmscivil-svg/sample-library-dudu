@@ -84,6 +84,15 @@ if(SLD_WITH_JUCE)
   target_sources(SampleLibraryDudu PRIVATE app/Main.cpp src/worker/WorkerMain.cpp)
   target_compile_definitions(SampleLibraryDudu PRIVATE SLD_WORKER_JUCE=1)
   target_link_libraries(SampleLibraryDudu PRIVATE sld_safety sld_core juce::juce_recommended_config_flags)
+  # C-4: no network code in the product exe. JUCE compiles each module as one translation unit, so unreferenced code
+  # (juce_core's sockets / WinINet URL streams) is only dropped with function-level linking + dead-code removal.
+  if(MSVC)
+    target_compile_options(SampleLibraryDudu PRIVATE /Gy /Gw)
+    target_link_options(SampleLibraryDudu PRIVATE /OPT:REF /OPT:ICF)
+  else()
+    target_compile_options(SampleLibraryDudu PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(SampleLibraryDudu PRIVATE -Wl,--gc-sections)
+  endif()
 
   # JUCE-side tests: assets, validator, exports, T-ASSET-1; interop T-L04a/b with the pinned VST3 binary (Windows).
   juce_add_console_app(sld_juce_tests PRODUCT_NAME "sld_juce_tests")
@@ -93,6 +102,10 @@ if(SLD_WITH_JUCE)
   add_dependencies(sld_juce_tests SampleLibraryDudu)
   target_compile_definitions(sld_juce_tests PRIVATE SLD_PRODUCT_EXE="$<TARGET_FILE:SampleLibraryDudu>")
   target_link_libraries(sld_juce_tests PRIVATE sld_safety sld_core juce::juce_recommended_config_flags)
+  # Full library session for the file-write / socket monitors (tools/write_monitor.py).
+  juce_add_console_app(sld_fullrun PRODUCT_NAME "sld_fullrun")
+  target_sources(sld_fullrun PRIVATE tests/fullrun/FullRun.cpp src/kit/Export.cpp)
+  target_link_libraries(sld_fullrun PRIVATE sld_safety sld_core juce::juce_recommended_config_flags)
   if(WIN32)
     target_compile_definitions(sld_juce_tests PRIVATE SLD_VST3_HOST=1 JUCE_PLUGINHOST_VST3=1 JUCE_PLUGINHOST_AU=0 JUCE_PLUGINHOST_LADSPA=0
       JUCE_PLUGINHOST_LV2=0 JUCE_USE_CURL=0)

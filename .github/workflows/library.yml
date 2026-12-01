@@ -112,8 +112,20 @@ jobs:
           $T --results out/sld_tests-linux-juce.jsonl | tee out/sld_tests-linux-juce.txt
           $J --results out/sld_juce_tests-linux.jsonl | tee out/sld_juce_tests-linux.txt
           P=$(find build -name SampleLibraryDudu -type f | head -1)
-          if nm -D --undefined-only "$P" | grep -E '\b(socket|connect|getaddrinfo|gethostbyname|sendto|recvfrom)\b' | tee out/network-symbols-linux-juce.txt; then
-            echo "::warning::network symbols imported by the JUCE product exe (Linux is CI-only)"; fi
+          if nm -D --undefined-only "$P" | grep -E '\b(socket|connect|getaddrinfo|gethostbyname|sendto|recvfrom|bind|listen|accept)\b' | tee out/network-symbols-linux-juce.txt; then
+            echo "::error::network symbols imported by the JUCE product exe"; exit 1; fi
+          echo "no network symbols" | tee -a out/network-symbols-linux-juce.txt
+      - name: File-write and socket monitor over a full session (strace) + negative control
+        run: |
+          set -e
+          sudo apt-get install -yq strace
+          FR=$(find build -name sld_fullrun -type f | head -1); P=$(find build -name SampleLibraryDudu -type f | head -1)
+          $FR --setup "$RUNNER_TEMP/fullrun/base"
+          python3 library/tools/write_monitor.py linux "$RUNNER_TEMP/fullrun/base" "$FR" "$P" out/write-monitor
+          $FR --setup "$RUNNER_TEMP/fullrun-neg/base"
+          if python3 library/tools/write_monitor.py linux "$RUNNER_TEMP/fullrun-neg/base" "$FR" "$P" out/write-monitor-negative --negative-control; then
+            echo "::error::negative control was not detected"; exit 1; fi
+          echo "negative control detected" | tee out/write-monitor-negative/negative-control.txt
           { gcc --version | head -1; echo "JUCE $(git -C JUCE rev-parse HEAD)"; echo "commit $GITHUB_SHA"; } > out/TOOLCHAIN-linux-juce.txt
       - uses: actions/upload-artifact@v4
         if: always()
@@ -165,6 +177,37 @@ jobs:
           if ($net) { $net; throw "network DLL imported by SampleLibraryDudu.exe" }
           "no network DLL imports" | Tee-Object out\network-imports-windows.txt
           "runner $env:ImageOS $env:ImageVersion`ncommit $env:GITHUB_SHA`nJUCE $env:JUCE_COMMIT`nVST3 $env:SLD_TEST_VST3" | Out-File out\TOOLCHAIN-windows.txt
+      - name: File-write and socket monitor over a full session (Process Monitor) + negative control
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-WebRequest https://download.sysinternals.com/files/ProcessMonitor.zip -OutFile pm.zip
+          Expand-Archive pm.zip pm -Force
+          (Get-FileHash pm\Procmon64.exe -Algorithm SHA256).Hash | Out-File out\procmon-sha256.txt
+          $FR = (Get-ChildItem build -Recurse -Filter sld_fullrun.exe | Select-Object -First 1).FullName
+          $P = (Get-ChildItem build -Recurse -Filter SampleLibraryDudu.exe | Select-Object -First 1).FullName
+          function Monitored([string]$name, [string[]]$extra) {
+            $base = Join-Path $env:GITHUB_WORKSPACE "fullrun-$name\base"
+            & $FR --setup $base | Out-Null
+            $pml = Join-Path $env:GITHUB_WORKSPACE "out\$name.pml"; $csv = Join-Path $env:GITHUB_WORKSPACE "out\$name.csv"
+            Start-Process pm\Procmon64.exe -ArgumentList '/AcceptEula','/Quiet','/Minimized','/BackingFile',$pml
+            & pm\Procmon64.exe /AcceptEula /WaitForIdle | Out-Null
+            & $FR --run $base $P @extra | Out-Host
+            $rc = $LASTEXITCODE
+            & pm\Procmon64.exe /AcceptEula /Terminate | Out-Null
+            Start-Sleep -Seconds 3
+            Start-Process pm\Procmon64.exe -ArgumentList '/AcceptEula','/Quiet','/OpenLog',$pml,'/SaveAs',$csv -Wait
+            Remove-Item $pml -ErrorAction SilentlyContinue
+            python library\tools\write_monitor.py procmon $base $csv (Join-Path $env:GITHUB_WORKSPACE "out\write-monitor-$name") | Out-Host
+            $mon = $LASTEXITCODE
+            Compress-Archive $csv "$csv.zip"; Remove-Item $csv
+            return @($rc, $mon)
+          }
+          $r = Monitored "positive" @()
+          if ($r[0] -ne 0 -or $r[1] -ne 0) { throw "full run under the write monitor failed (run $($r[0]), monitor $($r[1]))" }
+          $n = Monitored "negative" @('--negative-control')
+          if ($n[1] -eq 0) { throw "negative control was not detected by the write monitor" }
+          "negative control detected" | Out-File out\write-monitor-negative-control.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: results-windows, path: out }
