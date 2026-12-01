@@ -175,6 +175,10 @@ jobs:
           New-Item -ItemType Directory -Force out | Out-Null
           $T = (Get-ChildItem build -Recurse -Filter sld_tests.exe | Select-Object -First 1).FullName
           $J = (Get-ChildItem build -Recurse -Filter sld_juce_tests.exe | Select-Object -First 1).FullName
+          # EVIDENCE BRANCH: the N11 cases alone, in a process with a 10-minute limit; output printed even if it hangs
+          $pi = Start-Process $T -ArgumentList '--filter','N11.','--results','out\n11-before-windows.jsonl' -NoNewWindow -PassThru -RedirectStandardOutput out\n11-before-windows.txt -RedirectStandardError out\n11-before-windows.err
+          if (-not $pi.WaitForExit(600000)) { "TIMEOUT after 600 s - killed" | Out-File -Append out\n11-before-windows.txt; Stop-Process -Id $pi.Id -Force }
+          Write-Output "::group::N11 before-fix (Windows)"; Get-Content out\n11-before-windows.txt; Get-Content out\n11-before-windows.err; Get-Content out\n11-before-windows.jsonl -ErrorAction SilentlyContinue; Write-Output "::endgroup::"
           & $T --results out\sld_tests-windows.jsonl | Tee-Object out\sld_tests-windows.txt
           if ($LASTEXITCODE -ne 0) { throw "sld_tests failed" }
           & $J --results out\sld_juce_tests-windows.jsonl | Tee-Object out\sld_juce_tests-windows.txt
