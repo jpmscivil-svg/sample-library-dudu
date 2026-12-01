@@ -77,6 +77,12 @@ CREATE TABLE facts (pcm_id TEXT PRIMARY KEY, json TEXT NOT NULL);
 CREATE TABLE generations (root_id TEXT NOT NULL, generation INTEGER NOT NULL, started_at INTEGER, completed_at INTEGER,
   PRIMARY KEY (root_id, generation));
 INSERT INTO meta VALUES ('store','index');
+)SQL" },
+        { 2, R"SQL(
+CREATE TABLE quarantine (   -- N01 §3: keyed by FsInstanceId + size + LastWrite; retried when any of these change
+  fs_volume INTEGER NOT NULL, fs_id_hi INTEGER NOT NULL, fs_id_lo INTEGER NOT NULL, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL,
+  location TEXT, op TEXT NOT NULL, reason TEXT NOT NULL, detail TEXT, at INTEGER NOT NULL,
+  PRIMARY KEY (fs_volume, fs_id_hi, fs_id_lo));
 )SQL" } };
     return steps;
 }

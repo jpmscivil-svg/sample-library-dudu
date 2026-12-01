@@ -1,0 +1,369 @@
+#include "WorkerHost.h"
+#include "WorkerMain.h"
+#include "util/Platform.h"
+#include <algorithm>
+#include <chrono>
+#include <filesystem>
+#include <vector>
+
+#ifdef _WIN32
+ #ifndef NOMINMAX
+  #define NOMINMAX
+ #endif
+ #include <windows.h>
+ #include <aclapi.h>
+ #include <sddl.h>
+#else
+ #include <cerrno>
+ #include <csignal>
+ #include <cstdio>
+ #include <fcntl.h>
+ #include <sys/prctl.h>
+ #include <sys/resource.h>
+ #include <sys/wait.h>
+ #include <unistd.h>
+#endif
+
+namespace sld::worker
+{
+const char* kindName (CallResult::Kind k)
+{
+    switch (k)
+    {
+        case CallResult::Ok: return "ok"; case CallResult::Error: return "error"; case CallResult::Crashed: return "crashed";
+        case CallResult::Limit: return "limit"; case CallResult::Stalled: return "stalled"; case CallResult::Timeout: return "timeout";
+        case CallResult::Protocol: return "protocol"; case CallResult::Unavailable: return "unavailable";
+    }
+    return "?";
+}
+
+bool makeScratchDir (const std::string& dir, std::string& error)
+{
+    std::error_code ec;
+    std::filesystem::create_directories (std::filesystem::path (std::u8string (dir.begin(), dir.end())), ec);
+    if (ec) { error = "mkdir_failed: " + ec.message(); return false; }
+#ifdef _WIN32
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (! ConvertStringSecurityDescriptorToSecurityDescriptorW (L"S:(ML;OICI;NW;;;LW)", SDDL_REVISION_1, &sd, nullptr)) { error = "sddl_failed"; return false; }
+    PACL sacl = nullptr; BOOL present = FALSE, defaulted = FALSE;
+    GetSecurityDescriptorSacl (sd, &present, &sacl, &defaulted);
+    std::wstring w = plat::widen (dir);
+    const DWORD rc = SetNamedSecurityInfoW (w.data(), SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION, nullptr, nullptr, nullptr, sacl);
+    LocalFree (sd);
+    if (rc != ERROR_SUCCESS) { error = "label_failed:" + std::to_string (rc); return false; }
+#endif
+    return true;
+}
+
+#ifdef _WIN32
+namespace
+{
+struct H { HANDLE h = nullptr; ~H() { if (h && h != INVALID_HANDLE_VALUE) CloseHandle (h); } };
+std::wstring quoteArg (const std::wstring& a)
+{
+    if (! a.empty() && a.find_first_of (L" \t\"") == std::wstring::npos) return a;
+    std::wstring q = L"\""; int bs = 0;
+    for (wchar_t c : a)
+    {
+        if (c == L'\\') { ++bs; continue; }
+        if (c == L'"') { q.append ((size_t) bs * 2 + 1, L'\\'); q += c; bs = 0; continue; }
+        q.append ((size_t) bs, L'\\'); bs = 0; q += c;
+    }
+    q.append ((size_t) bs * 2, L'\\'); q += L'"';
+    return q;
+}
+} // namespace
+
+std::unique_ptr<Worker> Worker::spawn (const std::string& exe, const std::string& role, const WorkerLimits& lim, const std::string& scratch, std::string& error)
+{
+    std::unique_ptr<Worker> w (new Worker());
+    w->role_ = role; w->lim_ = lim;
+    // pipes: child ends inheritable, parent ends not
+    SECURITY_ATTRIBUTES sa { sizeof sa, nullptr, TRUE };
+    H inR, inW, outR, outW;
+    if (! CreatePipe (&inR.h, &inW.h, &sa, 1 << 16) || ! CreatePipe (&outR.h, &outW.h, &sa, 1 << 16)) { error = "pipe_failed"; return nullptr; }
+    SetHandleInformation (inW.h, HANDLE_FLAG_INHERIT, 0); SetHandleInformation (outR.h, HANDLE_FLAG_INHERIT, 0);
+
+    // restricted token at Low integrity
+    H tok, rtok;
+    if (! OpenProcessToken (GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT, &tok.h)) { error = "token_open_failed"; return nullptr; }
+    if (! CreateRestrictedToken (tok.h, DISABLE_MAX_PRIVILEGE, 0, nullptr, 0, nullptr, 0, nullptr, &rtok.h)) { error = "restricted_token_failed"; return nullptr; }
+    PSID low = nullptr;
+    if (! ConvertStringSidToSidW (L"S-1-16-4096", &low)) { error = "low_sid_failed"; return nullptr; }
+    TOKEN_MANDATORY_LABEL tml {}; tml.Label.Attributes = SE_GROUP_INTEGRITY; tml.Label.Sid = low;
+    const BOOL lowOk = SetTokenInformation (rtok.h, TokenIntegrityLevel, &tml, (DWORD) (sizeof tml + GetLengthSid (low)));
+    LocalFree (low);
+    if (! lowOk) { error = "low_integrity_failed"; return nullptr; }
+
+    // job: memory limit, kill on close, one process, no breakaway, UI restrictions
+    w->job_ = CreateJobObjectW (nullptr, nullptr);
+    if (! w->job_) { error = "job_failed"; return nullptr; }
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li {};
+    li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_JOB_MEMORY | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+                                          | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION | JOB_OBJECT_LIMIT_PRIORITY_CLASS;
+    li.BasicLimitInformation.ActiveProcessLimit = 1;
+    li.BasicLimitInformation.PriorityClass = role == "scan" ? BELOW_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS;
+    li.JobMemoryLimit = (SIZE_T) lim.memoryBytes;
+    if (! SetInformationJobObject ((HANDLE) w->job_, JobObjectExtendedLimitInformation, &li, sizeof li)) { error = "job_limits_failed"; return nullptr; }
+    JOBOBJECT_BASIC_UI_RESTRICTIONS ui { JOB_OBJECT_UILIMIT_DESKTOP | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS | JOB_OBJECT_UILIMIT_EXITWINDOWS
+                                         | JOB_OBJECT_UILIMIT_GLOBALATOMS | JOB_OBJECT_UILIMIT_HANDLES | JOB_OBJECT_UILIMIT_READCLIPBOARD
+                                         | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS | JOB_OBJECT_UILIMIT_WRITECLIPBOARD };
+    SetInformationJobObject ((HANDLE) w->job_, JobObjectBasicUIRestrictions, &ui, sizeof ui);
+
+    // only the two pipe ends are inherited
+    SIZE_T attrSize = 0; InitializeProcThreadAttributeList (nullptr, 1, 0, &attrSize);
+    std::vector<unsigned char> attrBuf (attrSize);
+    auto* attrs = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST> (attrBuf.data());
+    if (! InitializeProcThreadAttributeList (attrs, 1, 0, &attrSize)) { error = "attr_init_failed"; return nullptr; }
+    HANDLE inherit[2] = { inR.h, outW.h };
+    if (! UpdateProcThreadAttribute (attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit, sizeof inherit, nullptr, nullptr))
+    { DeleteProcThreadAttributeList (attrs); error = "attr_update_failed"; return nullptr; }
+    STARTUPINFOEXW si {}; si.StartupInfo.cb = sizeof si; si.lpAttributeList = attrs;
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES; si.StartupInfo.hStdInput = inR.h; si.StartupInfo.hStdOutput = outW.h; si.StartupInfo.hStdError = nullptr;
+
+    const std::wstring wexe = plat::widen (exe);
+    std::wstring cmd = quoteArg (wexe) + L" --worker " + quoteArg (plat::widen (role));
+    if (! scratch.empty()) cmd += L" --scratch " + quoteArg (plat::widen (scratch));
+    PROCESS_INFORMATION pi {};
+    const BOOL ok = CreateProcessAsUserW (rtok.h, wexe.c_str(), cmd.data(), nullptr, nullptr, TRUE,
+                                          CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                                          nullptr, nullptr, &si.StartupInfo, &pi);
+    const DWORD spawnErr = ok ? 0 : GetLastError();
+    DeleteProcThreadAttributeList (attrs);
+    if (! ok) { error = "spawn_failed:" + std::to_string (spawnErr); return nullptr; }
+    if (! AssignProcessToJobObject ((HANDLE) w->job_, pi.hProcess))
+    {
+        TerminateProcess (pi.hProcess, 1); CloseHandle (pi.hThread); CloseHandle (pi.hProcess); error = "job_assign_failed"; return nullptr;
+    }
+    ResumeThread (pi.hThread); CloseHandle (pi.hThread);
+    w->process_ = pi.hProcess; w->pid_ = (int) pi.dwProcessId;
+    w->toChild_ = inW.h; inW.h = nullptr; w->fromChild_ = outR.h; outR.h = nullptr;
+    w->reader_ = std::thread ([p = w.get()] { p->readerLoop(); });
+    return w;
+}
+
+bool Worker::exited (int& code, bool& signalled)
+{
+    signalled = false;
+    if (WaitForSingleObject ((HANDLE) process_, 0) != WAIT_OBJECT_0) return false;
+    DWORD c = 0; GetExitCodeProcess ((HANDLE) process_, &c); code = (int) c; return true;
+}
+
+void Worker::kill()
+{
+    if (job_) TerminateJobObject ((HANDLE) job_, 0xDEAD);
+    if (process_) WaitForSingleObject ((HANDLE) process_, 5000);
+    dead_ = true;
+}
+
+std::uint64_t Worker::residentBytes() { return 0; }   // the Job Object enforces the limit on Windows
+
+Worker::~Worker()
+{
+    kill();
+    if (toChild_) CloseHandle ((HANDLE) toChild_);
+    if (fromChild_) CloseHandle ((HANDLE) fromChild_);   // unblocks the reader
+    if (reader_.joinable()) reader_.join();
+    if (process_) CloseHandle ((HANDLE) process_);
+    if (job_) CloseHandle ((HANDLE) job_);
+}
+#else
+std::unique_ptr<Worker> Worker::spawn (const std::string& exe, const std::string& role, const WorkerLimits& lim, const std::string& scratch, std::string& error)
+{
+    std::unique_ptr<Worker> w (new Worker());
+    w->role_ = role; w->lim_ = lim;
+    int toChild[2], fromChild[2];
+    if (pipe2 (toChild, O_CLOEXEC) != 0) { error = "pipe_failed"; return nullptr; }
+    if (pipe2 (fromChild, O_CLOEXEC) != 0) { ::close (toChild[0]); ::close (toChild[1]); error = "pipe_failed"; return nullptr; }
+    std::vector<std::string> args { exe, "--worker", role };
+    if (! scratch.empty()) { args.push_back ("--scratch"); args.push_back (scratch); }
+    std::vector<char*> argv; for (auto& a : args) argv.push_back (a.data()); argv.push_back (nullptr);
+    const pid_t parent = getpid();
+    const bool lowerPriority = role == "scan";
+    const pid_t pid = fork();
+    if (pid < 0) { error = "fork_failed"; return nullptr; }
+    if (pid == 0)
+    {
+        // child: async-signal-safe calls only
+        prctl (PR_SET_PDEATHSIG, SIGKILL);
+        if (getppid() != parent) _exit (70);
+        prctl (PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+        if (lowerPriority) setpriority (PRIO_PROCESS, 0, 10);
+        if (dup2 (toChild[0], 0) < 0 || dup2 (fromChild[1], 1) < 0) _exit (71);
+        for (int fd = 3; fd < 1024; ++fd) ::close (fd);   // only stdin/stdout (IPC) and stderr survive
+        execv (exe.c_str(), argv.data());
+        _exit (72);
+    }
+    ::close (toChild[0]); ::close (fromChild[1]);
+    w->pid_ = pid; w->toChild_ = toChild[1]; w->fromChild_ = fromChild[0];
+    w->reader_ = std::thread ([p = w.get()] { p->readerLoop(); });
+    return w;
+}
+
+bool Worker::exited (int& code, bool& signalled)
+{
+    if (reaped_) { code = reapedCode_; signalled = reapedSignalled_; return true; }
+    int st = 0;
+    const pid_t r = waitpid (pid_, &st, WNOHANG);
+    if (r != pid_) return false;
+    reaped_ = true;
+    if (WIFEXITED (st)) { reapedCode_ = WEXITSTATUS (st); reapedSignalled_ = false; }
+    else { reapedCode_ = WIFSIGNALED (st) ? WTERMSIG (st) : -1; reapedSignalled_ = true; }
+    code = reapedCode_; signalled = reapedSignalled_;
+    return true;
+}
+
+void Worker::kill()
+{
+    if (! reaped_ && pid_ > 0)
+    {
+        ::kill (pid_, SIGKILL);
+        int st = 0; if (waitpid (pid_, &st, 0) == pid_) { reaped_ = true; reapedSignalled_ = true; reapedCode_ = SIGKILL; }
+    }
+    dead_ = true;
+}
+
+std::uint64_t Worker::residentBytes()
+{
+    char path[64]; std::snprintf (path, sizeof path, "/proc/%d/statm", pid_);
+    FILE* f = std::fopen (path, "r"); if (! f) return 0;
+    unsigned long long size = 0, rss = 0;
+    const int n = std::fscanf (f, "%llu %llu", &size, &rss); std::fclose (f);
+    return n == 2 ? rss * (std::uint64_t) sysconf (_SC_PAGESIZE) : 0;
+}
+
+Worker::~Worker()
+{
+    kill();
+    if (toChild_ > 0) ::close (toChild_);
+    if (fromChild_ > 0) ::close (fromChild_);
+    if (reader_.joinable()) reader_.join();
+}
+#endif
+
+void Worker::readerLoop()
+{
+    for (;;)
+    {
+        std::string f;
+        const auto st = readFrame (fromChild_, f);
+        std::lock_guard<std::mutex> l (m_);
+        if (st != ReadStatus::Ok) { readerDone_ = true; readerStatus_ = st; cv_.notify_all(); return; }
+        frames_.push_back (std::move (f));
+        cv_.notify_all();
+    }
+}
+
+bool Worker::alive()
+{
+    if (dead_) return false;
+    int c; bool s;
+    if (exited (c, s)) { dead_ = true; return false; }
+    return true;
+}
+
+bool Worker::post (mj::Value request, std::int64_t& id)
+{
+    if (! alive()) return false;
+    id = nextId_++;
+    request.set ("id", mj::Value::integer (id));
+    return writeFrame (toChild_, mj::write (request));
+}
+
+CallResult Worker::call (mj::Value request, int totalTimeoutMs)
+{
+    std::int64_t id = 0;
+    if (! post (std::move (request), id)) { CallResult r; r.kind = alive() ? CallResult::Protocol : CallResult::Crashed; r.detail = "send_failed"; return r; }
+    return wait (id, totalTimeoutMs);
+}
+
+CallResult Worker::wait (std::int64_t id, int totalTimeoutMs, bool returnOnFirstNonProgress)
+{
+    CallResult res;
+    const auto start = plat::nowMs();
+    auto lastProgress = start; std::int64_t lastBytes = -1;
+    auto fatal = [&] (CallResult::Kind k, std::string why)
+    {
+        kill();
+        res.kind = k; res.detail = std::move (why);
+        int c = 0; bool s = false; if (exited (c, s)) res.exitCode = c;
+        return res;
+    };
+    for (;;)
+    {
+        std::string frame; bool done = false; ReadStatus rst = ReadStatus::Ok;
+        {
+            std::unique_lock<std::mutex> l (m_);
+            cv_.wait_for (l, std::chrono::milliseconds (10), [&] { return ! frames_.empty() || readerDone_; });
+            if (! frames_.empty()) { frame = std::move (frames_.front()); frames_.pop_front(); }
+            else if (readerDone_) { done = true; rst = readerStatus_; }
+        }
+        if (! frame.empty())
+        {
+            mj::Value v; std::string err;
+            if (! mj::parse (frame, v, err) || v.type != mj::Type::Object) return fatal (CallResult::Protocol, "bad_json_frame");
+            if (v.get ("id").i != id) continue;                         // stale frame from an earlier request
+            if (v.get ("progress").type == mj::Type::Int)
+            {
+                if (v.get ("progress").i > lastBytes) { lastBytes = v.get ("progress").i; lastProgress = plat::nowMs(); }
+            }
+            else if (v.get ("ok").type == mj::Type::Bool)
+            {
+                if (v.get ("ok").b) { res.kind = CallResult::Ok; res.result = v.get ("result"); }
+                else { res.kind = CallResult::Error; res.detail = v.get ("error").s; }
+                return res;
+            }
+            else if (returnOnFirstNonProgress) { res.kind = CallResult::Ok; res.result = v; return res; }
+            continue;
+        }
+        if (done)
+        {
+            if (rst == ReadStatus::TooLarge) return fatal (CallResult::Protocol, "oversized_frame");
+            // pipe closed: the worker exited; collect its exit code
+            int code = 0; bool sig = false;
+            for (int i = 0; i < 200 && ! exited (code, sig); ++i) std::this_thread::sleep_for (std::chrono::milliseconds (10));
+            dead_ = true;
+            res.exitCode = code;
+            if (! sig && code == kExitLimit) { res.kind = CallResult::Limit; res.detail = "worker_reported_memory_limit"; }
+            else { res.kind = CallResult::Crashed; res.detail = std::string (sig ? "signal " : "exit ") + std::to_string (code); }
+            return res;
+        }
+        const auto now = plat::nowMs();
+        if (const auto rss = residentBytes(); rss > lim_.memoryBytes) return fatal (CallResult::Limit, "rss_over_limit:" + std::to_string (rss));
+        if (lim_.stallMs > 0 && now - lastProgress > lim_.stallMs) return fatal (CallResult::Stalled, "no_progress_ms:" + std::to_string (now - lastProgress));
+        if (totalTimeoutMs > 0 && now - start > totalTimeoutMs) return fatal (CallResult::Timeout, "total_ms:" + std::to_string (now - start));
+    }
+}
+
+WorkerPool::WorkerPool (std::string exe, std::string scratchRoot, WorkerLimits lim, int maxWorkers)
+    : exe_ (std::move (exe)), scratchRoot_ (std::move (scratchRoot)), lim_ (lim), max_ (std::clamp (maxWorkers, 1, kMaxWorkersTotal)) {}
+
+int WorkerPool::liveCount()
+{
+    workers_.erase (std::remove_if (workers_.begin(), workers_.end(), [] (auto& w) { return ! w->alive(); }), workers_.end());
+    return (int) workers_.size();
+}
+
+Worker* WorkerPool::get (const std::string& role, std::string& error)
+{
+    liveCount();
+    for (auto& w : workers_) if (w->role() == role) return w.get();
+    if ((int) workers_.size() >= max_) { error = "worker_cap_reached"; return nullptr; }
+    std::string scratch;
+    if (! scratchRoot_.empty())
+    {
+        scratch = scratchRoot_ + "/" + role + "-" + std::to_string (plat::nowMs());
+        if (! makeScratchDir (scratch, error)) return nullptr;
+    }
+    auto w = Worker::spawn (exe_, role, lim_, scratch, error);
+    if (! w) return nullptr;
+    workers_.push_back (std::move (w));
+    return workers_.back().get();
+}
+
+void WorkerPool::retire (Worker* w)
+{
+    for (auto it = workers_.begin(); it != workers_.end(); ++it)
+        if (it->get() == w) { (*it)->kill(); workers_.erase (it); return; }
+}
+} // namespace sld::worker

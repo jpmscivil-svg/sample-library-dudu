@@ -1,0 +1,350 @@
+#include "WorkerMain.h"
+#include "Ipc.h"
+#include "Preflight.h"
+#include "sd/Sha256.h"
+#include "util/MiniJson.h"
+#include "util/Platform.h"
+#include <cerrno>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <new>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifdef _WIN32
+ #ifndef NOMINMAX
+  #define NOMINMAX
+ #endif
+ #include <windows.h>
+#else
+ #include <fcntl.h>
+ #include <sys/resource.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
+#endif
+
+namespace sld::worker
+{
+namespace
+{
+PipeHandle gIn {}, gOut {};
+std::string gRole, gScratch;
+
+void send (const mj::Value& v) { writeFrame (gOut, mj::write (v)); }
+mj::Value reply (std::int64_t id) { mj::Value r = mj::Value::object(); r.set ("id", mj::Value::integer (id)); return r; }
+void sendError (std::int64_t id, const std::string& e)
+{
+    auto r = reply (id); r.set ("ok", mj::Value::boolean (false)); r.set ("error", mj::Value::string (e)); send (r);
+}
+void sendResult (std::int64_t id, mj::Value result)
+{
+    auto r = reply (id); r.set ("ok", mj::Value::boolean (true)); r.set ("result", std::move (result)); send (r);
+}
+void sendProgress (std::int64_t id, std::uint64_t bytes)
+{
+    auto r = reply (id); r.set ("progress", mj::Value::integer ((std::int64_t) bytes)); send (r);
+}
+
+// ---- the stable read: one deny-write handle for all passes (N01 §5.3)
+struct SourceFile
+{
+#ifdef _WIN32
+    HANDLE h = INVALID_HANDLE_VALUE;
+#else
+    int fd = -1;
+#endif
+    std::string error;   // "busy", "not_found", "link", "not_regular", "open_failed"
+    struct Meta { std::uint64_t volume = 0, idHi = 0, idLo = 0, size = 0; std::int64_t mtime = 0, ctime = 0; bool ok = false; };
+
+    bool open (const std::string& path)
+    {
+#ifdef _WIN32
+        h = CreateFileW (plat::widen (path).c_str(), GENERIC_READ, FILE_SHARE_READ /* deny write + delete */, nullptr, OPEN_EXISTING,
+                         FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (h == INVALID_HANDLE_VALUE)
+        {
+            const DWORD e = GetLastError();
+            error = e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION ? "busy" : e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? "not_found" : "open_failed";
+            return false;
+        }
+        FILE_BASIC_INFO b {}; FILE_STANDARD_INFO s {};
+        if (! GetFileInformationByHandleEx (h, FileBasicInfo, &b, sizeof b) || ! GetFileInformationByHandleEx (h, FileStandardInfo, &s, sizeof s))
+        { error = "open_failed"; return false; }
+        if (b.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) { error = "link"; return false; }
+        if (s.Directory) { error = "not_regular"; return false; }
+#else
+        fd = ::open (path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
+        if (fd < 0) { error = errno == ELOOP ? "link" : errno == ENOENT ? "not_found" : "open_failed"; return false; }
+        struct stat st {}; if (fstat (fd, &st) != 0 || ! S_ISREG (st.st_mode)) { error = "not_regular"; return false; }
+        fcntl (fd, F_SETFL, fcntl (fd, F_GETFL) & ~O_NONBLOCK);
+#endif
+        return true;
+    }
+    Meta meta() const
+    {
+        Meta m;
+#ifdef _WIN32
+        FILE_ID_INFO id {}; FILE_BASIC_INFO b {}; FILE_STANDARD_INFO s {};
+        if (! GetFileInformationByHandleEx (h, FileIdInfo, &id, sizeof id) || ! GetFileInformationByHandleEx (h, FileBasicInfo, &b, sizeof b)
+            || ! GetFileInformationByHandleEx (h, FileStandardInfo, &s, sizeof s)) return m;
+        m.volume = id.VolumeSerialNumber; std::memcpy (&m.idLo, id.FileId.Identifier, 8); std::memcpy (&m.idHi, id.FileId.Identifier + 8, 8);
+        m.size = (std::uint64_t) s.EndOfFile.QuadPart; m.mtime = b.LastWriteTime.QuadPart; m.ctime = b.ChangeTime.QuadPart;
+#else
+        struct stat st {}; if (fstat (fd, &st) != 0) return m;
+        m.volume = (std::uint64_t) st.st_dev; m.idLo = (std::uint64_t) st.st_ino; m.size = (std::uint64_t) st.st_size;
+        m.mtime = (std::int64_t) st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+        m.ctime = (std::int64_t) st.st_ctim.tv_sec * 1000000000LL + st.st_ctim.tv_nsec;
+#endif
+        m.ok = true; return m;
+    }
+    std::size_t readAt (std::uint64_t off, void* buf, std::size_t n) const
+    {
+#ifdef _WIN32
+        OVERLAPPED ov {}; ov.Offset = (DWORD) off; ov.OffsetHigh = (DWORD) (off >> 32);
+        DWORD got = 0; if (! ReadFile (h, buf, (DWORD) n, &got, &ov)) return 0; return got;
+#else
+        std::size_t done = 0;
+        while (done < n)
+        {
+            const ssize_t r = ::pread (fd, static_cast<char*> (buf) + done, n - done, (off_t) (off + done));
+            if (r < 0) { if (errno == EINTR) continue; return done; }
+            if (r == 0) break;
+            done += (std::size_t) r;
+        }
+        return done;
+#endif
+    }
+    ~SourceFile()
+    {
+#ifdef _WIN32
+        if (h != INVALID_HANDLE_VALUE) CloseHandle (h);
+#else
+        if (fd >= 0) ::close (fd);
+#endif
+    }
+};
+
+struct FileByteSource : ByteSource
+{
+    const SourceFile& f; std::uint64_t n;
+    FileByteSource (const SourceFile& file, std::uint64_t size) : f (file), n (size) {}
+    std::uint64_t size() const override { return n; }
+    std::size_t readAt (std::uint64_t off, void* buf, std::size_t len) override { return f.readAt (off, buf, len); }
+};
+
+mj::Value metaJson (const SourceFile::Meta& m)
+{
+    mj::Value v = mj::Value::object();
+    v.set ("volume", mj::Value::integer ((std::int64_t) m.volume)); v.set ("id_hi", mj::Value::integer ((std::int64_t) m.idHi));
+    v.set ("id_lo", mj::Value::integer ((std::int64_t) m.idLo)); v.set ("size", mj::Value::integer ((std::int64_t) m.size));
+    v.set ("mtime", mj::Value::integer (m.mtime));
+    return v;
+}
+bool sameMeta (const SourceFile::Meta& a, const SourceFile::Meta& b)
+{
+    return a.ok && b.ok && a.volume == b.volume && a.idHi == b.idHi && a.idLo == b.idLo && a.size == b.size && a.mtime == b.mtime && a.ctime == b.ctime;
+}
+
+void opHash (std::int64_t id, const mj::Value& req)
+{
+    SourceFile f;
+    if (! f.open (req.get ("path").s)) { sendError (id, f.error); return; }
+    const auto before = f.meta();
+    if (! before.ok) { sendError (id, "stat_failed"); return; }
+    sd::Sha256 h;
+    std::vector<unsigned char> buf (1u << 20);
+    std::uint64_t off = 0; auto lastSend = plat::nowMs();
+    for (;;)
+    {
+        const auto n = f.readAt (off, buf.data(), buf.size());
+        if (n == 0) break;
+        h.update (buf.data(), n); off += n;
+        if (plat::nowMs() - lastSend >= 50) { sendProgress (id, off); lastSend = plat::nowMs(); }
+    }
+#ifdef SLD_WORKER_TEST_OPS
+    if (const auto hold = req.get ("test_hold_ms").i; hold > 0)
+    {
+        auto r = reply (id); r.set ("holding", mj::Value::boolean (true)); send (r);
+        std::this_thread::sleep_for (std::chrono::milliseconds (hold));
+    }
+#endif
+    const auto after = f.meta();
+    mj::Value res = mj::Value::object();
+    res.set ("sha256", mj::Value::string (h.finishHex()));
+    res.set ("bytes", mj::Value::integer ((std::int64_t) off));
+    res.set ("stable", mj::Value::boolean (sameMeta (before, after) && off == before.size));
+    res.set ("fs", metaJson (before));
+#ifdef _WIN32
+    res.set ("write_denied_during_read", mj::Value::boolean (true));
+#else
+    res.set ("write_denied_during_read", mj::Value::boolean (false));   // Linux CI: detected, not prevented
+#endif
+    sendResult (id, res);
+}
+
+void opPreflight (std::int64_t id, const mj::Value& req)
+{
+    SourceFile f;
+    if (! f.open (req.get ("path").s)) { sendError (id, f.error); return; }
+    const auto m = f.meta();
+    FileByteSource src (f, m.size);
+    const auto p = preflight (src);
+    mj::Value r = mj::Value::object();
+    r.set ("format", mj::Value::string (p.format)); r.set ("encoding", mj::Value::string (p.encoding));
+    r.set ("channels", mj::Value::integer (p.channels)); r.set ("bits", mj::Value::integer (p.bits));
+    r.set ("float", mj::Value::boolean (p.isFloat)); r.set ("rate", mj::Value::real (p.rate));
+    r.set ("frames", mj::Value::integer ((std::int64_t) p.frames)); r.set ("frames_present", mj::Value::integer ((std::int64_t) p.framesPresent));
+    r.set ("truncated", mj::Value::boolean (p.truncated)); r.set ("supported", mj::Value::boolean (p.supported));
+    r.set ("reason", mj::Value::string (p.reason));
+    r.set ("analysis_frames", mj::Value::integer ((std::int64_t) p.analysisFrames)); r.set ("analysis_partial", mj::Value::boolean (p.analysisPartial));
+    r.set ("audition_streams", mj::Value::boolean (p.auditionStreams));
+    r.set ("header_bytes_read", mj::Value::integer ((std::int64_t) p.headerBytesRead));
+    r.set ("fs", metaJson (m));
+    sendResult (id, r);
+}
+
+void opSelfcheck (std::int64_t id)
+{
+    mj::Value r = mj::Value::object();
+    r.set ("role", mj::Value::string (gRole));
+#ifdef _WIN32
+    HANDLE tok = nullptr;
+    if (OpenProcessToken (GetCurrentProcess(), TOKEN_QUERY, &tok))
+    {
+        DWORD len = 0; GetTokenInformation (tok, TokenIntegrityLevel, nullptr, 0, &len);
+        std::vector<unsigned char> b (len);
+        if (len && GetTokenInformation (tok, TokenIntegrityLevel, b.data(), len, &len))
+        {
+            auto* tml = reinterpret_cast<TOKEN_MANDATORY_LABEL*> (b.data());
+            const DWORD rid = *GetSidSubAuthority (tml->Label.Sid, (DWORD) (*GetSidSubAuthorityCount (tml->Label.Sid) - 1));
+            r.set ("integrity_rid", mj::Value::integer ((std::int64_t) rid));
+        }
+        len = 0; GetTokenInformation (tok, TokenPrivileges, nullptr, 0, &len);
+        std::vector<unsigned char> pb (len);
+        if (len && GetTokenInformation (tok, TokenPrivileges, pb.data(), len, &len))
+            r.set ("privileges", mj::Value::integer ((std::int64_t) reinterpret_cast<TOKEN_PRIVILEGES*> (pb.data())->PrivilegeCount));
+        CloseHandle (tok);
+    }
+    BOOL inJob = FALSE; IsProcessInJob (GetCurrentProcess(), nullptr, &inJob);
+    r.set ("in_job", mj::Value::boolean (inJob != FALSE));
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li {};
+    if (QueryInformationJobObject (nullptr, JobObjectExtendedLimitInformation, &li, sizeof li, nullptr))
+    {
+        r.set ("job_memory_limit", mj::Value::integer ((std::int64_t) li.JobMemoryLimit));
+        r.set ("active_process_limit", mj::Value::integer ((std::int64_t) li.BasicLimitInformation.ActiveProcessLimit));
+        r.set ("kill_on_close", mj::Value::boolean ((li.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) != 0));
+        r.set ("breakaway_ok", mj::Value::boolean ((li.BasicLimitInformation.LimitFlags & (JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)) != 0));
+    }
+#else
+    r.set ("integrity_rid", mj::Value::integer (-1));
+    r.set ("in_job", mj::Value::boolean (false));
+#endif
+    sendResult (id, r);
+}
+
+#ifdef SLD_WORKER_TEST_OPS
+// Adversarial behaviours used only by the boundary tests (compiled into sld_testworker, never into the product exe).
+bool testOp (std::int64_t id, const std::string& op, const mj::Value& req)
+{
+    if (op == "test_crash")
+    {
+#ifdef _WIN32
+        *(volatile int*) (std::uintptr_t) req.get ("addr").i = 1;
+#endif
+        std::abort();
+    }
+    if (op == "test_alloc")
+    {
+        const auto mb = (std::size_t) req.get ("mb").i;
+        std::vector<char> v (mb << 20);
+        for (std::size_t i = 0; i < v.size(); i += 4096) v[i] = (char) i;
+        sendResult (id, mj::Value::integer ((std::int64_t) v.size()));
+        return true;
+    }
+    if (op == "test_hang") { for (;;) std::this_thread::sleep_for (std::chrono::seconds (1)); }
+    if (op == "test_spin")
+    {
+        for (std::uint64_t i = 1;; ++i) { sendProgress (id, i); std::this_thread::sleep_for (std::chrono::milliseconds (20)); }
+    }
+    if (op == "test_garbage")
+    {
+        const unsigned char hdr[4] = { 0xff, 0xff, 0xff, 0x7f };
+#ifdef _WIN32
+        DWORD w; WriteFile ((HANDLE) gOut, hdr, 4, &w, nullptr);
+#else
+        (void) ! ::write (gOut, hdr, 4);
+#endif
+        std::this_thread::sleep_for (std::chrono::seconds (60));
+        return true;
+    }
+    if (op == "test_badjson") { writeFrame (gOut, "{\"id\":"); return true; }
+    if (op == "test_trywrite")
+    {
+        const std::string p = req.get ("path").s;
+#ifdef _WIN32
+        HANDLE h = CreateFileW (plat::widen (p).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        const bool ok = h != INVALID_HANDLE_VALUE; const DWORD e = ok ? 0 : GetLastError();
+        if (ok) CloseHandle (h);
+        mj::Value r = mj::Value::object(); r.set ("created", mj::Value::boolean (ok)); r.set ("error", mj::Value::integer ((std::int64_t) e));
+#else
+        const int fd = ::open (p.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        const bool ok = fd >= 0; const int e = ok ? 0 : errno; if (ok) ::close (fd);
+        mj::Value r = mj::Value::object(); r.set ("created", mj::Value::boolean (ok)); r.set ("error", mj::Value::integer (e));
+#endif
+        sendResult (id, r);
+        return true;
+    }
+    if (op == "test_exit") { std::exit ((int) req.get ("code").i); }
+    return false;
+}
+#endif
+
+int loop()
+{
+    for (;;)
+    {
+        std::string frame;
+        const auto st = readFrame (gIn, frame);
+        if (st == ReadStatus::Eof) return 0;
+        if (st != ReadStatus::Ok) return 2;
+        mj::Value req; std::string err;
+        if (! mj::parse (frame, req, err)) { sendError (-1, "bad_request_json"); continue; }
+        const auto id = req.get ("id").i;
+        const auto& op = req.get ("op").s;
+        if (op == "selfcheck") opSelfcheck (id);
+        else if (op == "hash" && gRole == "scan") opHash (id, req);
+        else if (op == "preflight" && gRole == "scan") opPreflight (id, req);
+        else if (op == "shutdown") return 0;
+#ifdef SLD_WORKER_TEST_OPS
+        else if (testOp (id, op, req)) {}
+#endif
+        else sendError (id, "unknown_op_for_role");
+    }
+}
+} // namespace
+
+bool isWorkerInvocation (int argc, char** argv) { return argc >= 3 && std::strcmp (argv[1], "--worker") == 0; }
+
+int workerMain (int argc, char** argv)
+{
+    if (! isWorkerInvocation (argc, argv)) return 64;
+    gRole = argv[2];
+    if (gRole != "scan" && gRole != "audition" && gRole != "render") return 64;
+    for (int i = 3; i + 1 < argc; ++i) if (std::strcmp (argv[i], "--scratch") == 0) gScratch = argv[i + 1];
+#ifdef _WIN32
+    SetErrorMode (SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+    gIn = GetStdHandle (STD_INPUT_HANDLE); gOut = GetStdHandle (STD_OUTPUT_HANDLE);
+    SetStdHandle (STD_OUTPUT_HANDLE, nullptr);
+#else
+    // keep the IPC pipe private: anything printed to stdout by accident goes to /dev/null, not into the protocol
+    gIn = 0; gOut = ::dup (1);
+    const int devnull = ::open ("/dev/null", O_WRONLY | O_CLOEXEC);
+    if (devnull >= 0) { ::dup2 (devnull, 1); ::close (devnull); }
+    ::fcntl (gOut, F_SETFD, FD_CLOEXEC);
+#endif
+    try { return loop(); }
+    catch (const std::bad_alloc&) { std::_Exit (kExitLimit); }
+}
+} // namespace sld::worker

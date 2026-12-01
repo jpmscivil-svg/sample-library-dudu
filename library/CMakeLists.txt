@@ -41,12 +41,31 @@ add_library(sld_safety STATIC
   src/store/Db.cpp
   src/store/Stores.cpp
   src/util/MiniJson.cpp
+  src/util/Platform.cpp
+  src/worker/Ipc.cpp
+  src/worker/Preflight.cpp
+  src/worker/WorkerHost.cpp
+  src/worker/Dispatcher.cpp
   ${SLD_REPO_ROOT}/core/src/Sha256.cpp)
 target_include_directories(sld_safety PUBLIC src ${SLD_REPO_ROOT}/core/include)
 target_link_libraries(sld_safety PUBLIC sld_sqlite)
 
+if(WIN32)
+  target_link_libraries(sld_safety PUBLIC advapi32)
+endif()
+
+# The product exe (console stub until the JUCE shell lands). Workers are this exe with --worker <role>.
+add_executable(SampleLibraryDudu app/Main.cpp src/worker/WorkerMain.cpp)
+target_link_libraries(SampleLibraryDudu PRIVATE sld_safety)
+# Test worker: the same worker code plus adversarial ops; never shipped.
+add_executable(sld_testworker tests/TestWorkerMain.cpp src/worker/WorkerMain.cpp)
+target_compile_definitions(sld_testworker PRIVATE SLD_WORKER_TEST_OPS=1)
+target_link_libraries(sld_testworker PRIVATE sld_safety)
+
 enable_testing()
-add_executable(sld_tests tests/TMain.cpp tests/test_safewriter.cpp tests/test_stores.cpp)
+add_executable(sld_tests tests/TMain.cpp tests/test_safewriter.cpp tests/test_stores.cpp tests/test_preflight.cpp tests/test_worker.cpp)
+add_dependencies(sld_tests SampleLibraryDudu sld_testworker)
+target_compile_definitions(sld_tests PRIVATE SLD_PRODUCT_EXE="$<TARGET_FILE:SampleLibraryDudu>" SLD_TEST_WORKER_EXE="$<TARGET_FILE:sld_testworker>")
 target_include_directories(sld_tests PRIVATE tests)
 target_link_libraries(sld_tests PRIVATE sld_safety)
 add_test(NAME sld_tests COMMAND sld_tests --results sld_tests.jsonl)
