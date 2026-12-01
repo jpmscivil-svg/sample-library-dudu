@@ -14,6 +14,8 @@ void fail (const char* file, int line, const std::string& what);
 void note (const std::string& key, const std::string& value);
 void skip (const std::string& why);       // marks the current case as skipped (not passed) with a reason
 std::string tempDir (const std::string& tag); // fresh, empty directory under the run's scratch root
+extern std::string selfExe;                      // absolute path of the running test executable
+extern int (*childEntry) (int, char**);          // run by "<selfExe> --child ..." (set by a test file)
 } // namespace sldt
 
 #define SLD_CAT2(a, b) a##b

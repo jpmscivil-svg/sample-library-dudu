@@ -99,6 +99,7 @@ fs::Status AppModel::addRoot (const std::string& path, fs::RootKind kind, const 
                                            (std::int64_t) ident.volume, (std::int64_t) ident.idHigh, (std::int64_t) ident.idLow })
                          : store::DbResult { false, 0, tx.beginResult().message };
     if (r.ok) r = tx.commit();
+    if (r.ok && testAfterRootCommit) testAfterRootCommit();
     if (r.ok) r = ud_.db().exec ("PRAGMA wal_checkpoint(TRUNCATE)");   // the read-only bootstrap reads the main file only
     if (r.ok) r = ud_.db().verifyFiles();
     if (! r.ok) { reg_.remove (id); return fs::Status::fail ("root_not_saved", r.message); }

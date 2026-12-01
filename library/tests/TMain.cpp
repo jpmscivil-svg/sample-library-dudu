@@ -17,6 +17,8 @@ void fail (const char* file, int line, const std::string& what)
 }
 void note (const std::string& k, const std::string& v) { notes.emplace_back (k, v); std::printf ("    %s = %s\n", k.c_str(), v.c_str()); }
 void skip (const std::string& why) { skipped = why; std::printf ("    SKIP %s\n", why.c_str()); }
+std::string selfExe;
+int (*childEntry) (int, char**) = nullptr;
 std::string tempDir (const std::string& tag)
 {
     static int n = 0;
@@ -32,6 +34,9 @@ static std::string esc (const std::string& s)
 
 int main (int argc, char** argv)
 {
+    sldt::selfExe = std::filesystem::absolute (argv[0]).string();
+    // a test may run part of itself in a child process (e.g. to exit abruptly at a chosen point)
+    if (argc >= 2 && std::string (argv[1]) == "--child" && sldt::childEntry) return sldt::childEntry (argc, argv);
     std::string filter, results;
     for (int i = 1; i < argc; ++i)
     {

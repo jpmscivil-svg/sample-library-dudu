@@ -4,6 +4,7 @@
 #include "fs/SafeWriter.h"
 #include "store/Stores.h"
 #include "worker/WorkerHost.h"
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -31,6 +32,7 @@ public:
     fs::SafeWriter& writer() { return *writer_; }
     store::UserData& userData() { return ud_; }
     worker::WorkerPool& pool() { return *pool_; }
+    std::function<void()> testAfterRootCommit;   // test hook only (before-fix evidence branch)
 
 private:
     fs::Status addRoot (const std::string& path, fs::RootKind kind, const std::string& prefix);
