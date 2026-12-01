@@ -50,17 +50,19 @@ jobs:
       - name: Vendored SQLite is byte-identical to the official sqlite.org amalgamation
         run: |
           set -e
+          mkdir -p out/official /tmp/official
           cd library/third_party/sqlite
           sha256sum -c SHA256SUMS
-          mkdir -p /tmp/official && cd /tmp/official
-          curl -fsSL --retry 3 -o amal.zip https://www.sqlite.org/2026/sqlite-amalgamation-3540100.zip
-          unzip -q amal.zip
-          cd - > /dev/null
+          curl -fsSL --retry 3 -o /tmp/official/amal.zip https://www.sqlite.org/2026/sqlite-amalgamation-3540100.zip
+          unzip -q -o /tmp/official/amal.zip -d /tmp/official
+          cp /tmp/official/sqlite-amalgamation-3540100/sqlite3.[ch] "$GITHUB_WORKSPACE/out/official/"
+          echo "official zip sha256 $(sha256sum /tmp/official/amal.zip | cut -d' ' -f1)" | tee "$GITHUB_WORKSPACE/out/sqlite-provenance.txt"
+          (cd /tmp/official/sqlite-amalgamation-3540100 && sha256sum sqlite3.c sqlite3.h) | tee -a "$GITHUB_WORKSPACE/out/sqlite-provenance.txt"
           cmp sqlite3.c /tmp/official/sqlite-amalgamation-3540100/sqlite3.c
           cmp sqlite3.h /tmp/official/sqlite-amalgamation-3540100/sqlite3.h
-          mkdir -p "$GITHUB_WORKSPACE/out"
-          { echo "official zip sha256 $(sha256sum /tmp/official/amal.zip | cut -d' ' -f1)"; cat SHA256SUMS; echo "byte-identical: yes"; } | tee "$GITHUB_WORKSPACE/out/sqlite-provenance.txt"
+          echo "byte-identical: yes" | tee -a "$GITHUB_WORKSPACE/out/sqlite-provenance.txt"
       - uses: actions/upload-artifact@v4
+        if: always()
         with: { name: sqlite-provenance, path: out }
 
   linux:
