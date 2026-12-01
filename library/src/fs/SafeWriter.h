@@ -77,8 +77,14 @@ public:
     void remove (const std::string& id);
     // A saved SOURCE/PROTECTED root whose folder is not available now (offline drive). Its recorded identity still
     // protects it: no writable root may be registered inside it if it reappears under another path.
-    void addOffline (const std::string& id, const std::string& path, RootKind kind, const FileIdentity& identity);
+    // N11 SLD-G1a-017: the identity is ALWAYS kept (protection never lost); the call fails when an already registered
+    // writable root lies inside it, and callers must then fail closed.
+    Status addOffline (const std::string& id, const std::string& path, RootKind kind, const FileIdentity& identity);
     const std::vector<Root>& offline() const { return offline_; }
+    // N11 SLD-G1a-017: one authoritative protection set - every online source/protected root plus every offline or
+    // replaced identity. SafeWriter refuses to enter (or create inside) a directory with a protected identity, wherever
+    // it now sits, including the ancestors of a writable root.
+    bool isProtected (const FileIdentity& id) const;
 
 private:
     std::vector<Root> roots_;

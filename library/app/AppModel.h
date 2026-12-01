@@ -4,7 +4,9 @@
 #include "fs/SafeWriter.h"
 #include "store/Stores.h"
 #include "worker/WorkerHost.h"
+#include <functional>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -31,6 +33,10 @@ public:
     fs::SafeWriter& writer() { return *writer_; }
     store::UserData& userData() { return ud_; }
     worker::WorkerPool& pool() { return *pool_; }
+    // Test hook: runs after a new root's row is committed and before anything else (crash-consistency tests).
+    std::function<void()> testAfterRootCommit;
+    const store::Db::Checkpoint& lastCheckpoint() const { return lastCheckpoint_; }
+    const std::string& bootstrapWal() const { return bootWal_; }     // what the bootstrap snapshot recovered from the WAL
 
 private:
     fs::Status addRoot (const std::string& path, fs::RootKind kind, const std::string& prefix);
@@ -41,5 +47,8 @@ private:
     store::Index idx_;
     std::unique_ptr<worker::WorkerPool> pool_;
     std::vector<RootRow> failed_;
+    store::Db::Checkpoint lastCheckpoint_;
+    std::string bootWal_;
+    std::set<std::string> bootIds_;
 };
 } // namespace sld::app

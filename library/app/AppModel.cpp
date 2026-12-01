@@ -22,8 +22,10 @@ fs::RootKind kindFrom (const std::string& s)
 }
 } // namespace
 
-// N09 SLD-G1a-003: protection first, writable stores second. Saved roots are read through a READ-ONLY connection and
-// registered before any writable store is created or migrated. A saved root that now overlaps, was swapped, or became
+// N09 SLD-G1a-003 / N11 SLD-G1a-017/018: protection first, writable stores second. Saved roots are read from a private
+// in-memory snapshot that includes every COMMITTED transaction in the -wal (nothing is written, created or locked), and
+// registered before any writable store is created or migrated. Offline and replaced identities join the one protection
+// set; if a registered writable root (the data folder itself included) lies inside one, the session fails closed. A saved root that now overlaps, was swapped, or became
 // a link stops the session (fail closed: nothing writable is opened). A saved source that is offline keeps protecting
 // through its recorded identity. A failed save of a new root un-registers it again.
 bool AppModel::open (const std::string& dataDir, const std::string& exePath, std::string& error)
@@ -40,7 +42,7 @@ bool AppModel::open (const std::string& dataDir, const std::string& exePath, std
     if (fsys::exists (p8 (dataDir_) / "userdata.sqlite", ec))
     {
         store::Db ro;
-        if (auto r = ro.openReadOnly (reg_, "data", "userdata.sqlite"); ! r.ok) { error = "user data unreadable: " + r.message; return false; }
+        if (auto r = ro.openSnapshot (reg_, "data", "userdata.sqlite", &bootWal_); ! r.ok) { error = "user data unreadable: " + r.message; return false; }
         std::vector<store::Row> cols;
         ro.query ("SELECT name FROM pragma_table_info('roots')", {}, cols);
         bool hasId = false; for (auto& c : cols) hasId |= std::get<std::string> (c[0]) == "fs_volume";
@@ -48,6 +50,7 @@ bool AppModel::open (const std::string& dataDir, const std::string& exePath, std
         auto q = ro.query (hasId ? "SELECT id, path, kind, fs_volume, fs_id_hi, fs_id_lo FROM roots ORDER BY added_at"
                                  : "SELECT id, path, kind, NULL, NULL, NULL FROM roots ORDER BY added_at", {}, rows);
         if (! q.ok) { error = "saved roots unreadable: " + q.message; return false; }
+        for (auto& r : rows) bootIds_.insert (std::get<std::string> (r[0]));
         for (auto& r : rows)
         {
             const auto id = std::get<std::string> (r[0]); const auto path = std::get<std::string> (r[1]); const auto kind = std::get<std::string> (r[2]);
@@ -59,7 +62,8 @@ bool AppModel::open (const std::string& dataDir, const std::string& exePath, std
             {   // a different folder now sits at the saved path
                 if (protectedKind)
                 {   // conservative: protect BOTH the new folder at the path and the old identity (it may reappear)
-                    reg_.addOffline (id + "-previous", path, kindFrom (kind), saved);
+                    if (auto o = reg_.addOffline (id + "-previous", path, kindFrom (kind), saved); ! o.ok)
+                    { error = "protection unresolved for saved " + kind + " root " + path + ": " + o.error + " " + o.detail; return false; }
                     failed_.push_back ({ id, path, kind, "replaced by another folder (both protected)" });
                     continue;
                 }
@@ -69,21 +73,40 @@ bool AppModel::open (const std::string& dataDir, const std::string& exePath, std
             }
             if (s.ok) continue;
             const bool unavailable = s.error == "open_failed" || s.error == "root_unavailable";
-            if (unavailable && protectedKind && haveSaved) { reg_.addOffline (id, path, kindFrom (kind), saved); failed_.push_back ({ id, path, kind, "offline (still protected)" }); continue; }
+            if (unavailable && protectedKind && haveSaved)
+            {
+                if (auto o = reg_.addOffline (id, path, kindFrom (kind), saved); ! o.ok)
+                { error = "protection unresolved for saved " + kind + " root " + path + ": " + o.error + " " + o.detail; return false; }
+                failed_.push_back ({ id, path, kind, "offline (still protected)" }); continue;
+            }
             if (unavailable && ! protectedKind) { failed_.push_back ({ id, path, kind, "unavailable" }); continue; }
             error = "protection unresolved for saved " + kind + " root " + path + ": " + s.error + " " + s.detail;
             return false;                                                   // fail closed
         }
     }
+    // the complete protection set is re-proved against every registered root before anything writable opens
+    if (auto s = reg_.revalidate(); ! s.ok) { error = "protection unresolved: " + s.error + " " + s.detail; return false; }
     // 2. writable stores, only now
     if (auto r = ud_.open (reg_, "data"); ! r.ok) { error = "user data: " + r.message; return false; }
+    // N11 SLD-G1a-018: this session owns the user-data store exclusively (one writer, no foreign snapshot that could
+    // hold a checkpoint back); a store already in use by another instance or reader makes the session fail closed
+    if (auto r = ud_.db().exec ("PRAGMA locking_mode=EXCLUSIVE; BEGIN IMMEDIATE; COMMIT;"); ! r.ok)
+    { ud_.db().close(); error = "user data in use by another instance: " + r.message; return false; }
+    {   // the live store (SQLite's own recovery) must not hold a root the bootstrap snapshot did not see; if it does,
+        // the bootstrap under-protected and the session fails closed before anything else is written
+        std::vector<store::Row> live;
+        if (auto q = ud_.db().query ("SELECT id FROM roots", {}, live); ! q.ok) { ud_.db().close(); error = "saved roots unreadable: " + q.message; return false; }
+        for (auto& r : live)
+            if (! bootIds_.count (std::get<std::string> (r[0])))
+            { ud_.db().close(); error = "protection unresolved: root " + std::get<std::string> (r[0]) + " not seen by the bootstrap snapshot"; return false; }
+    }
     if (auto r = idx_.open (reg_, "data"); ! r.ok) { error = "index: " + r.message; return false; }
     // record identities of roots saved before identities were stored
     for (auto& root : reg_.roots())
         if (root.kind != fs::RootKind::Data)
             ud_.db().run ("UPDATE roots SET fs_volume=?, fs_id_hi=?, fs_id_lo=? WHERE id=? AND fs_volume IS NULL",
                           { (std::int64_t) root.identity.volume, (std::int64_t) root.identity.idHigh, (std::int64_t) root.identity.idLow, root.id });
-    ud_.db().exec ("PRAGMA wal_checkpoint(TRUNCATE)");
+    lastCheckpoint_ = ud_.db().checkpoint();
     pool_ = std::make_unique<worker::WorkerPool> (exe_, writer_.get(), "data");
     return true;
 }
@@ -99,7 +122,10 @@ fs::Status AppModel::addRoot (const std::string& path, fs::RootKind kind, const 
                                            (std::int64_t) ident.volume, (std::int64_t) ident.idHigh, (std::int64_t) ident.idLow })
                          : store::DbResult { false, 0, tx.beginResult().message };
     if (r.ok) r = tx.commit();
-    if (r.ok) r = ud_.db().exec ("PRAGMA wal_checkpoint(TRUNCATE)");   // the read-only bootstrap reads the main file only
+    if (r.ok && testAfterRootCommit) testAfterRootCommit();
+    // the row is committed (synchronous=FULL) and the bootstrap recovers committed WAL transactions, so the root is
+    // durable whatever the checkpoint does; its real outcome is recorded, not assumed
+    if (r.ok) lastCheckpoint_ = ud_.db().checkpoint();
     if (r.ok) r = ud_.db().verifyFiles();
     if (! r.ok) { reg_.remove (id); return fs::Status::fail ("root_not_saved", r.message); }
     return fs::Status::good();

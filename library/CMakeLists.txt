@@ -132,7 +132,7 @@ target_compile_definitions(sld_testworker PRIVATE SLD_WORKER_TEST_OPS=1)
 target_link_libraries(sld_testworker PRIVATE sld_safety)
 
 enable_testing()
-add_executable(sld_tests tests/TMain.cpp tests/test_safewriter.cpp tests/test_stores.cpp tests/test_preflight.cpp tests/test_worker.cpp tests/test_facts.cpp tests/test_appmodel.cpp)
+add_executable(sld_tests tests/TMain.cpp tests/test_safewriter.cpp tests/test_stores.cpp tests/test_preflight.cpp tests/test_worker.cpp tests/test_facts.cpp tests/test_appmodel.cpp tests/test_n11.cpp)
 add_dependencies(sld_tests SampleLibraryDudu sld_testworker)
 target_compile_definitions(sld_tests PRIVATE SLD_PRODUCT_EXE="$<TARGET_FILE:SampleLibraryDudu>" SLD_TEST_WORKER_EXE="$<TARGET_FILE:sld_testworker>")
 target_include_directories(sld_tests PRIVATE tests)

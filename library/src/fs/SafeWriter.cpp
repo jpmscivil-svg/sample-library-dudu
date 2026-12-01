@@ -317,6 +317,7 @@ Located RootRegistry::locate (const std::string& filePath) const
 Status RootRegistry::revalidate() const
 {
     RootRegistry fresh;
+    fresh.offline_ = offline_;                                               // N11 SLD-G1a-017: offline identities too
     for (const auto& r : roots_)
     {
         Handle h = openRootDir (r.path);
@@ -344,7 +345,7 @@ Handle openRootDirLocked (const std::string& path)
     return Handle (h);
 }
 
-Status lockRootAncestors (HANDLE root, std::vector<Handle>& locks)
+Status lockRootAncestors (const RootRegistry& reg, HANDLE root, std::vector<Handle>& locks)
 {
     wchar_t buf[32768];
     DWORD n = GetFinalPathNameByHandleW (root, buf, 32768, FILE_NAME_NORMALIZED | VOLUME_NAME_GUID);
@@ -360,6 +361,9 @@ Status lockRootAncestors (HANDLE root, std::vector<Handle>& locks)
         HANDLE a = CreateFileW (p.c_str(), FILE_READ_ATTRIBUTES | SYNCHRONIZE, kLockShare, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
         if (a == INVALID_HANDLE_VALUE) return Status::fail ("ancestor_busy", narrowW (p));
         locks.emplace_back (a);
+        FileIdentity aid;                                                    // N11 SLD-G1a-017: never under a protected identity
+        if (! identityOf (locks.back().h, aid)) return Status::fail ("identity_failed", narrowW (p));
+        if (reg.isProtected (aid)) return Status::fail ("protected_identity", "ancestor " + narrowW (p));
     }
     // nothing moved while we were locking: the root's location is unchanged
     n = GetFinalPathNameByHandleW (root, buf, 32768, FILE_NAME_NORMALIZED | VOLUME_NAME_GUID);
@@ -367,14 +371,15 @@ Status lockRootAncestors (HANDLE root, std::vector<Handle>& locks)
     return Status::good();
 }
 
-Status openParentChain (const Root& root, const std::vector<std::string>& comps, bool create, OpenedParent& out)
+Status openParentChain (const RootRegistry& reg, const Root& root, const std::vector<std::string>& comps, bool create, OpenedParent& out)
 {
     Handle cur = openRootDirLocked (root.path);
     if (! cur.valid()) return Status::fail (GetLastError() == ERROR_SHARING_VIOLATION ? "root_busy" : "root_unavailable", root.path);
     FileIdentity id; DWORD attrs = 0;
     if (! cur.valid() || ! identityOf (cur.h, id, &attrs)) return Status::fail ("root_unavailable", root.path);
     if (id != root.identity || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return Status::fail ("root_swapped", root.path);
-    if (auto s = lockRootAncestors (cur.h, out.locks); ! s.ok) return s;
+    if (reg.isProtected (id)) return Status::fail ("protected_identity", root.path);
+    if (auto s = lockRootAncestors (reg, cur.h, out.locks); ! s.ok) return s;
     for (size_t i = 0; i + 1 < comps.size(); ++i)
     {
         LONG st = 0;
@@ -384,6 +389,7 @@ Status openParentChain (const Root& root, const std::vector<std::string>& comps,
         DWORD a = 0; FileIdentity nid;
         if (! identityOf (next.h, nid, &a)) return Status::fail ("identity_failed", comps[i]);
         if (a & FILE_ATTRIBUTE_REPARSE_POINT) return Status::fail ("reparse_point", comps[i]);
+        if (reg.isProtected (nid)) return Status::fail ("protected_identity", comps[i]);   // checked BEFORE anything is created inside
         out.locks.push_back (std::move (cur));                                       // keep every level locked
         cur = std::move (next);
     }
@@ -436,7 +442,7 @@ WriteResult writeImpl (const RootRegistry& reg, const std::string& rootId, const
     if (auto s = splitRelativePath (rel, comps); ! s.ok) { r.status = s; return r; }
     if (auto s = reg.revalidate(); ! s.ok) { r.status = s; return r; }
     OpenedParent parent;
-    if (auto s = openParentChain (*root, comps, true, parent); ! s.ok) { r.status = s; return r; }
+    if (auto s = openParentChain (reg, *root, comps, true, parent); ! s.ok) { r.status = s; return r; }
 
     // existing target check (never overwrite in createNew; for replace, refuse links/reparse/multi-link targets)
     {
@@ -624,7 +630,7 @@ std::unique_ptr<DirLock> SafeWriter::lockDirectory (const std::string& rootId, c
     if (! relDir.empty()) { if (auto s = splitRelativePath (relDir, comps); ! s.ok) { L->status = s; return L; } }
     comps.push_back ("x");                                       // openParentChain stops at the parent of the last component
     OpenedParent parent;
-    if (auto s = openParentChain (*root, comps, true, parent); ! s.ok) { L->status = s; return L; }
+    if (auto s = openParentChain (reg_, *root, comps, true, parent); ! s.ok) { L->status = s; return L; }
     for (auto& h : parent.locks) { L->handles_.push_back (h.h); h.h = INVALID_HANDLE_VALUE; }
     DWORD a = 0; sld::fs::identityOf (parent.dir.h, L->identity, &a);
     L->handles_.push_back (parent.dir.h); parent.dir.h = INVALID_HANDLE_VALUE;
@@ -640,7 +646,7 @@ SafeWriter::DirResult SafeWriter::makePrivateDir (const std::string& rootId, con
     std::vector<std::string> comps;
     if (auto s = splitRelativePath (rel, comps); ! s.ok) { d.status = s; return d; }
     OpenedParent parent;
-    if (auto s = openParentChain (*root, comps, true, parent); ! s.ok) { d.status = s; return d; }
+    if (auto s = openParentChain (reg_, *root, comps, true, parent); ! s.ok) { d.status = s; return d; }
     LONG st = 0;
     Handle h = openRel (parent.dir.h, parent.leaf, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_OWNER | WRITE_DAC,
                         kFILE_CREATE, kFILE_DIRECTORY_FILE, kLockShare, &st);
@@ -672,7 +678,7 @@ Status SafeWriter::identityOf (const std::string& rootId, const std::string& rel
     std::vector<std::string> comps;
     if (auto s = splitRelativePath (rel, comps); ! s.ok) return s;
     OpenedParent parent;
-    if (auto s = openParentChain (*root, comps, false, parent); ! s.ok) return s;
+    if (auto s = openParentChain (reg_, *root, comps, false, parent); ! s.ok) return s;
     Handle h = openRel (parent.dir.h, parent.leaf, FILE_READ_ATTRIBUTES, kFILE_OPEN, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
     if (! h.valid()) return Status::fail ("missing", rel);
     DWORD a = 0; if (! sld::fs::identityOf (h.h, out, &a)) return Status::fail ("identity_failed", rel);
@@ -687,7 +693,7 @@ Status SafeWriter::removeOwnedTree (const std::string& rootId, const std::string
     std::vector<std::string> comps;
     if (auto s = splitRelativePath (rel, comps); ! s.ok) return s;
     OpenedParent parent;
-    if (auto s = openParentChain (*root, comps, false, parent); ! s.ok) return s;
+    if (auto s = openParentChain (reg_, *root, comps, false, parent); ! s.ok) return s;
     Handle h = openRel (parent.dir.h, parent.leaf, DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, kFILE_OPEN, kFILE_DIRECTORY_FILE, kLockShare);
     if (! h.valid()) return Status::fail ("missing", rel);
     DWORD a = 0; FileIdentity id;
@@ -703,8 +709,8 @@ Status SafeWriter::publishOwned (const std::string& rootId, const std::string& f
     if (auto s = splitRelativePath (fromRel, fc); ! s.ok) return s;
     if (auto s = splitRelativePath (toRel, tc); ! s.ok) return s;
     OpenedParent from, to;
-    if (auto s = openParentChain (*root, fc, false, from); ! s.ok) return s;
-    if (auto s = openParentChain (*root, tc, true, to); ! s.ok) return s;
+    if (auto s = openParentChain (reg_, *root, fc, false, from); ! s.ok) return s;
+    if (auto s = openParentChain (reg_, *root, tc, true, to); ! s.ok) return s;
     Handle h = openRel (from.dir.h, from.leaf, DELETE | FILE_READ_ATTRIBUTES, kFILE_OPEN, 0, kLockShare);
     if (! h.valid()) return Status::fail ("missing", fromRel);
     DWORD a = 0; FileIdentity id;
@@ -779,6 +785,28 @@ bool containedPosix (int dirfd, const FileIdentity& rootId)
     return false;
 }
 
+// N11 SLD-G1a-017: the directory and every ancestor up to "/" must not carry a protected identity (online source,
+// offline or replaced source), wherever it now sits
+Status protectedChainCheck (const RootRegistry& reg, int dirfd, const std::string& what)
+{
+    Fd cur (::openat (dirfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    for (int depth = 0; cur.valid() && depth < 4096; ++depth)
+    {
+        struct stat st {}; if (::fstat (cur.fd, &st) != 0) return Status::fail ("identity_failed", what);
+        if (reg.isProtected (identityOf (st))) return Status::fail ("protected_identity", depth == 0 ? what : "ancestor of " + what);
+        Fd up (::openat (cur.fd, "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        struct stat us {}; if (! up.valid() || ::fstat (up.fd, &us) != 0) return Status::fail ("identity_failed", "ancestor of " + what);
+        if (identityOf (us) == identityOf (st)) return Status::good();          // reached "/"
+        cur = std::move (up);
+    }
+    return Status::fail ("identity_failed", what);
+}
+Status protectedCheck (const RootRegistry& reg, int dirfd, const std::string& what)
+{
+    struct stat st {}; if (::fstat (dirfd, &st) != 0) return Status::fail ("identity_failed", what);
+    return reg.isProtected (identityOf (st)) ? Status::fail ("protected_identity", what) : Status::good();
+}
+
 bool renameNoReplace (int dirfd, const char* from, const char* to)
 {
 #if defined(__linux__) && defined(SYS_renameat2)
@@ -847,6 +875,7 @@ Located RootRegistry::locate (const std::string& filePath) const
 Status RootRegistry::revalidate() const
 {
     RootRegistry fresh;
+    fresh.offline_ = offline_;                                               // N11 SLD-G1a-017: offline identities too
     for (const auto& r : roots_)
     {
         struct stat lst {};
@@ -878,6 +907,7 @@ WriteResult writeImpl (const RootRegistry& reg, const std::string& rootId, const
     Fd cur = openRootDir (root->path);
     struct stat st {};
     if (! cur.valid() || ::fstat (cur.fd, &st) != 0 || identityOf (st) != root->identity) { r.status = Status::fail ("root_swapped", root->path); return r; }
+    if (auto s = protectedChainCheck (reg, cur.fd, root->path); ! s.ok) { r.status = s; return r; }
     for (size_t i = 0; i + 1 < comps.size(); ++i)
     {
         Fd next (::openat (cur.fd, comps[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
@@ -887,6 +917,7 @@ WriteResult writeImpl (const RootRegistry& reg, const std::string& rootId, const
             next = Fd (::openat (cur.fd, comps[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
         }
         if (! next.valid()) { r.status = Status::fail (errno == ELOOP || errno == ENOTDIR ? "reparse_point" : "open_failed", comps[i]); return r; }
+        if (auto s = protectedCheck (reg, next.fd, comps[i]); ! s.ok) { r.status = s; return r; }   // before creating inside it
         cur = std::move (next);
     }
     const std::string& leaf = comps.back();
@@ -975,11 +1006,12 @@ const Root* writableRootP (const RootRegistry& reg, const std::string& rootId, S
     return root;
 }
 // opens the parent of the last component, handle-relative, never following links; creates missing directories
-Status openParentP (const Root& root, const std::vector<std::string>& comps, bool create, Fd& out)
+Status openParentP (const RootRegistry& reg, const Root& root, const std::vector<std::string>& comps, bool create, Fd& out)
 {
     Fd cur = openRootDir (root.path);
     struct stat st {};
     if (! cur.valid() || ::fstat (cur.fd, &st) != 0 || identityOf (st) != root.identity) return Status::fail ("root_swapped", root.path);
+    if (auto s = protectedChainCheck (reg, cur.fd, root.path); ! s.ok) return s;
     for (size_t i = 0; i + 1 < comps.size(); ++i)
     {
         Fd next (::openat (cur.fd, comps[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
@@ -989,6 +1021,7 @@ Status openParentP (const Root& root, const std::vector<std::string>& comps, boo
             next = Fd (::openat (cur.fd, comps[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
         }
         if (! next.valid()) return Status::fail (errno == ELOOP || errno == ENOTDIR ? "reparse_point" : (errno == ENOENT ? "missing" : "open_failed"), comps[i]);
+        if (auto s = protectedCheck (reg, next.fd, comps[i]); ! s.ok) return s;   // before creating inside it
         cur = std::move (next);
     }
     out = std::move (cur);
@@ -1071,7 +1104,7 @@ std::unique_ptr<DirLock> SafeWriter::lockDirectory (const std::string& rootId, c
     if (! relDir.empty()) { if (auto s = splitRelativePath (relDir, comps); ! s.ok) { L->status = s; return L; } }
     comps.push_back ("x");
     Fd parent;
-    if (auto s = openParentP (*root, comps, true, parent); ! s.ok) { L->status = s; return L; }
+    if (auto s = openParentP (reg_, *root, comps, true, parent); ! s.ok) { L->status = s; return L; }
     struct stat st {}; ::fstat (parent.fd, &st);
     L->identity = sld::fs::identityOf (st);
     L->fd_ = parent.fd; parent.fd = -1;
@@ -1087,7 +1120,7 @@ SafeWriter::DirResult SafeWriter::makePrivateDir (const std::string& rootId, con
     std::vector<std::string> comps;
     if (auto s = splitRelativePath (rel, comps); ! s.ok) { d.status = s; return d; }
     Fd parent;
-    if (auto s = openParentP (*root, comps, true, parent); ! s.ok) { d.status = s; return d; }
+    if (auto s = openParentP (reg_, *root, comps, true, parent); ! s.ok) { d.status = s; return d; }
     if (::mkdirat (parent.fd, comps.back().c_str(), 0700) != 0) { d.status = Status::fail (errno == EEXIST ? "exists" : "create_failed", rel); return d; }
     Fd h (::openat (parent.fd, comps.back().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     struct stat st {};
@@ -1109,7 +1142,7 @@ Status SafeWriter::identityOf (const std::string& rootId, const std::string& rel
     std::vector<std::string> comps;
     if (auto s = splitRelativePath (rel, comps); ! s.ok) return s;
     Fd parent;
-    if (auto s = openParentP (*root, comps, false, parent); ! s.ok) return s;
+    if (auto s = openParentP (reg_, *root, comps, false, parent); ! s.ok) return s;
     struct stat e {};
     if (::fstatat (parent.fd, comps.back().c_str(), &e, AT_SYMLINK_NOFOLLOW) != 0) return Status::fail ("missing", rel);
     if (S_ISLNK (e.st_mode)) return Status::fail ("reparse_point", rel);
@@ -1124,7 +1157,7 @@ Status SafeWriter::removeOwnedTree (const std::string& rootId, const std::string
     std::vector<std::string> comps;
     if (auto s = splitRelativePath (rel, comps); ! s.ok) return s;
     Fd parent;
-    if (auto s = openParentP (*root, comps, false, parent); ! s.ok) return s;
+    if (auto s = openParentP (reg_, *root, comps, false, parent); ! s.ok) return s;
     Fd h (::openat (parent.fd, comps.back().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     struct stat e {};
     if (! h.valid() || ::fstat (h.fd, &e) != 0) return Status::fail ("missing", rel);
@@ -1142,8 +1175,8 @@ Status SafeWriter::publishOwned (const std::string& rootId, const std::string& f
     if (auto s = splitRelativePath (fromRel, fc); ! s.ok) return s;
     if (auto s = splitRelativePath (toRel, tc); ! s.ok) return s;
     Fd from, to;
-    if (auto s = openParentP (*root, fc, false, from); ! s.ok) return s;
-    if (auto s = openParentP (*root, tc, true, to); ! s.ok) return s;
+    if (auto s = openParentP (reg_, *root, fc, false, from); ! s.ok) return s;
+    if (auto s = openParentP (reg_, *root, tc, true, to); ! s.ok) return s;
     struct stat e {};
     if (::fstatat (from.fd, fc.back().c_str(), &e, AT_SYMLINK_NOFOLLOW) != 0) return Status::fail ("missing", fromRel);
     if (S_ISLNK (e.st_mode) || sld::fs::identityOf (e) != expected) return Status::fail ("not_owned", fromRel);
@@ -1205,9 +1238,24 @@ void RootRegistry::remove (const std::string& id)
     roots_.erase (std::remove_if (roots_.begin(), roots_.end(), [&] (const Root& r) { return r.id == id; }), roots_.end());
 }
 
-void RootRegistry::addOffline (const std::string& id, const std::string& path, RootKind kind, const FileIdentity& identity)
+Status RootRegistry::addOffline (const std::string& id, const std::string& path, RootKind kind, const FileIdentity& identity)
 {
-    offline_.push_back ({ id, path, kind, identity });
+    offline_.push_back ({ id, path, kind, identity });                       // kept whatever happens below
+    for (const auto& w : roots_)
+    {
+        if (! isWritable (w.kind)) continue;
+        const auto chain = ancestorIdentities (w.path);
+        if (std::find (chain.begin(), chain.end(), identity) != chain.end())
+            return Status::fail ("not_disjoint", std::string (toString (w.kind)) + " root " + w.path + " is inside offline " + toString (kind) + " root " + path);
+    }
+    return Status::good();
+}
+
+bool RootRegistry::isProtected (const FileIdentity& id) const
+{
+    for (const auto& r : roots_) if (! isWritable (r.kind) && r.identity == id) return true;
+    for (const auto& o : offline_) if (o.identity == id) return true;
+    return false;
 }
 
 const Root* RootRegistry::find (const std::string& id) const

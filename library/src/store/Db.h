@@ -34,8 +34,15 @@ public:
 
     // Opens (creating if needed) `relPath` inside the data root `rootId` of `reg`.
     DbResult open (const fs::RootRegistry& reg, const std::string& rootId, const std::string& relPath);
-    // Read-only, no sidecars created, nothing written (bootstrap: read saved roots BEFORE any writable store opens).
-    DbResult openReadOnly (const fs::RootRegistry& reg, const std::string& rootId, const std::string& relPath);
+    // N11 SLD-G1a-018: a private, read-only, in-memory snapshot of the database as SQLite itself would recover it: the
+    // main file plus every COMMITTED transaction in the -wal (frames validated by salt and cumulative checksum; a torn
+    // or foreign tail is ignored exactly as SQLite ignores it). The -shm is never used. Nothing is created, locked or
+    // written anywhere (the data folder may be inside a tree whose protection is being decided). On Windows the files
+    // are read with a deny-write share mode, so a live writer (another instance) makes the snapshot fail: store_in_use.
+    DbResult openSnapshot (const fs::RootRegistry& reg, const std::string& rootId, const std::string& relPath, std::string* walInfo = nullptr);
+    // N11 SLD-G1a-018: TRUNCATE checkpoint with its real outcome (sqlite3_wal_checkpoint_v2), not only a return code.
+    struct Checkpoint { int rc = 0; int busy = 0; int logFrames = -1; int checkpointed = -1; bool complete() const { return rc == 0 && busy == 0 && logFrames == checkpointed; } };
+    Checkpoint checkpoint();
     // Re-checks the database files and their directory (no links, single link, same location). Fail closed on error.
     DbResult verifyFiles() const;
     void close();
