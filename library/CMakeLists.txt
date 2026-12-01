@@ -46,6 +46,7 @@ add_library(sld_safety STATIC
   src/worker/Preflight.cpp
   src/worker/WorkerHost.cpp
   src/worker/Dispatcher.cpp
+  src/facts/ExactFacts.cpp
   ${SLD_REPO_ROOT}/core/src/Sha256.cpp)
 target_include_directories(sld_safety PUBLIC src ${SLD_REPO_ROOT}/core/include)
 target_link_libraries(sld_safety PUBLIC sld_sqlite)
@@ -103,7 +104,7 @@ if(SLD_WITH_JUCE)
   # JUCE-side tests: assets, validator, exports, T-ASSET-1; interop T-L04a/b with the pinned VST3 binary (Windows).
   juce_add_console_app(sld_juce_tests PRODUCT_NAME "sld_juce_tests")
   target_sources(sld_juce_tests PRIVATE tests/TMain.cpp tests/juce/JuceUtil.cpp tests/juce/test_export.cpp tests/juce/test_interop.cpp
-    src/kit/Export.cpp)
+    tests/juce/test_facts_worker.cpp src/kit/Export.cpp)
   target_include_directories(sld_juce_tests PRIVATE tests tests/juce)
   add_dependencies(sld_juce_tests SampleLibraryDudu)
   target_compile_definitions(sld_juce_tests PRIVATE SLD_PRODUCT_EXE="$<TARGET_FILE:SampleLibraryDudu>")
@@ -130,7 +131,7 @@ target_compile_definitions(sld_testworker PRIVATE SLD_WORKER_TEST_OPS=1)
 target_link_libraries(sld_testworker PRIVATE sld_safety)
 
 enable_testing()
-add_executable(sld_tests tests/TMain.cpp tests/test_safewriter.cpp tests/test_stores.cpp tests/test_preflight.cpp tests/test_worker.cpp)
+add_executable(sld_tests tests/TMain.cpp tests/test_safewriter.cpp tests/test_stores.cpp tests/test_preflight.cpp tests/test_worker.cpp tests/test_facts.cpp)
 add_dependencies(sld_tests SampleLibraryDudu sld_testworker)
 target_compile_definitions(sld_tests PRIVATE SLD_PRODUCT_EXE="$<TARGET_FILE:SampleLibraryDudu>" SLD_TEST_WORKER_EXE="$<TARGET_FILE:sld_testworker>")
 target_include_directories(sld_tests PRIVATE tests)

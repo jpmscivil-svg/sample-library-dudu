@@ -14,6 +14,7 @@
 #include <vector>
 #ifdef SLD_WORKER_JUCE
  #include "sd/Audio.h"
+ #include "facts/ExactFacts.h"
 #endif
 
 #ifdef _WIN32
@@ -241,6 +242,59 @@ void opFingerprint (std::int64_t id, const mj::Value& req)
     r.set ("fs", metaJson (before));
     sendResult (id, r);
 }
+// Exact facts: the whole file, streamed in blocks through the pinned core's format readers (sentinel held).
+void opFacts (std::int64_t id, const mj::Value& req)
+{
+    SourceFile f;
+    const auto& path = req.get ("path").s;
+    if (! f.open (path)) { sendError (id, f.error); return; }
+    const auto before = f.meta();
+    std::unique_ptr<juce::AudioFormatReader> rd (sd::formatManager().createReaderFor (juce::File (juce::String::fromUTF8 (path.c_str()))));
+    if (! rd) { sendError (id, "unreadable"); return; }
+    const int nch = (int) rd->numChannels, bits = (int) rd->bitsPerSample;
+    const bool isFloat = rd->usesFloatingPointData;
+    if (nch < 1 || nch > 64 || rd->lengthInSamples <= 0) { sendError (id, "unsupported"); return; }
+    if (! isFloat && (bits < 1 || bits > 32)) { sendError (id, "unsupported"); return; }
+    if (isFloat && bits != 32) { sendError (id, "unsupported"); return; }
+    facts::Accumulator acc (nch, bits, isFloat, rd->sampleRate);
+    constexpr int kBlock = 65536;
+    std::vector<std::vector<int>> buf ((size_t) nch, std::vector<int> (kBlock));
+    std::vector<int*> ptr; for (auto& b : buf) ptr.push_back (b.data());
+    std::vector<const std::int32_t*> ip; for (auto& b : buf) ip.push_back (reinterpret_cast<const std::int32_t*> (b.data()));
+    std::vector<const float*> fp; for (auto& b : buf) fp.push_back (reinterpret_cast<const float*> (b.data()));
+    auto lastSend = plat::nowMs();
+    for (juce::int64 pos = 0; pos < rd->lengthInSamples; pos += kBlock)
+    {
+        const int n = (int) std::min<juce::int64> (kBlock, rd->lengthInSamples - pos);
+        if (! rd->read (ptr.data(), nch, pos, n, false)) { sendError (id, "truncated"); return; }
+        if (isFloat) acc.addFloat (fp.data(), n);
+        else
+        {
+            for (auto& b : buf) for (int i = 0; i < n; ++i) b[(size_t) i] >>= (32 - bits);   // native, sign-extended
+            acc.addInt (ip.data(), n);
+        }
+        if (plat::nowMs() - lastSend >= 50) { sendProgress (id, (std::uint64_t) (pos + n)); lastSend = plat::nowMs(); }
+    }
+    const auto r = acc.finish();
+    const auto after = f.meta();
+    mj::Value o = mj::Value::object();
+    o.set ("grid", mj::Value::string (r.grid)); o.set ("grid_bits_used", mj::Value::integer (r.gridBitsUsed));
+    o.set ("container_bits", mj::Value::integer (r.containerBits)); o.set ("float", mj::Value::boolean (r.isFloat));
+    o.set ("channels", mj::Value::integer (r.channels)); o.set ("frames", mj::Value::integer ((std::int64_t) r.frames)); o.set ("rate", mj::Value::real (r.rate));
+    o.set ("digital_silence", mj::Value::boolean (r.digitalSilence));
+    o.set ("exact_on_16bit_grid", mj::Value::boolean (r.exactOn16BitGrid)); o.set ("exact_on_24bit_grid", mj::Value::boolean (r.exactOn24BitGrid));
+    o.set ("nonfinite", mj::Value::integer ((std::int64_t) r.nonFinite)); o.set ("over_full_scale", mj::Value::integer ((std::int64_t) r.overFullScale));
+    mj::Value sc = mj::Value::array(); for (int c : r.silentChannels) sc.a.push_back (mj::Value::integer (c));
+    o.set ("silent_channels", sc);
+    o.set ("identical_channels", mj::Value::boolean (r.identicalChannels)); o.set ("inverted_copy", mj::Value::boolean (r.invertedCopy));
+    mj::Value ft = mj::Value::array(), fs = mj::Value::array(), pk = mj::Value::array();
+    for (size_t c = 0; c < r.flatTopRuns.size(); ++c)
+    { ft.a.push_back (mj::Value::integer ((std::int64_t) r.flatTopRuns[c])); fs.a.push_back (mj::Value::boolean (r.atFullScale[c])); pk.a.push_back (mj::Value::real (r.peak[c])); }
+    o.set ("flat_top_runs", ft); o.set ("at_full_scale", fs); o.set ("peak", pk);
+    o.set ("leading_silence_frames", mj::Value::integer ((std::int64_t) r.leadingSilenceFrames));
+    o.set ("stable", mj::Value::boolean (sameMeta (before, after)));
+    sendResult (id, o);
+}
 #endif
 
 void opSelfcheck (std::int64_t id)
@@ -356,6 +410,7 @@ int loop()
         else if (op == "preflight" && gRole == "scan") opPreflight (id, req);
 #ifdef SLD_WORKER_JUCE
         else if (op == "fingerprint" && gRole == "scan") opFingerprint (id, req);
+        else if (op == "facts" && gRole == "scan") opFacts (id, req);
 #endif
         else if (op == "shutdown") return 0;
 #ifdef SLD_WORKER_TEST_OPS
