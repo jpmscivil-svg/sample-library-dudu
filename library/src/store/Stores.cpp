@@ -101,6 +101,24 @@ DbResult Index::open (const fs::RootRegistry& reg, const std::string& dataRootId
     int v = 0; return migrate (db_, indexMigrations(), v);
 }
 
+std::vector<DuplicateGroup> Index::exactGroups (bool byPcm, int limitGroups)
+{
+    const std::string col = byPcm ? "pcm_id" : "content_hash";
+    std::vector<DuplicateGroup> out;
+    std::vector<Row> keys;
+    db_.query ("SELECT " + col + " FROM files WHERE state='present' AND " + col + " IS NOT NULL GROUP BY " + col + " HAVING count(*) > 1 ORDER BY count(*) DESC, " + col + " LIMIT ?",
+               { (std::int64_t) limitGroups }, keys);
+    for (auto& k : keys)
+    {
+        DuplicateGroup g; g.key = std::get<std::string> (k[0]);
+        std::vector<Row> m;
+        db_.query ("SELECT root_id || ':' || rel_path FROM files WHERE state='present' AND " + col + "=? ORDER BY root_id, rel_path", { g.key }, m);
+        for (auto& r : m) g.members.push_back (std::get<std::string> (r[0]));
+        out.push_back (std::move (g));
+    }
+    return out;
+}
+
 namespace
 {
 mj::Value toJson (const Value& v)

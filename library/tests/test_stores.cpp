@@ -175,3 +175,22 @@ TEST (MiniJson, RoundTripAndLimits)
     CHECK (! mj::parse ("{\"a\":1,}", back, err));
     CHECK (! mj::parse ("\"\\ud800\"", back, err));
 }
+
+TEST (Stores, ExactDuplicateGroupsNotPairs)
+{
+    Env e ("st-dups");
+    Index idx; CHECK (idx.open (e.reg, "data").ok);
+    auto add = [&] (const std::string& rel, const char* ch, const char* pcm)
+    { CHECK (idx.db().run ("INSERT INTO files (root_id, rel_path, content_hash, pcm_id, generation) VALUES ('src',?,?,?,1)", { rel, std::string (ch), std::string (pcm) }).ok); };
+    // 200 byte-identical copies form ONE group of 200 (not 19,900 pairs); a FLAC/WAV pair shares audio, not bytes
+    for (int i = 0; i < 200; ++i) add ("copies/c" + std::to_string (i) + ".wav", "hashA", "pcmA");
+    add ("x.wav", "hashX", "pcmX"); add ("x.flac", "hashXF", "pcmX"); add ("solo.wav", "hashS", "pcmS");
+    const auto bytes = idx.exactGroups (false);
+    CHECK_EQ (bytes.size(), (size_t) 1); CHECK_EQ (bytes.empty() ? 0 : bytes[0].members.size(), (size_t) 200);
+    const auto audio = idx.exactGroups (true);
+    CHECK_EQ (audio.size(), (size_t) 2);
+    CHECK_EQ (audio.size() > 1 ? audio[1].members.size() : 0, (size_t) 2);
+    // a missing file leaves its group
+    CHECK (idx.db().run ("UPDATE files SET state='missing' WHERE rel_path='x.flac'", {}).ok);
+    CHECK_EQ (idx.exactGroups (true).size(), (size_t) 1);
+}

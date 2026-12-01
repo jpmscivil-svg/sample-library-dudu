@@ -335,3 +335,28 @@ TEST (Export, TAsset1_ReferencedPadPreset)
     std::string err; CHECK (sldj::resolveAll (after, jf (W.exp1 / "Pads"), err)); sldt::note ("resolve", err);
     expectSame (ref, after, "dudupad");
 }
+
+TEST (Export, AssetIndependentFxAndMidiMapRoundTrip)
+{
+    World W ("x-fxmap");
+    auto B = buildKit (W);
+    sd::Pad p = B.kit.pads[0];
+    { sd::Slot s; s.type = "comp"; s.params.set ("threshDb", -21.0); p.fx.push_back (s); }
+    p.filter = { sd::FilterType::HighPass, 250.0, 0.2 };
+    const auto fx = sd::fxPresetFromPad (p);
+    const auto map = sd::midiMapFromKit (B.kit, "Test map");
+    kit::Exporter x (W.reg, *W.w, *W.pool, "data");
+    auto rf = x.fxPreset (fx, "exp1", "Presets/Comp.dudufx"); CHECK (rf.ok);
+    auto rm = x.midiMap (map, "exp1", "Maps/Test.dudumap"); CHECK (rm.ok);
+    CHECK (! x.fxPreset (fx, "exp1", "Presets/Comp.dudufx").ok);                              // never overwrites
+    deleteVolatile (W, true);                                                                  // no assets involved at all
+    sd::FxPreset fx2; sd::LoadReport lr; CHECK (sd::fxPresetFromJson (jf (W.exp1 / "Presets" / "Comp.dudufx").loadFileAsString(), fx2, lr));
+    sd::MidiMap m2; CHECK (sd::midiMapFromJson (jf (W.exp1 / "Maps" / "Test.dudumap").loadFileAsString(), m2, lr));
+    CHECK_EQ (sd::fxPresetToJson (fx2).toStdString(), sd::fxPresetToJson (fx).toStdString());
+    CHECK_EQ (sd::midiMapToJson (m2).toStdString(), sd::midiMapToJson (map).toStdString());
+    // semantic check: applying the exported preset/map changes a kit exactly like applying the originals
+    sd::Kit a = B.kit, b = B.kit;
+    sd::applyFxPreset (a.pads[1], fx); sd::applyMidiMap (a, map);
+    sd::applyFxPreset (b.pads[1], fx2); sd::applyMidiMap (b, m2);
+    CHECK_EQ (sd::kitToJson (a, {}).toStdString(), sd::kitToJson (b, {}).toStdString());
+}

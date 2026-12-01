@@ -11,6 +11,7 @@ env:
   TRIAL_PIN: "b68acfd858e9598f12b2b286601069afef00f53d"
   BINARIES_PIN: "5641d13bc287646a28a7e5fcb9c8110831fb63c1"
   TEST_VST3_DLL_SHA256: "8691cff38985d8995936f36dac1a2abefc462c9a4dbcbb8afc682c5b87692ed4"
+  VST3_DLL_SHA256: "1af10288fa900488d3484cc8a517114da8b4cfd54898160f3c58d3d27cadac3d"
   JUCE_VERSION: "9.0.6"
   JUCE_COMMIT: "654bdbc7a9db0dae90849b44abe91f339e9f0768"
 
@@ -112,7 +113,8 @@ jobs:
           $T --results out/sld_tests-linux-juce.jsonl | tee out/sld_tests-linux-juce.txt
           $J --results out/sld_juce_tests-linux.jsonl | tee out/sld_juce_tests-linux.txt
           P=$(find build -name SampleLibraryDudu -type f | head -1)
-          if nm -D --undefined-only "$P" | grep -E '\b(socket|connect|getaddrinfo|gethostbyname|sendto|recvfrom|bind|listen|accept)\b' | tee out/network-symbols-linux-juce.txt; then
+          nm -D --undefined-only "$P" > out/undefined-symbols-linux-juce.txt
+          if grep -E '\b(socket|connect|getaddrinfo|gethostbyname|sendto|recvfrom|bind|listen|accept)\b' out/undefined-symbols-linux-juce.txt; then
             echo "::error::network symbols imported by the JUCE product exe"; exit 1; fi
           echo "no network symbols" | tee -a out/network-symbols-linux-juce.txt
           # portable shell: headless self-test (session, roots, stores, backup, worker, main view rendered into the data root)
@@ -154,9 +156,10 @@ jobs:
           set -e
           git fetch --no-tags --depth=1 origin "$BINARIES_PIN"
           mkdir -p vst
-          git archive FETCH_HEAD "windows/SamplerDuduTest-v0.2.3-VST3-Windows-TESTONLY" | tar -x -C vst
+          git archive FETCH_HEAD "windows/SamplerDuduTest-v0.2.3-VST3-Windows-TESTONLY" "windows/SamplerDudu-v0.2.3-VST3-Windows/Sampler Dudu.vst3" | tar -x -C vst
           B="vst/windows/SamplerDuduTest-v0.2.3-VST3-Windows-TESTONLY/Sampler Dudu Test.vst3"
           echo "$TEST_VST3_DLL_SHA256  $B/Contents/x86_64-win/Sampler Dudu Test.vst3" | sha256sum -c -
+          echo "$VST3_DLL_SHA256  vst/windows/SamplerDudu-v0.2.3-VST3-Windows/Sampler Dudu.vst3/Contents/x86_64-win/Sampler Dudu.vst3" | sha256sum -c -
           echo "SLD_TEST_VST3=$(cygpath -w "$PWD/$B")" >> "$GITHUB_ENV"
       - name: Build (MSVC, JUCE + pinned core) and test
         shell: pwsh
@@ -180,6 +183,26 @@ jobs:
           $net = $imports | Select-String -Pattern '(?i)^\s+(ws2_32|wsock32|mswsock|wininet|winhttp|urlmon|dnsapi|iphlpapi|webio)\.dll'
           if ($net) { $net; throw "network DLL imported by SampleLibraryDudu.exe" }
           "no network DLL imports" | Tee-Object out\network-imports-windows.txt
+          # T-A02 (C-1): the pinned VST3 binaries contain no database / AI runtime / library code
+          $ta02 = @()
+          foreach ($dll in @("vst\windows\SamplerDudu-v0.2.3-VST3-Windows\Sampler Dudu.vst3\Contents\x86_64-win\Sampler Dudu.vst3",
+                             "vst\windows\SamplerDuduTest-v0.2.3-VST3-Windows-TESTONLY\Sampler Dudu Test.vst3\Contents\x86_64-win\Sampler Dudu Test.vst3")) {
+            $deps = & $dumpbin /nologo /dependents $dll
+            $ta02 += "== $dll"; $ta02 += $deps
+            if ($deps | Select-String -Pattern '(?i)sqlite|onnx|torch|tensorflow|ws2_32|wininet|winhttp') { throw "T-A02: forbidden dependency in $dll" }
+            $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $dll))
+            $text = [System.Text.Encoding]::ASCII.GetString($bytes)
+            foreach ($needle in @('sqlite3_open', 'SQLite format 3', 'OrtGetApiBase', 'onnxruntime', 'SampleLibraryDudu', 'userdata.sqlite', 'index.sqlite')) {
+              if ($text.Contains($needle)) { throw "T-A02: '$needle' found in $dll" }
+              $ta02 += "absent: $needle"
+            }
+          }
+          $ta02 | Out-File out\T-A02.txt
+          # T-A03: the library runs with no sampler installed (no VST3 folder is touched; the shell self-test below
+          # runs on a runner where Sampler Dudu was never installed, and the product exe has no VST3 dependency)
+          if ($imports | Select-String -Pattern '(?i)vst3|sampler dudu') { throw "T-A03: library depends on the sampler" }
+          if (Test-Path "$env:CommonProgramFiles\VST3\Sampler Dudu.vst3") { throw "T-A03 precondition: a sampler is installed on this runner" }
+          "library imports no sampler/VST3 code; no Sampler Dudu installed in $env:CommonProgramFiles\VST3" | Out-File out\T-A03.txt
           # portable shell: headless self-test
           $sd = Join-Path $env:GITHUB_WORKSPACE "shell"; New-Item -ItemType Directory -Force "$sd\src" | Out-Null
           Start-Process $P -ArgumentList '--selftest',"$sd\data","$sd\src" -Wait -NoNewWindow -RedirectStandardOutput out\shell-selftest-windows.json

@@ -324,4 +324,21 @@ ExportResult Exporter::referencedPad (const sd::Pad& pad, bool includeRouting, c
     res.ok = true;
     return res;
 }
+ExportResult Exporter::writeText (const std::string& text, const std::string& exportRootId, const std::string& fileRel)
+{
+    ExportResult res; res.selfContained = true;
+    const auto* er = reg_.find (exportRootId);
+    if (! er || er->kind != fs::RootKind::Export) { res.issues.push_back ({ "export", "not_an_export_root", exportRootId }); return res; }
+    res.mainRel = fileRel; res.mainAbs = absPathIn (reg_, exportRootId, fileRel);
+    const auto wr = w_.createNew (exportRootId, fileRel, std::vector<std::uint8_t> (text.begin(), text.end()));
+    if (! wr.status.ok) { res.issues.push_back ({ "file", wr.status.error, wr.status.detail }); return res; }
+    res.ok = true;
+    return res;
+}
+
+ExportResult Exporter::fxPreset (const sd::FxPreset& p, const std::string& exportRootId, const std::string& fileRel)
+{ return writeText (u (sd::fxPresetToJson (p)), exportRootId, fileRel); }
+
+ExportResult Exporter::midiMap (const sd::MidiMap& m, const std::string& exportRootId, const std::string& fileRel)
+{ return writeText (u (sd::midiMapToJson (m)), exportRootId, fileRel); }
 } // namespace sld::kit

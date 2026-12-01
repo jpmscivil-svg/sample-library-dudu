@@ -80,7 +80,11 @@ public:
     // Referenced kit (.dudukit) / pad preset (.dudupad): only after the Validator passes.
     ExportResult referencedKit (const sd::Kit& kit, const std::string& exportRootId, const std::string& fileRel);
     ExportResult referencedPad (const sd::Pad& pad, bool includeRouting, const std::string& exportRootId, const std::string& fileRel);
+    // Asset-independent formats: processing presets (.dudufx) and MIDI maps (.dudumap). No samples, nothing to validate.
+    ExportResult fxPreset (const sd::FxPreset& p, const std::string& exportRootId, const std::string& fileRel);
+    ExportResult midiMap (const sd::MidiMap& m, const std::string& exportRootId, const std::string& fileRel);
 private:
+    ExportResult writeText (const std::string& text, const std::string& exportRootId, const std::string& fileRel);
     const fs::RootRegistry& reg_; const fs::SafeWriter& w_; worker::WorkerPool& pool_; std::string data_;
 };
 

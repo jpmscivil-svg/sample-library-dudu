@@ -39,9 +39,18 @@ const char* kindName (CallResult::Kind k)
 
 bool makeScratchDir (const std::string& dir, std::string& error)
 {
+    // create only the MISSING components (never "create" attempts on existing ancestors outside the data root)
+    namespace fsys = std::filesystem;
     std::error_code ec;
-    std::filesystem::create_directories (std::filesystem::path (std::u8string (dir.begin(), dir.end())), ec);
-    if (ec) { error = "mkdir_failed: " + ec.message(); return false; }
+    const fsys::path target (std::u8string (dir.begin(), dir.end()));
+    std::vector<fsys::path> missing;
+    for (fsys::path p = target; ! p.empty() && ! fsys::exists (p, ec); p = p.parent_path())
+    {
+        missing.push_back (p);
+        if (p == p.parent_path()) break;
+    }
+    for (auto it = missing.rbegin(); it != missing.rend(); ++it)
+        if (! fsys::create_directory (*it, ec) && ec) { error = "mkdir_failed: " + ec.message(); return false; }
 #ifdef _WIN32
     PSECURITY_DESCRIPTOR sd = nullptr;
     if (! ConvertStringSecurityDescriptorToSecurityDescriptorW (L"S:(ML;OICI;NW;;;LW)", SDDL_REVISION_1, &sd, nullptr)) { error = "sddl_failed"; return false; }

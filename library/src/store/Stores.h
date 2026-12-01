@@ -43,11 +43,16 @@ private:
     int version_ = 0;
 };
 
+// Exact duplicates (R1: exact only, SLD-G0b-006 / G0-ter correction 5): GROUPS keyed by ContentHash (same bytes) or
+// PcmId (same audio, any container), never an O(n^2) list of pairs.
+struct DuplicateGroup { std::string key; std::vector<std::string> members; };   // members: "<root>:<relpath>"
+
 class Index
 {
 public:
     DbResult open (const fs::RootRegistry& reg, const std::string& dataRootId, const std::string& rel = "index.sqlite");
     Db& db() { return db_; }
+    std::vector<DuplicateGroup> exactGroups (bool byPcm, int limitGroups = 1000);
 private:
     Db db_;
 };
