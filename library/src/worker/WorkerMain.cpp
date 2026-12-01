@@ -286,6 +286,9 @@ void opFacts (std::int64_t id, const mj::Value& req)
     o.set ("nonfinite", mj::Value::integer ((std::int64_t) r.nonFinite)); o.set ("over_full_scale", mj::Value::integer ((std::int64_t) r.overFullScale));
     mj::Value sc = mj::Value::array(); for (int c : r.silentChannels) sc.a.push_back (mj::Value::integer (c));
     o.set ("silent_channels", sc);
+    mj::Value ic = mj::Value::array(); for (int c : r.invalidChannels) ic.a.push_back (mj::Value::integer (c));
+    o.set ("invalid_channels", ic);
+    o.set ("identity_undetermined", mj::Value::boolean (r.identityUndetermined));
     o.set ("identical_channels", mj::Value::boolean (r.identicalChannels)); o.set ("inverted_copy", mj::Value::boolean (r.invertedCopy));
     mj::Value ft = mj::Value::array(), fs = mj::Value::array(), pk = mj::Value::array();
     for (size_t c = 0; c < r.flatTopRuns.size(); ++c)

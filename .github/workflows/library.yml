@@ -78,7 +78,7 @@ jobs:
       - name: Build (ASan+UBSan) and test
         run: |
           set -e
-          cmake -S library -B build -DCMAKE_BUILD_TYPE=Debug -DSLD_SANITIZE="address;undefined" -DSLD_WITH_JUCE=OFF
+          cmake -S library -B build -DCMAKE_BUILD_TYPE=Debug -DSLD_SANITIZE="address;undefined;float-cast-overflow" -DSLD_WITH_JUCE=OFF
           cmake --build build -j4
           mkdir -p out
           ./build/sld_tests --results out/sld_tests-linux.jsonl | tee out/sld_tests-linux.txt

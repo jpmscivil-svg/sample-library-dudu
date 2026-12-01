@@ -6,6 +6,7 @@
 #include "T.h"
 #include "JuceUtil.h"
 #include <filesystem>
+#include <limits>
 
 namespace fsys = std::filesystem;
 
@@ -63,6 +64,18 @@ sldj::RenderSpec interopSpec (double rate, int block, bool jitter)
 }
 } // namespace
 
+TEST (Interop, N09_013_ComparatorFailsOnNonFinite)
+{
+    sldj::Outputs a (2, std::vector<float> (10, 0.25f)), b = a;
+    CHECK (sldj::compare (a, b).within (-120.0));
+    b[1][3] = std::numeric_limits<float>::quiet_NaN();
+    auto c = sldj::compare (a, b); CHECK (! c.finite()); CHECK (! c.within (-120.0));
+    a[0][0] = std::numeric_limits<float>::infinity(); b[1][3] = 0.25f;
+    CHECK (! sldj::compare (a, b).within (-120.0));
+    CHECK (sldj::tailPeakDb (a, 10) > 0.0);
+    CHECK (! sldj::compare (sldj::Outputs {}, sldj::Outputs {}).within (-120.0));            // empty renders never "match"
+}
+
 TEST (Interop, TL04a_TL04b_PerOutputAndDownmixMatrix)
 {
 #if ! SLD_VST3_HOST
@@ -94,11 +107,12 @@ TEST (Interop, TL04a_TL04b_PerOutputAndDownmixMatrix)
             const auto b = sldj::compare (sldj::downmix (vst), sldj::downmix (lib));
             sldt::note ("TL04a_" + tag, "peak " + std::to_string (a.peakDb) + " dBFS, rms " + std::to_string (a.rmsDb) + " dBFS, worst ch " + std::to_string (a.worstChannel));
             sldt::note ("TL04b_" + tag, "peak " + std::to_string (b.peakDb) + " dBFS, rms " + std::to_string (b.rmsDb) + " dBFS");
-            CHECK (a.sameShape); CHECK (a.peakDb <= -120.0); CHECK (b.peakDb <= -120.0);
-            // the tail is inside the render: last 10 ms below -120 dBFS on every channel
-            double tail = 0;
-            for (auto& c : vst) for (size_t i = c.size() - (size_t) (rate / 100); i < c.size(); ++i) tail = std::max (tail, (double) std::abs (c[i]));
-            sldt::note ("tail_" + tag, std::to_string (sldj::toDb (tail)));
+            CHECK (a.within (-120.0)); CHECK (b.within (-120.0));
+            CHECK (a.finite()); CHECK (b.finite());
+            // the whole tail is inside the render: the last 10 ms are below -120 dBFS on every channel, in both renders
+            const double tv = sldj::tailPeakDb (vst, (size_t) (rate / 100)), tl = sldj::tailPeakDb (lib, (size_t) (rate / 100));
+            sldt::note ("tail_" + tag, std::to_string (tv) + " / " + std::to_string (tl));
+            CHECK (tv <= -120.0); CHECK (tl <= -120.0);
             worstA = std::max (worstA, a.peakDb); worstB = std::max (worstB, b.peakDb); ++cases;
         }
     sldt::note ("cases", std::to_string (cases));

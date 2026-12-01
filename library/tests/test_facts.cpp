@@ -179,3 +179,42 @@ TEST (Facts, EdgeCases)
         CHECK (r.digitalSilence); CHECK_EQ (r.silentChannels.size(), (size_t) 2); CHECK (! r.invertedCopy); CHECK_EQ (r.leadingSilenceFrames, (std::uint64_t) 50);
     }
 }
+
+// ---------------------------------------------------------------------------------------------------- N09 SLD-G1a-012
+TEST (Facts, N09_012_ChannelIdentitySemantics)
+{
+    // R-012: three channels, L == R, third different -> NOT "identical channels"
+    { auto r = runFloat ({ F { 1, 1 }, F { 1, 1 }, F { 0, 0 } }); CHECK (! r.identicalChannels); CHECK (! r.invertedCopy); }
+    { auto r = runFloat ({ F { .5f, .25f }, F { .5f, .25f }, F { .5f, .25f } }); CHECK (r.identicalChannels); }
+    // 1 channel: no identity claim at all; 64 identical channels: identical
+    { auto r = runInt ({ I { 1, 2, 3 } }, 16); CHECK (! r.identicalChannels); CHECK (! r.invertedCopy); }
+    { std::vector<I> ch (64, I { 5, -5, 7 }); auto r = runInt (ch, 16); CHECK (r.identicalChannels); CHECK_EQ (r.silentChannels.size(), (size_t) 0); }
+    { std::vector<I> ch (64, I { 5, -5, 7 }); ch[63][2] = 8; CHECK (! runInt (ch, 16).identicalChannels); }
+    // inverted copy is a two-channel fact only
+    { auto r = runInt ({ I { 3, -4 }, I { -3, 4 }, I { -3, 4 } }, 16); CHECK (! r.invertedCopy); }
+    { auto r = runInt ({ I { 3, -4 }, I { -3, 4 } }, 16); CHECK (r.invertedCopy); }
+}
+
+TEST (Facts, N09_012_NonFiniteIsNeverSilenceOrIdentity)
+{
+    const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
+    auto r = runFloat ({ F { nan, nan }, F { nan, nan } });
+    CHECK (r.silentChannels.empty()); CHECK_EQ (r.invalidChannels.size(), (size_t) 2);
+    CHECK (! r.identicalChannels); CHECK (r.identityUndetermined); CHECK (! r.digitalSilence);
+    CHECK_EQ (r.grid, std::string ("float")); CHECK_EQ (r.nonFinite, (std::uint64_t) 4);
+    auto s = runFloat ({ F { inf, 0 }, F { 0, 0 } });
+    CHECK_EQ (s.invalidChannels.size(), (size_t) 1); CHECK_EQ (s.silentChannels.size(), (size_t) 1);
+    CHECK_EQ (s.silentChannels.empty() ? -1 : s.silentChannels[0], 1);
+    CHECK_EQ (s.nonFinitePerChannel[0], (std::uint64_t) 1);
+}
+
+TEST (Facts, N09_012_EmptySignedZeroAndFullScaleFloat)
+{
+    { auto r = runFloat ({ F {} }); CHECK_EQ (r.grid, std::string ("empty")); CHECK (! r.digitalSilence); CHECK_EQ (r.frames, (std::uint64_t) 0); }
+    { auto r = runFloat ({ F { -0.0f, 0.0f } }); CHECK (r.digitalSilence); CHECK_EQ (r.silentChannels.size(), (size_t) 1); }
+    { auto r = runFloat ({ F { -0.0f, 0.5f }, F { 0.0f, 0.5f } }); CHECK (r.identicalChannels); }
+    // +1.0 is not a valid signed 16/24-bit PCM value; -1.0 is
+    { auto r = runFloat ({ F { 1.0f, 0.5f } }); CHECK (! r.exactOn16BitGrid); CHECK (! r.exactOn24BitGrid); CHECK (r.atFullScale[0]); }
+    { auto r = runFloat ({ F { -1.0f, 0.5f } }); CHECK (r.exactOn16BitGrid); CHECK (r.exactOn24BitGrid); }
+    { auto r = runFloat ({ F { 32767.0f / 32768.0f, -0.25f } }); CHECK (r.exactOn16BitGrid); CHECK (! r.atFullScale[0]); }
+}

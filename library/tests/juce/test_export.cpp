@@ -169,14 +169,14 @@ void expectSame (const Ref& ref, const sd::Kit& after, const std::string& label)
     if (! e.empty()) { sldt::note (label + "_error", e); return; }
     const auto c = sldj::compare (ref.core, b);
     sldt::note (label + "_core_peak_err_db", std::to_string (c.peakDb));
-    CHECK (c.sameShape); CHECK (c.peakDb <= -120.0); CHECK (c.refPeakDb > -40.0);
+    CHECK (c.within (-120.0)); CHECK (c.refPeakDb > -40.0);
 #if SLD_VST3_HOST
     sldj::Outputs vb;
     CHECK (sldj::renderVst (after, spec (8), vb, e));
     if (! e.empty()) { sldt::note (label + "_vst_error", e); return; }
     const auto v = sldj::compare (ref.vst, vb);
     sldt::note (label + "_vst_peak_err_db", std::to_string (v.peakDb));
-    CHECK (v.sameShape); CHECK (v.peakDb <= -120.0); CHECK (v.refPeakDb > -40.0);
+    CHECK (v.within (-120.0)); CHECK (v.refPeakDb > -40.0);
 #endif
 }
 } // namespace

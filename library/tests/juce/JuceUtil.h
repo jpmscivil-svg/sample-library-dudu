@@ -31,7 +31,16 @@ bool renderCore (const sd::Kit& kit, const RenderSpec& spec, Outputs& out, std::
 // Same summing code for both sides of T-L04b.
 Outputs downmix (const Outputs& o);
 
-struct Cmp { double peakDb = -600, rmsDb = -600; int worstChannel = -1; bool sameShape = false; double refPeakDb = -600; };
+// N09 SLD-G1a-013: any non-finite sample in either render fails the comparison (it can never hide behind std::max).
+struct Cmp
+{
+    double peakDb = -600, rmsDb = -600; int worstChannel = -1; bool sameShape = false; double refPeakDb = -600;
+    std::uint64_t nonFiniteRef = 0, nonFiniteTest = 0;
+    bool finite() const { return nonFiniteRef == 0 && nonFiniteTest == 0; }
+    bool within (double thresholdDb) const { return sameShape && finite() && peakDb <= thresholdDb; }
+};
+// Peak of the last `frames` samples over all channels (tail check), +inf if any sample there is non-finite.
+double tailPeakDb (const Outputs& o, size_t frames);
 Cmp compare (const Outputs& ref, const Outputs& test);
 double toDb (double x);
 

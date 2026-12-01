@@ -153,12 +153,35 @@ std::optional<std::int64_t> Db::scalarInt (const std::string& sql, const Row& pa
     return std::nullopt;
 }
 
-Db::Tx::Tx (Db& d) : db_ (d) { db_.exec ("BEGIN IMMEDIATE"); }
-Db::Tx::~Tx() { if (! done_) db_.exec ("ROLLBACK"); }
+bool Db::inTransaction() const { return db_ != nullptr && sqlite3_get_autocommit (db_) == 0; }
+
+Db::Tx::Tx (Db& d) : db_ (d)
+{
+    if (! db_.isOpen()) { begin_ = { false, SQLITE_MISUSE, "not open" }; return; }
+    if (db_.inTransaction()) { begin_ = { false, SQLITE_MISUSE, "transaction_already_open" }; return; }
+    begin_ = db_.exec ("BEGIN IMMEDIATE");
+    active_ = begin_.ok && db_.inTransaction();
+    if (begin_.ok && ! active_) begin_ = { false, SQLITE_ERROR, "begin_not_effective" };
+}
+
+Db::Tx::~Tx() { if (active_) rollback(); }
+
 DbResult Db::Tx::commit()
 {
+    if (! active_) return { false, begin_.code ? begin_.code : SQLITE_MISUSE, "no_owned_transaction: " + begin_.message };
     auto r = db_.exec ("COMMIT");
-    done_ = r.ok;
+    if (r.ok) { active_ = false; return r; }
+    // a failed COMMIT (e.g. SQLITE_BUSY / SQLITE_FULL) may leave the transaction open: roll it back so nothing half-done stays
+    if (db_.inTransaction()) db_.exec ("ROLLBACK");
+    active_ = false;
     return r;
+}
+
+DbResult Db::Tx::rollback()
+{
+    if (! active_) return { false, SQLITE_MISUSE, "no_owned_transaction" };
+    active_ = false;
+    if (! db_.inTransaction()) return { false, SQLITE_ERROR, "transaction_already_ended" };   // e.g. SQLite rolled back on error
+    return db_.exec ("ROLLBACK");
 }
 } // namespace sld::store

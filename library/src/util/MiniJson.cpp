@@ -1,4 +1,5 @@
 #include "MiniJson.h"
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -148,6 +149,7 @@ struct P
             for (;;)
             {
                 ws(); std::string k; if (i >= t.size() || ! str (k)) return fail ("expected key"); ws();
+                for (auto& kv : v.o) if (kv.first == k) return fail ("duplicate key");
                 if (i >= t.size() || t[i] != ':') return fail ("expected :");
                 ++i;
                 Value e; if (! val (e, depth + 1)) return false; v.o.emplace_back (std::move (k), std::move (e)); ws();
@@ -164,8 +166,10 @@ struct P
         const std::string num = t.substr (start, i - start);
         if (num.empty() || num == "-") return fail ("bad value");
         char* end = nullptr;
-        if (real) { v = Value::real (std::strtod (num.c_str(), &end)); }
+        errno = 0;
+        if (real) { v = Value::real (std::strtod (num.c_str(), &end)); if (! std::isfinite (v.d)) return fail ("number out of range"); }
         else { v = Value::integer ((std::int64_t) std::strtoll (num.c_str(), &end, 10)); }
+        if (errno == ERANGE) return fail ("number out of range");
         if (end != num.c_str() + num.size()) return fail ("bad number");
         return true;
     }

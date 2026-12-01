@@ -22,11 +22,16 @@ struct Result
     std::uint64_t frames = 0;
     bool digitalSilence = true;
     int gridBitsUsed = 0;                 // int containers: bits actually used (0 when digital silence)
-    std::string grid;                     // "full" | "N-bit grid in M-bit container" | "digital silence" | "float"
-    bool exactOn16BitGrid = false, exactOn24BitGrid = false;   // float containers only
+    std::string grid;                     // "full" | "N-bit grid in M-bit container" | "digital silence" | "float" | "empty"
+    bool exactOn16BitGrid = false, exactOn24BitGrid = false;   // float containers only: every sample is a VALID signed
+                                                               // 16/24-bit PCM value (so +1.0 is not on either grid)
     std::uint64_t nonFinite = 0, overFullScale = 0;            // float containers only
-    std::vector<int> silentChannels;
-    bool identicalChannels = false, invertedCopy = false;      // first two channels
+    std::vector<int> silentChannels;      // every sample exactly zero (and finite)
+    std::vector<int> invalidChannels;     // contain NaN/Inf: never "silent", never part of an identity claim
+    std::vector<std::uint64_t> nonFinitePerChannel;
+    bool identicalChannels = false;       // >= 2 channels and ALL channels sample-identical (finite only)
+    bool invertedCopy = false;            // exactly 2 channels, R == -L, not silent
+    bool identityUndetermined = false;    // non-finite samples present: identity facts are not claimed
     std::vector<std::uint64_t> flatTopRuns;
     std::vector<bool> atFullScale;
     std::vector<double> peak;             // linear, 1.0 = full scale (negative full scale of an int container = 1.0)
@@ -49,6 +54,7 @@ private:
         double runVal = 0; std::uint64_t runLen = 0;      // current run of equal values
         std::uint64_t runsAtMax = 0, runsAtMin = 0;
         double peak = 0;
+        std::uint64_t nonFinite = 0;
     };
     void sample (Chan& c, double v);
     void closeRun (Chan& c);

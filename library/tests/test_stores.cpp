@@ -3,6 +3,8 @@
 #include "T.h"
 #include "store/Stores.h"
 #include "util/MiniJson.h"
+#include "sd/Sha256.h"
+#include "sqlite3.h"
 #include <filesystem>
 #include <fstream>
 
@@ -193,4 +195,139 @@ TEST (Stores, ExactDuplicateGroupsNotPairs)
     // a missing file leaves its group
     CHECK (idx.db().run ("UPDATE files SET state='missing' WHERE rel_path='x.flac'", {}).ok);
     CHECK_EQ (idx.exactGroups (true).size(), (size_t) 1);
+}
+
+// ---------------------------------------------------------------------------------------------------- N09 regressions
+TEST (Stores, N09_004_InnerTxNeverCommitsAnOuterTransaction)   // R-004
+{
+    Env e ("st-tx");
+    Db d; CHECK (d.open (e.reg, "data", "tx.sqlite").ok);
+    CHECK (d.exec ("CREATE TABLE t (x INTEGER)").ok);
+    CHECK (d.exec ("BEGIN IMMEDIATE").ok);
+    CHECK (d.exec ("INSERT INTO t VALUES (1)").ok);
+    {
+        Db::Tx inner (d);
+        CHECK (! inner.active());
+        CHECK_EQ (inner.beginResult().message, std::string ("transaction_already_open"));
+        CHECK (d.exec ("INSERT INTO t VALUES (2)").ok);
+        CHECK (! inner.commit().ok);                                   // cannot commit what it does not own
+        CHECK (d.inTransaction());                                     // outer still open
+    }
+    CHECK (d.inTransaction());                                         // inner destructor did not roll back either
+    CHECK (d.exec ("ROLLBACK").ok);                                    // the OUTER owner decides
+    CHECK_EQ (d.scalarInt ("SELECT count(*) FROM t").value_or (-1), (std::int64_t) 0);
+    // BEGIN that fails because another connection holds the write lock
+    Db other; CHECK (other.open (e.reg, "data", "tx.sqlite").ok);
+    sqlite3_busy_timeout (other.raw(), 0);
+    CHECK (d.exec ("BEGIN IMMEDIATE").ok);
+    {
+        Db::Tx busy (other);
+        CHECK (! busy.active());
+        CHECK (! busy.commit().ok);
+    }
+    CHECK (d.exec ("INSERT INTO t VALUES (3)").ok);
+    CHECK (d.exec ("COMMIT").ok);
+    CHECK_EQ (other.scalarInt ("SELECT count(*) FROM t").value_or (-1), (std::int64_t) 1);
+    // an owned transaction rolls back on scope exit and commits only its own work
+    { Db::Tx tx (d); CHECK (tx.active()); CHECK (d.exec ("INSERT INTO t VALUES (4)").ok); }
+    CHECK_EQ (d.scalarInt ("SELECT count(*) FROM t").value_or (-1), (std::int64_t) 1);
+    { Db::Tx tx (d); CHECK (d.exec ("INSERT INTO t VALUES (5)").ok); CHECK (tx.commit().ok); CHECK (! tx.commit().ok); }
+    CHECK_EQ (d.scalarInt ("SELECT count(*) FROM t").value_or (-1), (std::int64_t) 2);
+}
+
+TEST (Stores, N09_004_FailedCommitLeavesNothingOpen)
+{
+    Env e ("st-txfull");
+    Db d; CHECK (d.open (e.reg, "data", "f.sqlite").ok);
+    CHECK (d.exec ("CREATE TABLE t (x TEXT)").ok);
+    const auto pages = d.scalarInt ("PRAGMA page_count").value_or (0);
+    CHECK (d.exec ("PRAGMA max_page_count=" + std::to_string (pages + 2)).ok);
+    {
+        Db::Tx tx (d); CHECK (tx.active());
+        bool full = false;
+        for (int i = 0; i < 2000 && ! full; ++i) full = ! d.run ("INSERT INTO t VALUES (?)", { std::string (4000, 'x') }).ok;
+        CHECK (full);
+    }
+    CHECK (! d.inTransaction());
+    CHECK (d.exec ("PRAGMA max_page_count=1073741823").ok);
+    CHECK_EQ (d.scalarInt ("SELECT count(*) FROM t").value_or (-1), (std::int64_t) 0);
+}
+
+TEST (Stores, N09_009_RestoreTrustsNothingFromTheBackup)
+{
+    Env e ("st-restore");
+    UserData u; CHECK (u.open (e.reg, "data").ok); populate (u);
+    std::string json; CHECK (u.exportJson (json).ok);
+    mj::Value root; std::string err; CHECK (mj::parse (json, root, err));
+    // recompute the manifest after a tamper, so the checksum is self-consistent and only the structural checks can catch it
+    auto reseal = [] (mj::Value r)
+    {
+        auto& tables = const_cast<mj::Value&> (r.get ("tables"));
+        mj::Value man = mj::Value::object();
+        for (auto& kv : tables.o)
+        {
+            mj::Value t = mj::Value::object(); t.set ("columns", kv.second.get ("columns")); t.set ("rows", kv.second.get ("rows"));
+            const auto s = mj::write (t); sd::Sha256 h; h.update (s.data(), s.size()); man.set (kv.first, mj::Value::string (h.finishHex()));
+        }
+        r.set ("manifest", man);
+        return mj::write (r);
+    };
+    auto fresh = [&] (const std::string& name) { auto x = std::make_unique<UserData>(); CHECK (x->open (e.reg, "data", name).ok); return x; };
+    auto expectFail = [&] (const std::string& doc, const std::string& prefix, const std::string& name)
+    {
+        auto x = fresh (name);
+        const auto r = x->importJson (doc);
+        CHECK (! r.ok);
+        if (r.message.rfind (prefix, 0) != 0) sldt::note ("unexpected_" + name, r.message);
+        CHECK (r.message.rfind (prefix, 0) == 0);
+        CHECK_EQ (x->db().scalarInt ("SELECT count(*) FROM item_user").value_or (-1), (std::int64_t) 0);
+    };
+    {   // injected column name (SQL) with a self-consistent manifest
+        mj::Value r = root; auto& t = const_cast<mj::Value&> (r.get ("tables").get ("settings"));
+        const_cast<mj::Value&> (t.get ("columns")).a[1].s = "value) VALUES ('x','y'); DROP TABLE roots; --";
+        expectFail (reseal (r), "column_mismatch", "c1.sqlite");
+    }
+    {   // a column dropped
+        mj::Value r = root; auto& t = const_cast<mj::Value&> (r.get ("tables").get ("settings"));
+        const_cast<mj::Value&> (t.get ("columns")).a.pop_back();
+        expectFail (reseal (r), "column_mismatch", "c2.sqlite");
+    }
+    {   // wrong value type (text into an INTEGER column)
+        mj::Value r = root; auto& t = const_cast<mj::Value&> (r.get ("tables").get ("item_user"));
+        const_cast<mj::Value&> (t.get ("rows")).a[0].a[2] = mj::Value::string ("five");
+        expectFail (reseal (r), "value_type", "c3.sqlite");
+    }
+    {   // short row
+        mj::Value r = root; auto& t = const_cast<mj::Value&> (r.get ("tables").get ("item_user"));
+        const_cast<mj::Value&> (t.get ("rows")).a[0].a.pop_back();
+        expectFail (reseal (r), "row_shape", "c4.sqlite");
+    }
+    {   // unknown extra table, wrong store, future schema version, unknown top-level key
+        mj::Value r = root; const_cast<mj::Value&> (r.get ("tables")).set ("evil", mj::Value::object());
+        expectFail (reseal (r), "table_set_mismatch", "c5.sqlite");
+        mj::Value s = root; s.set ("store", mj::Value::string ("index")); expectFail (mj::write (s), "wrong_store", "c6.sqlite");
+        mj::Value v = root; v.set ("schema_version", mj::Value::integer (99)); expectFail (mj::write (v), "schema_version_mismatch", "c7.sqlite");
+        mj::Value k = root; k.set ("extra", mj::Value::integer (1)); expectFail (mj::write (k), "unknown_key", "c8.sqlite");
+    }
+    // duplicate JSON keys are rejected by the parser
+    expectFail ("{\"format\":\"sld-userdata-backup\",\"format\":\"x\"}", "backup_parse_error", "c9.sqlite");
+    // size and row limits
+    { auto x = fresh ("c10.sqlite"); RestoreLimits l; l.maxBytes = 100; CHECK_EQ (x->importJson (json, l).message, std::string ("backup_too_large")); }
+    { auto x = fresh ("c11.sqlite"); RestoreLimits l; l.maxRowsPerTable = 1; CHECK (x->importJson (json, l).message.rfind ("too_many_rows", 0) == 0); }
+    // disk full during restore: nothing restored, store usable
+    {
+        for (int i = 0; i < 20; ++i) CHECK (u.db().run ("INSERT INTO history (at, kind, payload) VALUES (?,?,?)", { std::int64_t (i), std::string ("big"), std::string (50000, 'h') }).ok);
+        CHECK (u.exportJson (json).ok);
+        auto x = fresh ("c12.sqlite");
+        const auto pages = x->db().scalarInt ("PRAGMA page_count").value_or (0);
+        CHECK (x->db().exec ("PRAGMA max_page_count=" + std::to_string (pages)).ok);
+        CHECK (! x->importJson (json).ok);
+        CHECK (! x->db().inTransaction());
+        CHECK (x->db().exec ("PRAGMA max_page_count=1073741823").ok);
+        CHECK_EQ (x->db().scalarInt ("SELECT count(*) FROM item_user").value_or (-1), (std::int64_t) 0);
+        CHECK (x->importJson (json).ok);                                // and a later restore still works
+        CHECK_EQ (x->contentDigest(), u.contentDigest());
+    }
+    // the untouched backup still restores exactly
+    { auto x = fresh ("ok.sqlite"); CHECK (x->importJson (json).ok); CHECK_EQ (x->contentDigest(), u.contentDigest()); }
 }

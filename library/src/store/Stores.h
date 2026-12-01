@@ -21,6 +21,13 @@ const std::vector<Migration>& userDataMigrations();
 const std::vector<Migration>& indexMigrations();
 const std::vector<std::string>& userDataTables();     // every table that holds user data (backup scope)
 
+struct RestoreLimits
+{
+    std::size_t maxBytes = 512u << 20;             // backup file
+    std::uint64_t maxRowsPerTable = 20'000'000, maxRowsTotal = 50'000'000;
+    std::size_t maxValueBytes = 1u << 20;          // one text value
+};
+
 class UserData
 {
 public:
@@ -32,7 +39,7 @@ public:
     // Transaction-consistent JSON export of all user-data tables (with schema version and per-table SHA-256).
     DbResult exportJson (std::string& out);
     // Restore into an EMPTY database at the same schema version; verifies the manifest first; all-or-nothing.
-    DbResult importJson (const std::string& json);
+    DbResult importJson (const std::string& json, const RestoreLimits& lim = {});
     // Writes a new backup file data/backups/userdata-<stamp>.json via SafeWriter (never overwrites).
     DbResult writeBackup (const fs::SafeWriter& w, const std::string& dataRootId, const std::string& stamp, std::string& outRel);
     // Deterministic digest of all user-data rows (used by tests to prove nothing was lost or changed).

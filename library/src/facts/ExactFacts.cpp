@@ -43,8 +43,8 @@ void Accumulator::addInt (const std::int32_t* const* ch, int n)
         }
         if (nch_ >= 2)
         {
-            identical_ &= ch[0][i] == ch[1][i];
-            inverted_ &= (std::int64_t) ch[0][i] == -(std::int64_t) ch[1][i];
+            for (int k = 1; k < nch_ && identical_; ++k) identical_ &= ch[k][i] == ch[0][i];
+            if (nch_ == 2) inverted_ &= (std::int64_t) ch[0][i] == -(std::int64_t) ch[1][i];
         }
         if (stillLeading_) { if (allZero) ++leading_; else stillLeading_ = false; }
     }
@@ -59,18 +59,18 @@ void Accumulator::addFloat (const float* const* ch, int n)
         for (int k = 0; k < nch_; ++k)
         {
             const float f = ch[k][i];
-            if (! std::isfinite (f)) { ++nonFinite_; on16_ = on24_ = false; allZero = false; continue; }
+            if (! std::isfinite (f)) { ++nonFinite_; ++c_[(size_t) k].nonFinite; on16_ = on24_ = false; allZero = false; continue; }
             const double x = (double) f;
             if (std::abs (x) > 1.0) ++over_;
-            if (on16_) { const double q = x * 32768.0; on16_ = q == std::round (q) && std::abs (q) <= 32768.0; }
-            if (on24_) { const double q = x * 8388608.0; on24_ = q == std::round (q) && std::abs (q) <= 8388608.0; }
+            if (on16_) { const double q = x * 32768.0; on16_ = q == std::round (q) && q >= -32768.0 && q <= 32767.0; }
+            if (on24_) { const double q = x * 8388608.0; on24_ = q == std::round (q) && q >= -8388608.0 && q <= 8388607.0; }
             allZero &= x == 0;
             sample (c_[(size_t) k], x);
         }
         if (nch_ >= 2)
         {
-            identical_ &= ch[0][i] == ch[1][i] || (std::isnan (ch[0][i]) && std::isnan (ch[1][i]));
-            inverted_ &= ch[0][i] == -ch[1][i];
+            for (int k = 1; k < nch_ && identical_; ++k) identical_ &= ch[k][i] == ch[0][i];   // NaN != NaN: never identical
+            if (nch_ == 2) inverted_ &= ch[0][i] == -ch[1][i];
         }
         if (stillLeading_) { if (allZero) ++leading_; else stillLeading_ = false; }
     }
@@ -84,7 +84,8 @@ Result Accumulator::finish()
     r.leadingSilenceFrames = leading_;
     bool anyNonZero = false;
     for (auto& c : c_) anyNonZero |= c.anyNonZero;
-    r.digitalSilence = ! anyNonZero && nonFinite_ == 0;
+    r.digitalSilence = frames_ > 0 && ! anyNonZero && nonFinite_ == 0;
+    if (frames_ == 0 || nch_ < 1) { r.grid = "empty"; return r; }
     if (float_)
     {
         r.grid = r.digitalSilence ? "digital silence" : "float";
@@ -104,18 +105,20 @@ Result Accumulator::finish()
     {
         auto& c = c_[(size_t) k];
         closeRun (c);
-        if (! c.anyNonZero) r.silentChannels.push_back (k);
+        r.nonFinitePerChannel.push_back (c.nonFinite);
+        if (c.nonFinite > 0) r.invalidChannels.push_back (k);
+        else if (! c.anyNonZero) r.silentChannels.push_back (k);
         // a constant non-zero plateau has max == min: its runs are the same runs, counted once
         const std::uint64_t runs = c.anyNonZero ? (c.max == c.min ? std::max (c.runsAtMax, c.runsAtMin) : c.runsAtMax + c.runsAtMin) : 0;
         r.flatTopRuns.push_back (runs);
         r.atFullScale.push_back (c.anyNonZero && (c.max >= fsPos || c.min <= fsNeg));
         r.peak.push_back (c.peak / scale);
     }
-    if (nch_ >= 2)
+    r.identityUndetermined = nonFinite_ > 0;
+    if (nch_ >= 2 && ! r.identityUndetermined)
     {
-        r.identicalChannels = identical_ && frames_ > 0;
-        bool l0 = c_[0].anyNonZero;
-        r.invertedCopy = inverted_ && l0 && ! identical_;
+        r.identicalChannels = identical_;
+        r.invertedCopy = nch_ == 2 && inverted_ && c_[0].anyNonZero && ! identical_;
     }
     return r;
 }

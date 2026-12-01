@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <cstdint>
 
 namespace sld::worker
 {
@@ -34,33 +35,40 @@ double ieee80 (const unsigned char* p)   // AIFF 80-bit extended
     return (p[0] & 0x80) ? -v : v;
 }
 
+bool addOk (std::uint64_t a, std::uint64_t b, std::uint64_t& out) { out = a + b; return out >= a; }
+bool mulOk (std::uint64_t a, std::uint64_t b, std::uint64_t& out) { if (a != 0 && b > UINT64_MAX / a) return false; out = a * b; return true; }
+
+// N09 SLD-G1a-007: invalid channel counts / rates return BEFORE any arithmetic that depends on them; every size and
+// offset product is checked; no floating-point value is converted to an integer unless it is finite and in range.
 void finish (PreflightInfo& r, std::uint64_t fileSize, const PreflightLimits& lim)
 {
     auto reject = [&] (const char* why) { r.supported = false; if (r.reason.empty()) r.reason = why; };
-    if (r.channels < 1) reject ("no_channels");
-    else if (r.channels > lim.maxChannels) reject ("too_many_channels");
-    if (! (r.rate >= lim.minRate && r.rate <= lim.maxRate)) reject ("rate_out_of_range");
+    if (r.channels < 1) { reject ("no_channels"); return; }
+    if (r.channels > lim.maxChannels) { reject ("too_many_channels"); return; }
+    if (! std::isfinite (r.rate) || ! (r.rate >= lim.minRate && r.rate <= lim.maxRate)) { reject ("rate_out_of_range"); return; }
     if (r.format != "flac")
     {
-        const std::uint64_t frameBytes = (std::uint64_t) std::max (r.channels, 1) * (std::uint64_t) ((std::max (r.bits, 1) + 7) / 8);
+        if (r.bits < 1 || r.bits > 64) { reject ("unsupported_bit_depth"); return; }
+        const std::uint64_t frameBytes = (std::uint64_t) r.channels * (std::uint64_t) ((r.bits + 7) / 8);
+        std::uint64_t end = 0;
+        const bool endOk = addOk (r.dataOffset, r.dataBytes, end);
         const std::uint64_t avail = r.dataOffset <= fileSize ? fileSize - r.dataOffset : 0;
-        r.framesPresent = std::min (r.dataBytes, avail) / std::max<std::uint64_t> (frameBytes, 1);
-        r.truncated = r.dataOffset + r.dataBytes > fileSize || r.dataOffset > fileSize || r.framesPresent < r.frames;
+        r.framesPresent = std::min (r.dataBytes, avail) / frameBytes;
+        r.truncated = ! endOk || end > fileSize || r.dataOffset > fileSize || r.framesPresent < r.frames;
         if (r.truncated) reject ("truncated");
     }
     else r.framesPresent = r.frames;
     if (r.frames == 0 && r.format != "flac") reject ("no_audio_frames");
     if (r.reason.empty()) r.supported = true;
-    if (r.channels > 0 && r.rate > 0)
-    {
-        const std::uint64_t ach = (std::uint64_t) std::min (r.channels, lim.analysisChannels);
-        std::uint64_t af = r.frames ? r.frames : (std::uint64_t) (lim.analysisSeconds * r.rate);
-        af = std::min<std::uint64_t> (af, (std::uint64_t) (lim.analysisSeconds * r.rate));
-        af = std::min<std::uint64_t> (af, lim.analysisDecodeBytes / (ach * 4));
-        r.analysisFrames = af;
-        r.analysisPartial = r.frames == 0 || af < r.frames || r.channels > lim.analysisChannels;
-        r.auditionStreams = r.frames == 0 || r.frames * (std::uint64_t) std::min (r.channels, 2) * 4 > lim.auditionDecodeBytes;
-    }
+    // rate is finite and <= maxRate here, so these conversions are in range
+    const std::uint64_t secFrames = (std::uint64_t) (lim.analysisSeconds * r.rate);
+    const std::uint64_t ach = (std::uint64_t) std::min (r.channels, lim.analysisChannels);
+    std::uint64_t af = r.frames ? std::min<std::uint64_t> (r.frames, secFrames) : secFrames;
+    af = std::min<std::uint64_t> (af, lim.analysisDecodeBytes / (ach * 4));
+    r.analysisFrames = af;
+    r.analysisPartial = r.frames == 0 || af < r.frames || r.channels > lim.analysisChannels;
+    std::uint64_t auditionBytes = 0;
+    r.auditionStreams = r.frames == 0 || ! mulOk (r.frames, (std::uint64_t) std::min (r.channels, 2) * 4, auditionBytes) || auditionBytes > lim.auditionDecodeBytes;
 }
 
 PreflightInfo parseRiff (Reader& rd, const unsigned char* hdr, const PreflightLimits& lim)
@@ -104,18 +112,18 @@ PreflightInfo parseRiff (Reader& rd, const unsigned char* hdr, const PreflightLi
             if (haveFmt) break;
         }
         if ((rf64 || bw64) && sz32 == 0xFFFFFFFFu && std::memcmp (ch, "data", 4) != 0) { r.reason = "unsupported_large_chunk"; break; }
-        const std::uint64_t next = off + 8 + sz + (sz & 1);
-        if (next <= off) break;
+        std::uint64_t next = 0;
+        if (! addOk (off, 8, next) || ! addOk (next, sz, next) || ! addOk (next, sz & 1, next) || next <= off) { r.reason = "bad_chunk_size"; break; }
         off = next;
     }
     (void) ds64Frames;
-    if (! r.reason.empty()) { finish (r, fileSize, lim); r.supported = false; return r; }
+    if (! r.reason.empty()) { r.supported = false; return r; }
     if (! haveFmt || ! haveData) { r.reason = haveFmt ? "no_data_chunk" : "no_fmt_chunk"; r.supported = false; return r; }
     if (tag == 1 && (r.bits == 8 || r.bits == 16 || r.bits == 24 || r.bits == 32)) { r.encoding = "pcm_int"; }
     else if (tag == 3 && r.bits == 32) { r.encoding = "pcm_float"; r.isFloat = true; }
     else if (tag == 3 && r.bits == 64) { r.encoding = "pcm_float"; r.isFloat = true; r.reason = "float64_not_supported"; }
     else { r.encoding = "other"; r.reason = "unsupported_encoding"; }
-    const std::uint64_t frameBytes = (std::uint64_t) r.channels * (std::uint64_t) ((r.bits + 7) / 8);
+    const std::uint64_t frameBytes = (std::uint64_t) r.channels * (std::uint64_t) ((std::max (r.bits, 0) + 7) / 8);
     if (r.channels > 0 && blockAlign != frameBytes && r.reason.empty()) r.reason = "bad_block_align";
     r.frames = frameBytes ? r.dataBytes / frameBytes : 0;
     finish (r, fileSize, lim);
@@ -151,8 +159,8 @@ PreflightInfo parseAiff (Reader& rd, const unsigned char* hdr, const PreflightLi
             r.dataOffset = off + 16 + dataOff; r.dataBytes = sz - 8 - dataOff; haveSsnd = true;
         }
         if (haveComm && haveSsnd) break;
-        const std::uint64_t next = off + 8 + sz + (sz & 1);
-        if (next <= off) break;
+        std::uint64_t next = 0;
+        if (! addOk (off, 8, next) || ! addOk (next, sz, next) || ! addOk (next, sz & 1, next) || next <= off) { r.reason = "bad_chunk_size"; break; }
         off = next;
     }
     if (! r.reason.empty()) { r.supported = false; return r; }

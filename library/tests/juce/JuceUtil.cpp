@@ -145,7 +145,7 @@ Outputs downmix (const Outputs& o)
 Cmp compare (const Outputs& a, const Outputs& b)
 {
     Cmp c;
-    c.sameShape = a.size() == b.size();
+    c.sameShape = a.size() == b.size() && ! a.empty();
     for (size_t ch = 0; c.sameShape && ch < a.size(); ++ch) c.sameShape = a[ch].size() == b[ch].size();
     if (! c.sameShape) return c;
     double worst = 0, worstRms = 0, refPeak = 0;
@@ -154,15 +154,30 @@ Cmp compare (const Outputs& a, const Outputs& b)
         double pk = 0, e = 0;
         for (size_t i = 0; i < a[ch].size(); ++i)
         {
-            const double d = (double) a[ch][i] - (double) b[ch][i];
-            pk = std::max (pk, std::abs (d)); e += d * d; refPeak = std::max (refPeak, (double) std::abs (a[ch][i]));
+            const float x = a[ch][i], y = b[ch][i];
+            if (! std::isfinite (x)) { ++c.nonFiniteRef; continue; }
+            if (! std::isfinite (y)) { ++c.nonFiniteTest; continue; }
+            const double d = (double) x - (double) y;
+            pk = std::max (pk, std::abs (d)); e += d * d; refPeak = std::max (refPeak, (double) std::abs (x));
         }
         const double rms = a[ch].empty() ? 0 : std::sqrt (e / (double) a[ch].size());
-        if (pk > worst || c.worstChannel < 0) { if (pk >= worst) { worst = pk; c.worstChannel = (int) ch; } }
+        if (c.worstChannel < 0 || pk > worst) { worst = pk; c.worstChannel = (int) ch; }
         worstRms = std::max (worstRms, rms);
     }
-    c.peakDb = toDb (worst); c.rmsDb = toDb (worstRms); c.refPeakDb = toDb (refPeak);
+    c.peakDb = c.finite() ? toDb (worst) : 600.0; c.rmsDb = c.finite() ? toDb (worstRms) : 600.0; c.refPeakDb = toDb (refPeak);
     return c;
+}
+
+double tailPeakDb (const Outputs& o, size_t frames)
+{
+    double t = 0;
+    for (auto& c : o)
+        for (size_t i = c.size() > frames ? c.size() - frames : 0; i < c.size(); ++i)
+        {
+            if (! std::isfinite (c[i])) return 600.0;
+            t = std::max (t, (double) std::abs (c[i]));
+        }
+    return toDb (t);
 }
 
 bool resolveAll (sd::Kit& kit, const juce::File& kitDir, std::string& error)

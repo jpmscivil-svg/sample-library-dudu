@@ -18,7 +18,7 @@ else()
 endif()
 if(SLD_SANITIZE AND NOT MSVC)
   string(REPLACE ";" "," SLD_SAN "${SLD_SANITIZE}")
-  add_compile_options(-fsanitize=${SLD_SAN} -fno-omit-frame-pointer -fno-sanitize-recover=undefined)
+  add_compile_options(-fsanitize=${SLD_SAN} -fno-omit-frame-pointer -fno-sanitize-recover=all)
   add_link_options(-fsanitize=${SLD_SAN})
 endif()
 

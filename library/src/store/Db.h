@@ -43,16 +43,24 @@ public:
     std::int64_t lastInsertId() const;
     std::optional<std::int64_t> scalarInt (const std::string& sql, const Row& params = {});
 
-    // RAII transaction: rolls back unless commit() succeeded
+    // RAII transaction (N09 SLD-G1a-004): owns ONLY a transaction it actually started. If a transaction is already
+    // open on the connection, or BEGIN fails, the Tx is inactive: commit() fails and the destructor does nothing, so an
+    // outer transaction is never committed or rolled back by an inner scope. Not copyable or movable.
     class Tx
     {
     public:
         explicit Tx (Db& d);
         ~Tx();
+        Tx (const Tx&) = delete;
+        Tx& operator= (const Tx&) = delete;
+        bool active() const { return active_; }
+        const DbResult& beginResult() const { return begin_; }
         DbResult commit();
+        DbResult rollback();
     private:
-        Db& db_; bool done_ = false;
+        Db& db_; bool active_ = false; DbResult begin_;
     };
+    bool inTransaction() const;
 
     std::string path() const { return path_; }
     sqlite3* raw() const { return db_; }

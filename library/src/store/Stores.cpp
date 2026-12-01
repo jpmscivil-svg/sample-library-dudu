@@ -18,6 +18,7 @@ DbResult migrate (Db& db, const std::vector<Migration>& steps, int& outVersion)
         if (m.toVersion <= v) continue;
         if (m.toVersion != v + 1) { outVersion = v; return { false, 0, "migration gap: " + std::to_string (v) + " -> " + std::to_string (m.toVersion) }; }
         Db::Tx tx (db);
+        if (! tx.active()) { outVersion = v; return { false, tx.beginResult().code, "migration_begin_failed: " + tx.beginResult().message }; }
         auto r = db.exec (m.sql);
         if (r.ok) r = db.exec ("PRAGMA user_version=" + std::to_string (m.toVersion));
         if (r.ok) r = tx.commit();
@@ -152,8 +153,10 @@ std::string tableDigest (const std::vector<std::string>& cols, const std::vector
 DbResult UserData::exportJson (std::string& out)
 {
     Db::Tx tx (db_);   // BEGIN IMMEDIATE: a consistent snapshot of all tables
+    if (! tx.active()) return tx.beginResult().ok ? DbResult { false, 0, "no_transaction" } : tx.beginResult();
     mj::Value root = mj::Value::object();
     root.set ("format", mj::Value::string ("sld-userdata-backup"));
+    root.set ("store", mj::Value::string ("userdata"));
     root.set ("schema_version", mj::Value::integer (version_));
     mj::Value tables = mj::Value::object(), manifest = mj::Value::object();
     for (const auto& t : userDataTables())
@@ -173,39 +176,104 @@ DbResult UserData::exportJson (std::string& out)
     return tx.commit();
 }
 
-DbResult UserData::importJson (const std::string& json)
+namespace
 {
+struct ColInfo { std::string name, type; };
+std::vector<ColInfo> tableColumns (Db& db, const std::string& table)   // table is from the fixed whitelist
+{
+    std::vector<ColInfo> out; std::vector<Row> rows;
+    db.query ("SELECT name, upper(type) FROM pragma_table_info(?) ORDER BY cid", { table }, rows);
+    for (auto& r : rows) out.push_back ({ std::get<std::string> (r[0]), std::get<std::string> (r[1]) });
+    return out;
+}
+bool typeOk (const std::string& declared, const mj::Value& v)
+{
+    if (v.type == mj::Type::Null) return true;                          // NOT NULL is enforced by SQLite itself
+    if (declared.find ("INT") != std::string::npos) return v.type == mj::Type::Int;
+    if (declared.find ("TEXT") != std::string::npos || declared.find ("CHAR") != std::string::npos) return v.type == mj::Type::String;
+    if (declared.find ("REAL") != std::string::npos) return v.type == mj::Type::Real || v.type == mj::Type::Int;
+    return v.type == mj::Type::Int || v.type == mj::Type::Real || v.type == mj::Type::String;
+}
+} // namespace
+
+// N09 SLD-G1a-009: nothing from the backup is trusted as SQL. Table names come from the fixed whitelist and column
+// names from the live schema; the backup must match both exactly (names, order, count, value types), carry the same
+// store and schema version, contain no duplicate or unknown keys, and stay within size limits. The manifest detects
+// accidental damage only (it is not an authenticity check); after the inserts the restored tables are hashed again
+// and must equal the manifest before the transaction commits.
+DbResult UserData::importJson (const std::string& json, const RestoreLimits& lim)
+{
+    if (json.size() > lim.maxBytes) return { false, 0, "backup_too_large" };
     mj::Value root; std::string err;
     if (! mj::parse (json, root, err)) return { false, 0, "backup_parse_error: " + err };
+    if (root.type != mj::Type::Object) return { false, 0, "not_a_backup" };
+    for (auto& kv : root.o)
+        if (kv.first != "format" && kv.first != "store" && kv.first != "schema_version" && kv.first != "tables" && kv.first != "manifest")
+            return { false, 0, "unknown_key: " + kv.first };
     if (root.get ("format").s != "sld-userdata-backup") return { false, 0, "not_a_backup" };
-    if (root.get ("schema_version").i != version_) return { false, 0, "schema_version_mismatch" };
+    if (root.get ("store").s != "userdata") return { false, 0, "wrong_store" };
+    if (root.get ("schema_version").type != mj::Type::Int || root.get ("schema_version").i != version_) return { false, 0, "schema_version_mismatch" };
     const auto& tables = root.get ("tables"); const auto& manifest = root.get ("manifest");
-    // verify the manifest before touching the database
-    for (const auto& t : userDataTables())
+    const auto& names = userDataTables();
+    if (tables.type != mj::Type::Object || manifest.type != mj::Type::Object || tables.o.size() != names.size() || manifest.o.size() != names.size())
+        return { false, 0, "table_set_mismatch" };
+    std::uint64_t totalRows = 0;
+    std::vector<std::vector<ColInfo>> schema;
+    for (const auto& t : names)
     {
         const auto& jt = tables.get (t);
-        if (jt.type != mj::Type::Object) return { false, 0, "missing_table: " + t };
-        std::vector<std::string> cols; for (auto& c : jt.get ("columns").a) cols.push_back (c.s);
-        std::vector<Row> rows; for (auto& rr : jt.get ("rows").a) { Row row; for (auto& v : rr.a) row.push_back (fromJson (v)); rows.push_back (row); }
-        if (tableDigest (cols, rows) != manifest.get (t).s) return { false, 0, "manifest_mismatch: " + t };
+        if (jt.type != mj::Type::Object || jt.o.size() != 2) return { false, 0, "bad_table: " + t };
+        const auto& jc = jt.get ("columns"); const auto& jr = jt.get ("rows");
+        if (jc.type != mj::Type::Array || jr.type != mj::Type::Array) return { false, 0, "bad_table: " + t };
+        auto cols = tableColumns (db_, t);
+        if (cols.empty() || jc.a.size() != cols.size()) return { false, 0, "column_mismatch: " + t };
+        for (size_t i = 0; i < cols.size(); ++i)
+            if (jc.a[i].type != mj::Type::String || jc.a[i].s != cols[i].name) return { false, 0, "column_mismatch: " + t };
+        totalRows += jr.a.size();
+        if (jr.a.size() > lim.maxRowsPerTable || totalRows > lim.maxRowsTotal) return { false, 0, "too_many_rows: " + t };
+        std::vector<std::string> cn; for (auto& c : cols) cn.push_back (c.name);
+        std::vector<Row> rows; rows.reserve (jr.a.size());
+        for (auto& rr : jr.a)
+        {
+            if (rr.type != mj::Type::Array || rr.a.size() != cols.size()) return { false, 0, "row_shape: " + t };
+            Row row;
+            for (size_t i = 0; i < cols.size(); ++i)
+            {
+                if (! typeOk (cols[i].type, rr.a[i])) return { false, 0, "value_type: " + t + "." + cols[i].name };
+                if (rr.a[i].type == mj::Type::String && rr.a[i].s.size() > lim.maxValueBytes) return { false, 0, "value_too_large: " + t };
+                row.push_back (fromJson (rr.a[i]));
+            }
+            rows.push_back (std::move (row));
+        }
+        if (manifest.get (t).type != mj::Type::String || tableDigest (cn, rows) != manifest.get (t).s) return { false, 0, "manifest_mismatch: " + t };
+        schema.push_back (std::move (cols));
     }
     Db::Tx tx (db_);
-    db_.exec ("PRAGMA defer_foreign_keys=ON");
-    for (const auto& t : userDataTables())
+    if (! tx.active()) return { false, tx.beginResult().code, "restore_begin_failed: " + tx.beginResult().message };
+    if (auto r = db_.exec ("PRAGMA defer_foreign_keys=ON"); ! r.ok) return r;
+    for (size_t ti = 0; ti < names.size(); ++ti)
     {
-        if (db_.scalarInt ("SELECT count(*) FROM " + t + (t == "meta" ? " WHERE key NOT IN ('store','created_by')" : "")).value_or (1) != 0)
-            return { false, 0, "restore_target_not_empty: " + t };
-        if (t == "meta") db_.exec ("DELETE FROM meta");
-        const auto& jt = tables.get (t);
+        const auto& t = names[ti];
+        const auto n = db_.scalarInt ("SELECT count(*) FROM " + t + (t == "meta" ? " WHERE key NOT IN ('store','created_by')" : ""));
+        if (! n) return { false, 0, "restore_count_failed: " + t };
+        if (*n != 0) return { false, 0, "restore_target_not_empty: " + t };
+        if (t == "meta") { if (auto r = db_.exec ("DELETE FROM meta"); ! r.ok) return r; }
         std::string colList, qs;
-        for (size_t i = 0; i < jt.get ("columns").a.size(); ++i) { colList += (i ? "," : "") + jt.get ("columns").a[i].s; qs += i ? ",?" : "?"; }
-        for (auto& rr : jt.get ("rows").a)
+        for (size_t i = 0; i < schema[ti].size(); ++i) { colList += (i ? "," : "") + std::string ("\"") + schema[ti][i].name + "\""; qs += i ? ",?" : "?"; }
+        for (auto& rr : tables.get (t).get ("rows").a)
         {
             Row row; for (auto& v : rr.a) row.push_back (fromJson (v));
-            auto r = db_.run ("INSERT INTO " + t + " (" + colList + ") VALUES (" + qs + ")", row);
-            if (! r.ok) return r;   // Tx destructor rolls back everything
+            if (auto r = db_.run ("INSERT INTO " + t + " (" + colList + ") VALUES (" + qs + ")", row); ! r.ok) return r;   // Tx rolls back
         }
     }
+    // the restored content must hash to the manifest before anything is committed
+    for (const auto& t : names)
+    {
+        std::vector<Row> rows; std::vector<std::string> cols;
+        if (auto r = db_.query ("SELECT * FROM " + t + " ORDER BY rowid", {}, rows, &cols); ! r.ok) return r;
+        if (tableDigest (cols, rows) != manifest.get (t).s) return { false, 0, "restored_content_mismatch: " + t };
+    }
+    if (auto fk = db_.scalarInt ("SELECT count(*) FROM pragma_foreign_key_check"); ! fk || *fk != 0) return { false, 0, "foreign_key_violation" };
     return tx.commit();
 }
 

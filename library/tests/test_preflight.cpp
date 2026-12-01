@@ -192,3 +192,38 @@ TEST (Preflight, MutationFuzzNeverCrashesOrOverreads)
     sldt::note ("fuzz_cases", std::to_string (n));
     sldt::note ("fuzz_still_supported", std::to_string (supported));
 }
+
+// ---------------------------------------------------------------------------------------------------- N09 SLD-G1a-007
+TEST (Preflight, N09_007_InvalidNumbersNeverReachAConversion)
+{
+    auto aiffRate = [] (std::vector<unsigned char> rate10)
+    {
+        std::vector<unsigned char> v; put (v, "FORM"); be (v, 0, 4); put (v, "AIFF");
+        put (v, "COMM"); be (v, 18, 4); be (v, 1, 2); be (v, 1, 4); be (v, 16, 2); v.insert (v.end(), rate10.begin(), rate10.end());
+        put (v, "SSND"); be (v, 10, 4); be (v, 0, 4); be (v, 0, 4); v.push_back (0); v.push_back (0);
+        return pf (v);
+    };
+    // R-007: extended exponent 0x7ffe, mantissa 0x8000000000000000 -> infinity
+    auto inf = aiffRate ({ 0x7f, 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0 });
+    CHECK (! inf.supported); CHECK_EQ (inf.reason, std::string ("rate_out_of_range")); CHECK_EQ (inf.analysisFrames, (std::uint64_t) 0);
+    CHECK_EQ (aiffRate ({ 0x7f, 0xff, 0xc0, 0, 0, 0, 0, 0, 0, 0 }).reason, std::string ("rate_out_of_range"));   // NaN encoding
+    CHECK_EQ (aiffRate ({ 0xc0, 0x0e, 0xac, 0x44, 0, 0, 0, 0, 0, 0 }).reason, std::string ("rate_out_of_range")); // -44100
+    CHECK_EQ (aiffRate ({ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }).reason, std::string ("rate_out_of_range"));             // zero
+    CHECK_EQ (aiffRate ({ 0x40, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }).reason, std::string ("rate_out_of_range"));  // huge
+    CHECK (aiffRate ({ 0x40, 0x0e, 0xac, 0x44, 0, 0, 0, 0, 0, 0 }).supported);                                  // 44100: valid
+    // RF64 data size near 2^64: offset + size must not wrap
+    {
+        auto v = wav (1, 2, 44100, 24, 4, false, 0, true);
+        for (int i = 0; i < 8; ++i) v[20 + 8 + i] = 0xff;   // ds64 dataSize = 0xffff...ff
+        auto r = pf (v);
+        CHECK (! r.supported); CHECK (r.truncated || ! r.reason.empty());
+    }
+    // block align that disagrees with channels x bytes
+    { auto v = wav (1, 2, 44100, 16, 10); v[32] = 3; CHECK_EQ (pf (v).reason, std::string ("bad_block_align")); }
+    // zero channels, absurd bit depth
+    { auto v = wav (1, 1, 44100, 16, 10); v[22] = 0; v[23] = 0; CHECK_EQ (pf (v).reason, std::string ("no_channels")); }
+    { auto v = wav (1, 1, 44100, 16, 10); v[34] = 0xff; v[35] = 0xff; CHECK (! pf (v).supported); }
+    // FLAC with rate 0 and with the maximum frame count
+    CHECK_EQ (pf (flac (0, 2, 16, 10)).reason, std::string ("rate_out_of_range"));
+    { auto r = pf (flac (768000, 8, 24, 0xFFFFFFFFFull)); CHECK (r.supported); CHECK (r.auditionStreams); }
+}
