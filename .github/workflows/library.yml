@@ -244,6 +244,7 @@ jobs:
           $n = Monitored "negative" @('--negative-control')
           if ($n[1] -eq 0) { throw "negative control was not detected by the write monitor" }
           "negative control detected" | Out-File out\write-monitor-negative-control.txt
+          exit 0
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: results-windows, path: out }
