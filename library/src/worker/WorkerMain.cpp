@@ -12,6 +12,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef SLD_WORKER_JUCE
+ #include "sd/Audio.h"
+#endif
 
 #ifdef _WIN32
  #ifndef NOMINMAX
@@ -205,6 +208,41 @@ void opPreflight (std::int64_t id, const mj::Value& req)
     sendResult (id, r);
 }
 
+#ifdef SLD_WORKER_JUCE
+// PcmId (DUDU-PCM-2) through the pinned core decoder, with the deny-write sentinel held for the whole decode.
+const char* statusCode (sd::SampleStatus s)
+{
+    switch (s)
+    {
+        case sd::SampleStatus::Ok: return "ok"; case sd::SampleStatus::Missing: return "missing"; case sd::SampleStatus::Changed: return "changed";
+        case sd::SampleStatus::Unreadable: return "unreadable"; case sd::SampleStatus::Truncated: return "truncated"; case sd::SampleStatus::Empty: return "empty";
+        case sd::SampleStatus::NonFinite: return "nonfinite"; case sd::SampleStatus::Unsupported: return "unsupported"; case sd::SampleStatus::TooLarge: return "too_large";
+        case sd::SampleStatus::Damaged: return "damaged";
+    }
+    return "unknown";
+}
+
+void opFingerprint (std::int64_t id, const mj::Value& req)
+{
+    SourceFile f;
+    const auto& path = req.get ("path").s;
+    if (! f.open (path)) { sendError (id, f.error); return; }
+    const auto before = f.meta();
+    const auto d = sd::fingerprintFile (juce::File (juce::String::fromUTF8 (path.c_str())));
+    const auto after = f.meta();
+    mj::Value r = mj::Value::object();
+    r.set ("status", mj::Value::string (statusCode (d.status)));
+    r.set ("pcm_id", mj::Value::string (d.fp.digest)); r.set ("domain", mj::Value::string (d.fp.domain));
+    r.set ("layout", mj::Value::integer ((std::int64_t) d.fp.layout)); r.set ("nonfinite", mj::Value::integer ((std::int64_t) d.fp.nonFinite));
+    r.set ("content_hash", mj::Value::string (d.fileHash));
+    r.set ("frames", mj::Value::integer ((std::int64_t) d.frames)); r.set ("rate", mj::Value::real (d.rate)); r.set ("channels", mj::Value::integer (d.fileChannels));
+    r.set ("unverified", mj::Value::boolean (d.unverified));
+    r.set ("stable", mj::Value::boolean (sameMeta (before, after)));
+    r.set ("fs", metaJson (before));
+    sendResult (id, r);
+}
+#endif
+
 void opSelfcheck (std::int64_t id)
 {
     mj::Value r = mj::Value::object();
@@ -316,6 +354,9 @@ int loop()
         if (op == "selfcheck") opSelfcheck (id);
         else if (op == "hash" && gRole == "scan") opHash (id, req);
         else if (op == "preflight" && gRole == "scan") opPreflight (id, req);
+#ifdef SLD_WORKER_JUCE
+        else if (op == "fingerprint" && gRole == "scan") opFingerprint (id, req);
+#endif
         else if (op == "shutdown") return 0;
 #ifdef SLD_WORKER_TEST_OPS
         else if (testOp (id, op, req)) {}

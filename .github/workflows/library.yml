@@ -9,6 +9,10 @@ permissions:
 concurrency: { group: "library-${{ github.ref }}", cancel-in-progress: true }
 env:
   TRIAL_PIN: "b68acfd858e9598f12b2b286601069afef00f53d"
+  BINARIES_PIN: "5641d13bc287646a28a7e5fcb9c8110831fb63c1"
+  TEST_VST3_DLL_SHA256: "8691cff38985d8995936f36dac1a2abefc462c9a4dbcbb8afc682c5b87692ed4"
+  JUCE_VERSION: "9.0.6"
+  JUCE_COMMIT: "654bdbc7a9db0dae90849b44abe91f339e9f0768"
 
 jobs:
   isolation:
@@ -73,7 +77,7 @@ jobs:
       - name: Build (ASan+UBSan) and test
         run: |
           set -e
-          cmake -S library -B build -DCMAKE_BUILD_TYPE=Debug -DSLD_SANITIZE="address;undefined"
+          cmake -S library -B build -DCMAKE_BUILD_TYPE=Debug -DSLD_SANITIZE="address;undefined" -DSLD_WITH_JUCE=OFF
           cmake --build build -j4
           mkdir -p out
           ./build/sld_tests --results out/sld_tests-linux.jsonl | tee out/sld_tests-linux.txt
@@ -86,29 +90,81 @@ jobs:
         if: always()
         with: { name: results-linux, path: out }
 
+  linux-juce:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/cache@v4
+        id: juce
+        with: { path: JUCE, key: "juce-linux-${{ env.JUCE_COMMIT }}" }
+      - if: steps.juce.outputs.cache-hit != 'true'
+        run: git clone --depth 1 --branch $JUCE_VERSION https://github.com/juce-framework/JUCE.git JUCE
+      - run: test "$(git -C JUCE rev-parse HEAD)" = "$JUCE_COMMIT"
+      - run: sudo apt-get update -q && sudo apt-get install -yq ninja-build libasound2-dev libfreetype-dev libfontconfig1-dev
+      - name: Build (Release, JUCE + pinned core) and test
+        run: |
+          set -e
+          cmake -G Ninja -S library -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+          mkdir -p out
+          T=$(find build -name sld_tests -type f | head -1); J=$(find build -name sld_juce_tests -type f | head -1)
+          $T --results out/sld_tests-linux-juce.jsonl | tee out/sld_tests-linux-juce.txt
+          $J --results out/sld_juce_tests-linux.jsonl | tee out/sld_juce_tests-linux.txt
+          P=$(find build -name SampleLibraryDudu -type f | head -1)
+          if nm -D --undefined-only "$P" | grep -E '\b(socket|connect|getaddrinfo|gethostbyname|sendto|recvfrom)\b' | tee out/network-symbols-linux-juce.txt; then
+            echo "::warning::network symbols imported by the JUCE product exe (Linux is CI-only)"; fi
+          { gcc --version | head -1; echo "JUCE $(git -C JUCE rev-parse HEAD)"; echo "commit $GITHUB_SHA"; } > out/TOOLCHAIN-linux-juce.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: results-linux-juce, path: out }
+
   windows:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
-      - name: Build (MSVC) and test
+      - uses: actions/cache@v4
+        id: juce
+        with: { path: JUCE, key: "juce-windows-${{ env.JUCE_COMMIT }}" }
+      - if: steps.juce.outputs.cache-hit != 'true'
+        shell: bash
+        run: git clone --depth 1 --branch $JUCE_VERSION https://github.com/juce-framework/JUCE.git JUCE
+      - shell: bash
+        run: test "$(git -C JUCE rev-parse HEAD)" = "$JUCE_COMMIT"
+      - name: Pinned test VST3 from trial-v0.2.3-binaries (read-only, hash-checked)
+        shell: bash
+        run: |
+          set -e
+          git fetch --no-tags --depth=1 origin "$BINARIES_PIN"
+          mkdir -p vst
+          git archive FETCH_HEAD "windows/SamplerDuduTest-v0.2.3-VST3-Windows-TESTONLY" | tar -x -C vst
+          B="vst/windows/SamplerDuduTest-v0.2.3-VST3-Windows-TESTONLY/Sampler Dudu Test.vst3"
+          echo "$TEST_VST3_DLL_SHA256  $B/Contents/x86_64-win/Sampler Dudu Test.vst3" | sha256sum -c -
+          echo "SLD_TEST_VST3=$(cygpath -w "$PWD/$B")" >> "$GITHUB_ENV"
+      - name: Build (MSVC, JUCE + pinned core) and test
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           cmake -S library -B build -G "Visual Studio 17 2022" -A x64
           cmake --build build --config Release -- /m
           New-Item -ItemType Directory -Force out | Out-Null
-          .\build\Release\sld_tests.exe --results out\sld_tests-windows.jsonl | Tee-Object out\sld_tests-windows.txt
-          if ($LASTEXITCODE -ne 0) { throw "tests failed" }
+          $T = (Get-ChildItem build -Recurse -Filter sld_tests.exe | Select-Object -First 1).FullName
+          $J = (Get-ChildItem build -Recurse -Filter sld_juce_tests.exe | Select-Object -First 1).FullName
+          & $T --results out\sld_tests-windows.jsonl | Tee-Object out\sld_tests-windows.txt
+          if ($LASTEXITCODE -ne 0) { throw "sld_tests failed" }
+          & $J --results out\sld_juce_tests-windows.jsonl | Tee-Object out\sld_juce_tests-windows.txt
+          if ($LASTEXITCODE -ne 0) { throw "sld_juce_tests failed" }
           # C-4: no network DLLs imported by the product exe
+          $P = (Get-ChildItem build -Recurse -Filter SampleLibraryDudu.exe | Select-Object -First 1).FullName
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
           $dumpbin = (Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1).FullName
-          $imports = & $dumpbin /nologo /imports build\Release\SampleLibraryDudu.exe
+          $imports = & $dumpbin /nologo /imports $P
           $imports | Out-File out\imports-windows.txt
           $net = $imports | Select-String -Pattern '(?i)^\s+(ws2_32|wsock32|mswsock|wininet|winhttp|urlmon|dnsapi|iphlpapi|webio)\.dll'
           if ($net) { $net; throw "network DLL imported by SampleLibraryDudu.exe" }
           "no network DLL imports" | Tee-Object out\network-imports-windows.txt
-          "runner $env:ImageOS $env:ImageVersion`ncommit $env:GITHUB_SHA" | Out-File out\TOOLCHAIN-windows.txt
+          "runner $env:ImageOS $env:ImageVersion`ncommit $env:GITHUB_SHA`nJUCE $env:JUCE_COMMIT`nVST3 $env:SLD_TEST_VST3" | Out-File out\TOOLCHAIN-windows.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: results-windows, path: out }

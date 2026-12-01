@@ -54,9 +54,57 @@ if(WIN32)
   target_link_libraries(sld_safety PUBLIC advapi32)
 endif()
 
-# The product exe (console stub until the JUCE shell lands). Workers are this exe with --worker <role>.
-add_executable(SampleLibraryDudu app/Main.cpp src/worker/WorkerMain.cpp)
-target_link_libraries(SampleLibraryDudu PRIVATE sld_safety)
+if(SLD_WITH_JUCE)
+  if(NOT EXISTS "${JUCE_DIR}/CMakeLists.txt")
+    message(FATAL_ERROR "SLD_WITH_JUCE is ON but JUCE was not found at ${JUCE_DIR}")
+  endif()
+  add_subdirectory(${JUCE_DIR} juce)
+  # The pinned Sampler Dudu core, compiled read-only from ../core (Sha256 is already in sld_safety).
+  add_library(sld_core INTERFACE)
+  target_include_directories(sld_core INTERFACE ${SLD_REPO_ROOT}/core/include)
+  set(SLD_CORE_SRC Md5 Kit Audio Interp Engine Dsp Presets Render SrcAvx)
+  foreach(f ${SLD_CORE_SRC})
+    target_sources(sld_core INTERFACE ${SLD_REPO_ROOT}/core/src/${f}.cpp)
+  endforeach()
+  if(MSVC)
+    set(SLD_AVX_FLAG /arch:AVX)
+  else()
+    set(SLD_AVX_FLAG -mavx)
+  endif()
+  set_source_files_properties(${SLD_REPO_ROOT}/core/src/SrcAvx.cpp PROPERTIES COMPILE_OPTIONS "${SLD_AVX_FLAG}")
+  target_compile_definitions(sld_core INTERFACE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_DISPLAY_SPLASH_SCREEN=0
+    JUCE_VST3_CAN_REPLACE_VST2=0 SD_VERSION_STRING="0.2.3" JUCE_STANDALONE_APPLICATION=1)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(sld_core INTERFACE -ffp-contract=off)
+  endif()
+  target_link_libraries(sld_core INTERFACE juce::juce_audio_formats juce::juce_audio_basics juce::juce_core)
+
+  # The product exe. Workers are this exe with --worker <role>; the JUCE build adds the "fingerprint" op (PcmId).
+  juce_add_console_app(SampleLibraryDudu PRODUCT_NAME "SampleLibraryDudu")
+  target_sources(SampleLibraryDudu PRIVATE app/Main.cpp src/worker/WorkerMain.cpp)
+  target_compile_definitions(SampleLibraryDudu PRIVATE SLD_WORKER_JUCE=1)
+  target_link_libraries(SampleLibraryDudu PRIVATE sld_safety sld_core juce::juce_recommended_config_flags)
+
+  # JUCE-side tests: assets, validator, exports, T-ASSET-1; interop T-L04a/b with the pinned VST3 binary (Windows).
+  juce_add_console_app(sld_juce_tests PRODUCT_NAME "sld_juce_tests")
+  target_sources(sld_juce_tests PRIVATE tests/TMain.cpp tests/juce/JuceUtil.cpp tests/juce/test_export.cpp tests/juce/test_interop.cpp
+    src/kit/Export.cpp)
+  target_include_directories(sld_juce_tests PRIVATE tests tests/juce)
+  add_dependencies(sld_juce_tests SampleLibraryDudu)
+  target_compile_definitions(sld_juce_tests PRIVATE SLD_PRODUCT_EXE="$<TARGET_FILE:SampleLibraryDudu>")
+  target_link_libraries(sld_juce_tests PRIVATE sld_safety sld_core juce::juce_recommended_config_flags)
+  if(WIN32)
+    target_compile_definitions(sld_juce_tests PRIVATE SLD_VST3_HOST=1 JUCE_PLUGINHOST_VST3=1 JUCE_PLUGINHOST_AU=0 JUCE_PLUGINHOST_LADSPA=0
+      JUCE_PLUGINHOST_LV2=0 JUCE_USE_CURL=0)
+    target_link_libraries(sld_juce_tests PRIVATE juce::juce_audio_processors juce::juce_events juce::juce_gui_basics)
+  else()
+    target_compile_definitions(sld_juce_tests PRIVATE SLD_VST3_HOST=0)
+  endif()
+else()
+  # JUCE-free product exe (sanitizer CI): no fingerprint op.
+  add_executable(SampleLibraryDudu app/Main.cpp src/worker/WorkerMain.cpp)
+  target_link_libraries(SampleLibraryDudu PRIVATE sld_safety)
+endif()
 # Test worker: the same worker code plus adversarial ops; never shipped.
 add_executable(sld_testworker tests/TestWorkerMain.cpp src/worker/WorkerMain.cpp)
 target_compile_definitions(sld_testworker PRIVATE SLD_WORKER_TEST_OPS=1)

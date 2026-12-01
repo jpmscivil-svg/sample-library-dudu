@@ -1,0 +1,337 @@
+// WP5: assets root, validator, exports and T-ASSET-1 on synthetic sources (N01 §6; G0-ter correction: T-ASSET-1
+// deletes the app folder, the data root, all caches AND the external assets root for self-contained exports).
+#include "T.h"
+#include "JuceUtil.h"
+#include "kit/Export.h"
+#include "sd/Presets.h"
+#include "sd/Render.h"
+#include "sd/Sha256.h"
+#include <filesystem>
+#include <fstream>
+
+namespace fsys = std::filesystem;
+using namespace sld;
+
+namespace
+{
+juce::File jf (const fsys::path& p) { return juce::File (juce::String (p.u8string().c_str())); }
+std::string s8 (const fsys::path& p) { const auto u = p.u8string(); return std::string (u.begin(), u.end()); }
+
+std::string treeDigest (const fsys::path& root)
+{
+    std::string s;
+    std::vector<fsys::path> files;
+    for (auto& e : fsys::recursive_directory_iterator (root)) files.push_back (e.path());
+    std::sort (files.begin(), files.end());
+    for (auto& p : files)
+    {
+        s += s8 (fsys::relative (p, root)) + "|";
+        if (fsys::is_regular_file (p)) s += sd::fileSha256 (jf (p)).toStdString();
+        s += "\n";
+    }
+    return s;
+}
+
+struct World
+{
+    fsys::path base, app, src, data, assets, exp1, exp2, vstCache;
+    fs::RootRegistry reg;
+    std::unique_ptr<fs::SafeWriter> w;
+    std::unique_ptr<worker::WorkerPool> pool;
+    explicit World (const std::string& tag)
+    {
+        base = sldt::tempDir (tag);
+        app = base / "App"; src = base / "Samples"; data = base / "AppData"; assets = base / "Documents" / "Sample Library Dudu Assets";
+        exp1 = base / "Exports"; exp2 = base / "Moved"; vstCache = base / "VstCache";
+        for (auto& d : { app, src, data, assets, exp1, exp2, vstCache }) fsys::create_directories (d);
+        // the "app folder": the product exe runs from here and is deleted later
+        const fsys::path exe (SLD_PRODUCT_EXE);
+        fsys::copy_file (exe, app / exe.filename());
+        CHECK (reg.add ("src", s8 (src), fs::RootKind::Source).ok);
+        CHECK (reg.add ("data", s8 (data), fs::RootKind::Data).ok);
+        CHECK (reg.add ("assets", s8 (assets), fs::RootKind::Assets).ok);
+        CHECK (reg.add ("exp1", s8 (exp1), fs::RootKind::Export).ok);
+        CHECK (reg.add ("exp2", s8 (exp2), fs::RootKind::Export).ok);
+        w = std::make_unique<fs::SafeWriter> (reg);
+        pool = std::make_unique<worker::WorkerPool> (s8 (app / exe.filename()), s8 (data / "scratch"));
+    }
+};
+
+// fills fileHash + pcmDigest of every layer from a scan worker (the UI process never decodes)
+bool identifyKit (World& W, sd::Kit& k)
+{
+    for (auto& pad : k.pads)
+        if (pad.used)
+            for (auto& l : pad.layers)
+            {
+                const auto id = kit::identify (*W.pool, l.sample.absPath.toStdString(), true);
+                if (! id.ok) { sldt::note ("identify_failed", l.sample.absPath.toStdString() + " " + id.error); return false; }
+                l.sample.fileHash = id.contentHash; l.sample.pcmDigest = id.pcmId;
+            }
+    return true;
+}
+
+sldj::RenderSpec spec (int pads)
+{
+    sldj::RenderSpec s; s.rate = 48000; s.block = 256; s.frames = 48000;
+    for (int p = 0; p < pads; ++p) { s.events.push_back ({ 37 + 911 * p, 36 + p, 100 - 3 * p }); s.events.push_back ({ 24000 + 333 * p, 36 + p, 60 + p }); }
+    return s;
+}
+
+struct Built { sd::Kit kit; int ordinary = 0, rendered = 0, monolithDerived = 0; };
+
+// ordinary sources (WAV 16/24/float, AIFF, FLAC), a rendered asset and a monolith-derived (materialised) asset
+Built buildKit (World& W)
+{
+    Built b;
+    const double r = 48000;
+    sldj::writeAudio (jf (W.src / "Kicks" / "kick.wav"), { sldj::noise (9000, 1, 0.8f, 0.08, r) }, r, 24);
+    sldj::writeAudio (jf (W.src / "Snares" / "snare.wav"), { sldj::noise (12000, 2), sldj::noise (12000, 3) }, 44100, 16);
+    sldj::writeAudio (jf (W.src / "Hats" / "hat.aif"), { sldj::noise (4000, 4, 0.4f, 0.03, r) }, r, 24, "aiff");
+    sldj::writeAudio (jf (W.src / "Tones" / "tone.flac"), { sldj::sine (20000, 220.0, 96000), sldj::sine (20000, 330.0, 96000) }, 96000, 16, "flac");
+    sldj::writeAudio (jf (W.src / "Fx" / "float.wav"), { sldj::noise (7000, 5, 0.3f, 0.2, r) }, r, 32);
+    sd::Kit k = sd::Kit::makeDefault(); k.name = "Asset Test Kit";
+    for (auto& p : k.pads) { p.used = false; p.layers.clear(); }
+    auto pad = [&] (int i, const fsys::path& f, int out)
+    {
+        auto& p = k.pads[(size_t) i]; p.used = true; p.name = "P" + juce::String (i + 1); p.notes = { { 36 + i, 0 } }; p.output = out;
+        sd::Layer l; l.sample.absPath = jf (f).getFullPathName(); p.layers = { l };
+    };
+    pad (0, W.src / "Kicks" / "kick.wav", 0); pad (1, W.src / "Snares" / "snare.wav", 1); pad (2, W.src / "Hats" / "hat.aif", 2);
+    pad (3, W.src / "Tones" / "tone.flac", 3); pad (4, W.src / "Fx" / "float.wav", 0);
+    k.pads[1].filter = { sd::FilterType::LowPass, 3000.0, 0.25 }; k.pads[3].tuneSemis = -5; k.pads[4].levelDb = -6.0;
+    b.ordinary = 5;
+    CHECK (identifyKit (W, k));
+
+    // rendered asset: pad 1 rendered by the core engine, stored in the assets root
+    {
+        std::vector<std::vector<std::shared_ptr<const sd::SampleData>>> smp ((size_t) sd::kMaxPads);
+        smp[0].push_back (sd::decodeSample (juce::File (k.pads[0].layers[0].sample.absPath)).data);
+        std::vector<float> L, R; sd::RenderPadOptions o; o.sampleRate = r;
+        CHECK (sd::renderPad (k, 0, smp, o, L, R).ok);
+        kit::AssetStore as (W.reg, *W.w, "assets"); kit::AssetRef ar;
+        CHECK (as.put (sldj::wavBytes (L, R, r, 24), "rendered", ".wav", ar).ok);
+        kit::AssetRef again; CHECK (as.put (sldj::wavBytes (L, R, r, 24), "rendered", ".wav", again).ok); CHECK (again.reused);
+        auto& p = k.pads[5]; p.used = true; p.name = "Rendered"; p.notes = { { 41, 0 } }; p.output = 4;
+        sd::Layer l; l.sample.absPath = juce::String::fromUTF8 (ar.absPath.c_str()); p.layers = { l };
+        b.rendered = 1;
+    }
+    // monolith-derived: a portable kit found in the sources is opened into the data-root cache (temporary) and its
+    // sample is MATERIALISED into the durable assets root (the cache copy is never referenced)
+    {
+        sldj::writeAudio (jf (W.base / "setup" / "boom.wav"), { sldj::noise (15000, 9, 0.7f, 0.3, r) }, r, 24);
+        sd::Kit mk = sd::Kit::makeDefault(); mk.name = "Found";
+        for (auto& p : mk.pads) { p.used = false; p.layers.clear(); }
+        mk.pads[0].used = true; sd::Layer l; l.sample.absPath = jf (W.base / "setup" / "boom.wav").getFullPathName(); mk.pads[0].layers = { l };
+        juce::String err; CHECK (sd::writeMonolith (mk, jf (W.src / "Found.dudukitz"), err));
+        fsys::create_directories (W.data / "cache" / "monolith");
+        sd::Kit opened; sd::LoadReport lr;
+        CHECK (sd::openMonolith (jf (W.src / "Found.dudukitz"), jf (W.data / "cache" / "monolith"), opened, lr));
+        const auto extracted = opened.pads[0].layers[0].sample;
+        const auto id = kit::identify (*W.pool, extracted.absPath.toStdString(), true);
+        CHECK (id.ok);
+        kit::AssetStore as (W.reg, *W.w, "assets"); kit::AssetRef ar;
+        CHECK (as.putFile (extracted.absPath.toStdString(), id.contentHash, "materialised", ".wav", ar).ok);
+        auto& p = k.pads[6]; p.used = true; p.name = "From archive"; p.notes = { { 42, 0 } }; p.output = 16;
+        sd::Layer ml; ml.sample.absPath = juce::String::fromUTF8 (ar.absPath.c_str());
+        ml.sample.originArchive = jf (W.src / "Found.dudukitz").getFullPathName(); ml.sample.originEntry = extracted.originEntry;
+        p.layers = { ml };
+        b.monolithDerived = 1;
+    }
+    CHECK (identifyKit (W, k));
+    b.kit = k;
+    return b;
+}
+
+void deleteVolatile (World& W, bool alsoAssets)
+{
+    W.pool.reset();                                     // no worker survives (they ran from the app folder)
+    fsys::remove_all (W.app);                           // the app folder
+    fsys::remove_all (W.data);                          // the data root: stores, caches, scratch
+    if (alsoAssets) fsys::remove_all (W.assets);        // the external assets root
+}
+
+struct Ref { sldj::Outputs core, vst; };
+Ref renderRef (const sd::Kit& k)
+{
+    Ref r; std::string e;
+    CHECK (sldj::renderCore (k, spec (8), r.core, e)); if (! e.empty()) sldt::note ("ref_core_error", e);
+#if SLD_VST3_HOST
+    CHECK (sldj::renderVst (k, spec (8), r.vst, e)); if (! e.empty()) sldt::note ("ref_vst_error", e);
+#endif
+    return r;
+}
+
+void expectSame (const Ref& ref, const sd::Kit& after, const std::string& label)
+{
+    std::string e; sldj::Outputs b;
+    CHECK (sldj::renderCore (after, spec (8), b, e));
+    if (! e.empty()) { sldt::note (label + "_error", e); return; }
+    const auto c = sldj::compare (ref.core, b);
+    sldt::note (label + "_core_peak_err_db", std::to_string (c.peakDb));
+    CHECK (c.sameShape); CHECK (c.peakDb <= -120.0); CHECK (c.refPeakDb > -40.0);
+#if SLD_VST3_HOST
+    sldj::Outputs vb;
+    CHECK (sldj::renderVst (after, spec (8), vb, e));
+    if (! e.empty()) { sldt::note (label + "_vst_error", e); return; }
+    const auto v = sldj::compare (ref.vst, vb);
+    sldt::note (label + "_vst_peak_err_db", std::to_string (v.peakDb));
+    CHECK (v.sameShape); CHECK (v.peakDb <= -120.0); CHECK (v.refPeakDb > -40.0);
+#endif
+}
+} // namespace
+
+TEST (Export, ValidatorRules)
+{
+    World W ("x-validator");
+    auto B = buildKit (W);
+    kit::Validator v (W.reg, *W.pool);
+    auto ok = v.validateKit (B.kit);
+    CHECK (ok.ok); CHECK_EQ (ok.checked, 7);
+    for (auto& i : ok.issues) sldt::note ("unexpected", i.where + " " + i.code + " " + i.detail);
+    // a sample in the data-root cache, in a temp folder outside every root, missing, changed, or with the wrong PcmId
+    auto bad = B.kit;
+    sldj::writeAudio (jf (W.data / "cache" / "c.wav"), { sldj::noise (100, 7) }, 48000, 16);
+    sldj::writeAudio (jf (W.base / "Temp" / "t.wav"), { sldj::noise (100, 8) }, 48000, 16);
+    bad.pads[0].layers[0].sample.absPath = jf (W.data / "cache" / "c.wav").getFullPathName();
+    bad.pads[1].layers[0].sample.absPath = jf (W.base / "Temp" / "t.wav").getFullPathName();
+    bad.pads[2].layers[0].sample.absPath = jf (W.src / "nope.wav").getFullPathName();
+    bad.pads[3].layers[0].sample.fileHash = juce::String::repeatedString ("0", 64);
+    bad.pads[4].layers[0].sample.pcmDigest = bad.pads[0].layers[0].sample.pcmDigest;   // claims another sample's audio
+    bad.pads[5].layers[0].sample.fileHash = {};
+    auto r = v.validateKit (bad);
+    CHECK (! r.ok);
+    std::map<std::string, std::string> codes; for (auto& i : r.issues) codes[i.where] = i.code;
+    CHECK_EQ (codes["pad 1 layer 1"], std::string ("inside_data_root"));
+    CHECK_EQ (codes["pad 2 layer 1"], std::string ("outside_library_roots"));
+    CHECK_EQ (codes["pad 3 layer 1"], std::string ("missing"));
+    CHECK_EQ (codes["pad 4 layer 1"], std::string ("content_hash_mismatch"));
+    CHECK_EQ (codes["pad 5 layer 1"], std::string ("pcm_id_mismatch"));
+    CHECK_EQ (codes["pad 6 layer 1"], std::string ("no_recorded_hash"));
+    // a link into a source root is refused (never followed)
+    std::error_code ec; fsys::create_symlink (W.src / "Kicks" / "kick.wav", W.base / "Temp" / "link.wav", ec);
+    if (! ec)
+    {
+        auto l = B.kit; l.pads[0].layers[0].sample.absPath = jf (W.base / "Temp" / "link.wav").getFullPathName();
+        auto lr = v.validateKit (l); CHECK (! lr.ok); CHECK_EQ (lr.issues[0].code, std::string ("reparse_point"));
+    }
+    // a referenced export is refused when validation fails, and nothing is written
+    kit::Exporter x (W.reg, *W.w, *W.pool, "data");
+    auto er = x.referencedKit (bad, "exp1", "bad/Bad.dudukit");
+    CHECK (! er.ok); CHECK (! fsys::exists (W.exp1 / "bad" / "Bad.dudukit"));
+}
+
+TEST (Export, AssetStoreNeverReplaces)
+{
+    World W ("x-assets");
+    kit::AssetStore as (W.reg, *W.w, "assets");
+    const std::vector<std::uint8_t> a { 1, 2, 3 }, b { 4, 5, 6 };
+    kit::AssetRef ra, rb;
+    CHECK (as.put (a, "rendered", ".bin", ra).ok); CHECK (! ra.reused);
+    // plant different bytes at b's content address: the store must refuse, not overwrite
+    const auto hb = fs::sha256Hex (b);
+    fsys::create_directories (W.assets / "rendered" / hb.substr (0, 2));
+    std::ofstream (W.assets / "rendered" / hb.substr (0, 2) / (hb + ".bin"), std::ios::binary) << "tampered";
+    const auto st = as.put (b, "rendered", ".bin", rb);
+    CHECK (! st.ok); CHECK_EQ (st.error, std::string ("asset_collision"));
+    std::ifstream f (W.assets / "rendered" / hb.substr (0, 2) / (hb + ".bin")); std::string got; f >> got; CHECK_EQ (got, std::string ("tampered"));
+    // the assets root cannot be the data root or inside it
+    fs::RootRegistry r2; CHECK (r2.add ("data", s8 (W.data), fs::RootKind::Data).ok);
+    fs::SafeWriter w2 (r2); kit::AssetStore wrong (r2, w2, "data");
+    CHECK_EQ (wrong.put (a, "rendered", ".bin", ra).error, std::string ("not_an_assets_root"));
+}
+
+TEST (Export, TAsset1_ReferencedKit)
+{
+    World W ("x-ref");
+    auto B = buildKit (W);
+    const auto srcBefore = treeDigest (W.src);
+    kit::Exporter x (W.reg, *W.w, *W.pool, "data");
+    auto r = x.referencedKit (B.kit, "exp1", "Referenced/Asset Test Kit.dudukit");
+    for (auto& i : r.issues) sldt::note ("issue", i.where + " " + i.code + " " + i.detail);
+    CHECK (r.ok); CHECK_EQ (r.dependsOn, 7); CHECK (! r.selfContained);
+    const auto ref = renderRef (B.kit);
+    CHECK (! x.referencedKit (B.kit, "exp1", "Referenced/Asset Test Kit.dudukit").ok);       // never overwrites
+    deleteVolatile (W, false);                                                                // assets root is durable
+    sd::LoadReport lr; auto k2 = sd::kitFromJson (jf (r.mainAbs).loadFileAsString(), lr);
+    std::string err; CHECK (sldj::resolveAll (k2, jf (r.mainAbs).getParentDirectory(), err)); sldt::note ("resolve", err);
+    expectSame (ref, k2, "referenced");
+    CHECK_EQ (treeDigest (W.src), srcBefore);
+    // without the assets root the referenced export fails VALIDATION (it does not silently play something else)
+    fsys::remove_all (W.assets);
+    auto k3 = sd::kitFromJson (jf (r.mainAbs).loadFileAsString(), lr);
+    std::string err3; CHECK (! sldj::resolveAll (k3, jf (r.mainAbs).getParentDirectory(), err3));
+    fs::RootRegistry reg2; CHECK (reg2.add ("src", s8 (W.src), fs::RootKind::Source).ok);
+    fsys::create_directories (W.base / "AppData2");
+    CHECK (reg2.add ("data", s8 (W.base / "AppData2"), fs::RootKind::Data).ok);
+    const fsys::path exe (SLD_PRODUCT_EXE);
+    worker::WorkerPool pool2 (exe.string(), "");
+    kit::Validator v2 (reg2, pool2);
+    auto vr = v2.validateKit (k3);
+    CHECK (! vr.ok);
+    int missing = 0; for (auto& i : vr.issues) missing += i.code == "missing";
+    CHECK_EQ (missing, 2);                                                                    // the rendered + materialised assets
+}
+
+TEST (Export, TAsset1_CollectedFolderIsSelfContained)
+{
+    World W ("x-collected");
+    auto B = buildKit (W);
+    kit::Exporter x (W.reg, *W.w, *W.pool, "data");
+    auto r = x.collected (B.kit, "exp1", "Asset Test Kit");
+    for (auto& i : r.issues) sldt::note ("issue", i.where + " " + i.code + " " + i.detail);
+    CHECK (r.ok); CHECK_EQ (r.copied, 7); CHECK (r.selfContained);
+    const auto ref = renderRef (B.kit);
+    CHECK (! x.collected (B.kit, "exp1", "Asset Test Kit").ok);                              // never overwrites
+    deleteVolatile (W, true);                                                                 // app + data + caches + assets
+    fsys::rename (W.exp1 / "Asset Test Kit", W.exp2 / "Moved Kit");                           // and the export moves
+    const auto moved = W.exp2 / "Moved Kit" / "Asset Test Kit.dudukit";
+    sd::LoadReport lr; auto k2 = sd::kitFromJson (jf (moved).loadFileAsString(), lr);
+    std::string err; CHECK (sldj::resolveAll (k2, jf (moved).getParentDirectory(), err)); sldt::note ("resolve", err);
+    for (auto& p : k2.pads) for (auto& l : p.layers) CHECK (l.sample.absPath.startsWith (jf (W.exp2).getFullPathName()));
+    expectSame (ref, k2, "collected");
+}
+
+TEST (Export, TAsset1_PortableArchiveIsSelfContained)
+{
+    World W ("x-dudukitz");
+    auto B = buildKit (W);
+    const auto ref = renderRef (B.kit);
+    kit::Exporter x (W.reg, *W.w, *W.pool, "data");
+    auto r = x.monolith (B.kit, "exp1", "Asset Test Kit.dudukitz");
+    for (auto& i : r.issues) sldt::note ("issue", i.where + " " + i.code + " " + i.detail);
+    CHECK (r.ok);
+    CHECK (! fsys::exists (W.data / "scratch" / "export") || fsys::is_empty (W.data / "scratch" / "export"));
+    deleteVolatile (W, true);
+    fsys::remove_all (W.src);                                                                  // even the original sources
+    fsys::rename (W.exp1 / "Asset Test Kit.dudukitz", W.exp2 / "Renamed.dudukitz");
+    sd::Kit k2; sd::LoadReport lr;
+    CHECK (sd::openMonolith (jf (W.exp2 / "Renamed.dudukitz"), jf (W.vstCache), k2, lr));
+    expectSame (ref, k2, "dudukitz");
+}
+
+TEST (Export, TAsset1_ReferencedPadPreset)
+{
+    World W ("x-pad");
+    auto B = buildKit (W);
+    sd::Pad pad = B.kit.pads[5];                                                               // rendered asset
+    pad.layers.push_back (B.kit.pads[1].layers[0]);                                           // + an ordinary source
+    pad.layers[0].velHi = 80; pad.layers[1].velLo = 81;
+    pad.output = 3;
+    kit::Exporter x (W.reg, *W.w, *W.pool, "data");
+    auto r = x.referencedPad (pad, true, "exp1", "Pads/Rendered.dudupad");
+    for (auto& i : r.issues) sldt::note ("issue", i.where + " " + i.code + " " + i.detail);
+    CHECK (r.ok); CHECK_EQ (r.dependsOn, 2);
+    sd::Kit before = sd::Kit::makeDefault(); for (auto& p : before.pads) { p.used = false; p.layers.clear(); }
+    before.pads[0] = pad; before.pads[0].notes = { { 36, 0 } };
+    const auto ref = renderRef (before);
+    deleteVolatile (W, false);
+    sd::PadPreset pp; sd::LoadReport lr;
+    CHECK (sd::loadPadPreset (jf (W.exp1 / "Pads" / "Rendered.dudupad"), pp, lr));
+    sd::Kit after = sd::Kit::makeDefault(); for (auto& p : after.pads) { p.used = false; p.layers.clear(); }
+    after.pads[0].notes = { { 36, 0 } };
+    sd::applyPadPreset (after, 0, pp, true);
+    after.pads[0].used = true;
+    std::string err; CHECK (sldj::resolveAll (after, jf (W.exp1 / "Pads"), err)); sldt::note ("resolve", err);
+    expectSame (ref, after, "dudupad");
+}
