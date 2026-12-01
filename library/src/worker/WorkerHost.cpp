@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <future>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -260,7 +262,21 @@ bool Worker::post (mj::Value request, std::int64_t& id)
     const auto text = mj::write (request);
     if (text.size() > (1u << 20)) return false;                  // requests stay far below the pipe buffer
     busy_ = true;
-    if (! writeFrame (toChild_, text)) { busy_ = false; return false; }
+    // N09 SLD-G1a-006: the send is bounded too. A worker that stops reading would block a plain pipe write forever
+    // once the pipe buffer is full; the write runs on a helper thread and, past the deadline, the worker is killed,
+    // which breaks the pipe and releases the writer (SIGPIPE is ignored; the write fails with EPIPE / ERROR_NO_DATA).
+    std::packaged_task<bool()> task ([h = toChild_, t = std::move (text)] { return writeFrame (h, t); });
+    auto done = task.get_future();
+    std::thread sender (std::move (task));
+    if (done.wait_for (std::chrono::milliseconds (lim_.sendTimeoutMs)) != std::future_status::ready)
+    {
+        kill();
+        sender.join();
+        busy_ = false; sendTimedOut_ = true;
+        return false;
+    }
+    sender.join();
+    if (! done.get()) { busy_ = false; return false; }
     return true;
 }
 
@@ -270,8 +286,8 @@ CallResult Worker::call (mj::Value request, int totalTimeoutMs)
     if (! post (std::move (request), id))
     {
         CallResult r;
-        r.kind = busy_ ? CallResult::Unavailable : alive() ? CallResult::Protocol : CallResult::Crashed;
-        r.detail = busy_ ? "busy" : "send_failed";
+        r.kind = busy_ ? CallResult::Unavailable : sendTimedOut_ ? CallResult::Timeout : alive() ? CallResult::Protocol : CallResult::Crashed;
+        r.detail = busy_ ? "busy" : sendTimedOut_ ? "send_timeout" : "send_failed";
         return r;
     }
     return wait (id, totalTimeoutMs);

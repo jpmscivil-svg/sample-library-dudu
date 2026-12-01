@@ -215,7 +215,9 @@ fs::Producer beneathProducer (const fs::RootRegistry& reg, const std::string& pa
     mj::Value ref = mj::Value::object(); std::string e;
     if (! worker::sourceRef (reg, path, ref, e)) return [err, e] (std::uint8_t*, size_t) -> long long { if (err) *err = e; return -1; };
     const auto& rid = ref.get ("root_id");
-    auto h = std::make_shared<fs::ReadHandle> (fs::openReadBeneath (ref.get ("root").s, { (std::uint64_t) rid.get ("volume").i, (std::uint64_t) rid.get ("id_hi").i, (std::uint64_t) rid.get ("id_lo").i }, ref.get ("rel").s));
+    // the deny-write handle is closed when the last copy of the producer goes away (RAII; never leaked)
+    auto h = std::shared_ptr<fs::ReadHandle> (new fs::ReadHandle (fs::openReadBeneath (ref.get ("root").s, { (std::uint64_t) rid.get ("volume").i, (std::uint64_t) rid.get ("id_hi").i, (std::uint64_t) rid.get ("id_lo").i }, ref.get ("rel").s)),
+                                              [] (fs::ReadHandle* p) { if (p->status.ok) fs::closeReadHandle (*p); delete p; });
     auto off = std::make_shared<std::uint64_t> (0);
     return [h, off, err] (std::uint8_t* buf, size_t cap) -> long long
     {

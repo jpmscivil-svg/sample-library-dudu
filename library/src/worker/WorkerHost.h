@@ -23,6 +23,7 @@ struct WorkerLimits
     int stallMs = 30000;      // fingerprint/hash watchdog: no progress for this long -> kill
     std::size_t maxQueuedBytes = 32u << 20;   // N09 SLD-G1a-006: unread frames held by the host, all together
     std::uint64_t maxStaleFrames = 10000;     // frames for other request ids during one call
+    int sendTimeoutMs = 5000;                 // a request not fully delivered by then -> the worker is killed
 };
 
 struct CallResult
@@ -78,6 +79,7 @@ private:
     std::size_t queuedBytes_ = 0;
     ReadStatus readerStatus_ = ReadStatus::Ok;
     bool busy_ = false;
+    bool sendTimedOut_ = false;
     int reapedCode_ = 0; bool reaped_ = false, reapedSignalled_ = false;
 };
 

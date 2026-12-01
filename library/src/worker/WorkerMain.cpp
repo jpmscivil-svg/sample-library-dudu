@@ -536,6 +536,7 @@ bool testOp (std::int64_t id, const std::string& op, const mj::Value& req)
         (void) ! ::write (gOut, hdr, 4); (void) ! ::write (gOut, "{\"id\"", 6);
 #endif
         std::_Exit (0); }
+    if (op == "test_stop_reading") { sendResult (id, mj::Value::integer (1)); std::this_thread::sleep_for (std::chrono::seconds (60)); return true; }   // replies, then never reads again
     if (op == "test_slow_ok") { std::this_thread::sleep_for (std::chrono::milliseconds (req.get ("ms").i)); sendResult (id, mj::Value::integer (1)); return true; }
     if (op == "test_trywrite")
     {

@@ -408,12 +408,12 @@ TEST (Export, N09_011_NoPartialExportOnAnyFailure)
     x.testHook = [&] (const std::string& stage, const std::string& abs)
     {
         if (stage != "staged") return;
-        for (auto& e : fsys::recursive_directory_iterator (fsys::path (abs))) if (e.path().extension() == ".aif") { std::ofstream (e.path(), std::ios::app) << "corrupt"; break; }
+        for (auto& e : fsys::recursive_directory_iterator (fsys::path (abs))) if (e.path().extension() == ".aif") { std::ofstream o (e.path(), std::ios::app); o << "corrupt"; o.close(); CHECK (o.good()); break; }
     };
     { auto r = x.collected (B.kit, "exp1", "Damaged"); CHECK (! r.ok); for (auto& i : r.issues) sldt::note ("collected_issue", i.where + " " + i.code); }
     CHECK_EQ (visibleEntries (W.exp1), (size_t) 0);
     // a source changes between validation and the core archive writer: the writer refuses, nothing is published
-    x.testHook = [&] (const std::string& stage, const std::string&) { if (stage == "validated") { std::ofstream (W.src / "Hats" / "hat.aif", std::ios::app) << "late"; } };
+    x.testHook = [&] (const std::string& stage, const std::string&) { if (stage == "validated") { std::ofstream o (W.src / "Hats" / "hat.aif", std::ios::app); o << "late"; o.close(); CHECK (o.good()); } };
     { auto r = x.monolith (B.kit, "exp1", "Late.dudukitz"); CHECK (! r.ok); for (auto& i : r.issues) sldt::note ("monolith_issue", i.where + " " + i.code); }
     CHECK_EQ (visibleEntries (W.exp1), (size_t) 0);
     // collisions: an existing destination is never replaced and nothing else is left behind

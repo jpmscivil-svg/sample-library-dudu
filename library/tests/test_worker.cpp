@@ -335,6 +335,38 @@ TEST (Worker, N09_006_OneCallerPerWorker)
     CHECK (! fsys::exists (fsys::path (scratch)));
 }
 
+TEST (Worker, N09_006_BlockedPeerAndExitDuringSendAreBounded)
+{
+    Env e ("w-send");
+    fs::SafeWriter sw (e.reg);
+    WorkerLimits lim; lim.sendTimeoutMs = 300;
+    WorkerPool pool (kTestWorker, &sw, "data", lim);
+    std::string err;
+    // a worker that answers and then never reads again: a request larger than the pipe buffer cannot be delivered
+    Worker* w = pool.get ("scan", err);
+    CHECK (w != nullptr); if (! w) return;
+    CHECK_EQ ((int) w->call (req ("test_stop_reading"), 5000).kind, (int) CallResult::Ok);
+    auto big = req ("selfcheck"); big.set ("pad", mj::Value::string (std::string (900000, 'p')));
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto r = w->call (big, 5000);
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds> (std::chrono::steady_clock::now() - t0).count();
+    sldt::note ("blocked_peer", std::string (kindName (r.kind)) + " " + r.detail + " after " + std::to_string (ms) + " ms");
+    CHECK_EQ ((int) r.kind, (int) CallResult::Timeout); CHECK_EQ (r.detail, std::string ("send_timeout"));
+    CHECK (ms < 3000);
+    CHECK (! w->alive());
+    pool.retire (w);
+    // a worker that exits while the host is sending: the send fails (no SIGPIPE, no hang) and is reported
+    Worker* w2 = pool.get ("scan", err);
+    CHECK (w2 != nullptr); if (! w2) return;
+    auto ex = req ("test_partial_then_exit");
+    std::int64_t id = 0; CHECK (w2->post (ex, id));
+    const auto r2 = w2->wait (id, 5000);
+    CHECK (r2.fatal());
+    const auto r3 = w2->call (big, 5000);
+    sldt::note ("exit_during_send", std::string (kindName (r3.kind)) + " " + r3.detail);
+    CHECK (r3.kind != CallResult::Ok);
+}
+
 // ---------------------------------------------------------------------------------------------------- N09 SLD-G1a-002
 TEST (Worker, N09_002_ScratchNeverFollowsALinkIntoASource)
 {
