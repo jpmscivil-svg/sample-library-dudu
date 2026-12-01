@@ -1,4 +1,6 @@
 #include "SafeWriter.h"
+#include <cstring>
+#include <memory>
 #include "sd/Sha256.h"
 #include <algorithm>
 #include <atomic>
@@ -28,6 +30,17 @@
 
 namespace sld::fs
 {
+Producer vectorProducer (const std::vector<std::uint8_t>& bytes)
+{
+    auto off = std::make_shared<size_t> (0);
+    return [&bytes, off] (std::uint8_t* buf, size_t cap) -> long long
+    {
+        const size_t n = std::min (cap, bytes.size() - *off);
+        if (n) std::memcpy (buf, bytes.data() + *off, n);
+        *off += n; return (long long) n;
+    };
+}
+
 const char* toString (RootKind k)
 {
     switch (k)
@@ -108,6 +121,14 @@ static std::string randomToken()
 // ================================================================ Windows implementation (handle-relative NT calls)
 namespace
 {
+std::string narrowW (const std::wstring& w)
+{
+    if (w.empty()) return {};
+    const int n = WideCharToMultiByte (CP_UTF8, 0, w.data(), (int) w.size(), nullptr, 0, nullptr, nullptr);
+    std::string out ((size_t) (n > 0 ? n : 0), '\0');
+    if (n > 0) WideCharToMultiByte (CP_UTF8, 0, w.data(), (int) w.size(), out.data(), n, nullptr, nullptr);
+    return out;
+}
 std::wstring widen (const std::string& s)
 {
     if (s.empty()) return {};
@@ -254,6 +275,36 @@ Status RootRegistry::add (const std::string& id, const std::string& path, RootKi
     return Status::good();
 }
 
+Located RootRegistry::locate (const std::string& filePath) const
+{
+    Located L;
+    HANDLE fh = CreateFileW (widen (filePath).c_str(), FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                             OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (fh == INVALID_HANDLE_VALUE) { L.status = Status::fail (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND ? "missing" : "open_failed", filePath); return L; }
+    Handle f (fh);
+    DWORD attrs = 0, links = 0;
+    if (! identityOf (f.h, L.identity, &attrs, &links)) { L.status = Status::fail ("identity_failed", filePath); return L; }
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) { L.status = Status::fail ("reparse_point", filePath); return L; }
+    if (attrs & FILE_ATTRIBUTE_DIRECTORY) { L.status = Status::fail ("not_regular", filePath); return L; }
+    L.links = links;
+    FILE_STANDARD_INFO si {}; if (GetFileInformationByHandleEx (f.h, FileStandardInfo, &si, sizeof si)) L.size = (std::uint64_t) si.EndOfFile.QuadPart;
+    wchar_t buf[32768];
+    DWORD n = GetFinalPathNameByHandleW (f.h, buf, 32768, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (n > 0 && n < 32768) L.finalPath = narrowW (std::wstring (buf, n));
+    n = GetFinalPathNameByHandleW (f.h, buf, 32768, FILE_NAME_NORMALIZED | VOLUME_NAME_GUID);
+    if (n == 0 || n >= 32768) { L.status = Status::fail ("final_path_failed", filePath); return L; }
+    std::wstring guidPath (buf, n);
+    const auto cut = guidPath.find_last_of (L'\\');
+    if (cut == std::wstring::npos) { L.status = Status::fail ("final_path_failed", filePath); return L; }
+    const auto chain = ancestorIdentities (narrowW (guidPath.substr (0, cut < 49 ? 49 : cut)));
+    for (const auto& id : chain)
+    {
+        for (const auto& r : roots_) if (r.identity == id) { if (! L.root) L.root = &r; L.chain.push_back (&r); }
+    }
+    L.status = Status::good();
+    return L;
+}
+
 Status RootRegistry::revalidate() const
 {
     RootRegistry fresh;
@@ -317,7 +368,7 @@ bool deleteByHandle (HANDLE file)
     return SetFileInformationByHandle (file, FileDispositionInfo, &di, sizeof di) != 0;
 }
 
-WriteResult writeImpl (const RootRegistry& reg, const std::string& rootId, const std::string& rel, const std::vector<std::uint8_t>& bytes,
+WriteResult writeImpl (const RootRegistry& reg, const std::string& rootId, const std::string& rel, const Producer& produce, const std::string& expectSha,
                        bool replace, const std::function<void (const std::string&)>& hook)
 {
     WriteResult r;
@@ -349,13 +400,23 @@ WriteResult writeImpl (const RootRegistry& reg, const std::string& rootId, const
     Handle tmp = openRel (parent.dir.h, tmpName, GENERIC_READ | GENERIC_WRITE | DELETE, kFILE_CREATE, kFILE_NON_DIRECTORY_FILE, 0, &st);
     if (! tmp.valid()) { r.status = Status::fail ("create_failed", "temp"); return r; }
     auto abortTmp = [&] (Status s) { deleteByHandle (tmp.h); r.status = std::move (s); return r; };
-    size_t off = 0;
-    while (off < bytes.size())
+    sd::Sha256 wh; std::uint64_t written = 0; std::vector<std::uint8_t> chunk (1 << 20);
+    for (;;)
     {
-        DWORD wrote = 0; const DWORD chunk = (DWORD) std::min<size_t> (bytes.size() - off, 1 << 20);
-        if (! WriteFile (tmp.h, bytes.data() + off, chunk, &wrote, nullptr) || wrote == 0) return abortTmp (Status::fail ("write_failed", "disk full or I/O error"));
-        off += wrote;
+        const long long n = produce (chunk.data(), chunk.size());
+        if (n < 0) return abortTmp (Status::fail ("source_read_failed"));
+        if (n == 0) break;
+        wh.update (chunk.data(), (size_t) n);
+        size_t off = 0;
+        while (off < (size_t) n)
+        {
+            DWORD wrote = 0;
+            if (! WriteFile (tmp.h, chunk.data() + off, (DWORD) ((size_t) n - off), &wrote, nullptr) || wrote == 0) return abortTmp (Status::fail ("write_failed", "disk full or I/O error"));
+            off += wrote;
+        }
+        written += (std::uint64_t) n;
     }
+    const std::string writtenSha = wh.finishHex();
     if (! FlushFileBuffers (tmp.h)) return abortTmp (Status::fail ("flush_failed"));
     // read back through the same handle and hash what is actually on disk
     {
@@ -368,7 +429,8 @@ WriteResult writeImpl (const RootRegistry& reg, const std::string& rootId, const
             h.update (buf.data(), got); total += got;
         }
         r.sha256Hex = h.finishHex(); r.bytes = total;
-        if (total != bytes.size() || r.sha256Hex != sha256Hex (bytes)) return abortTmp (Status::fail ("verify_failed"));
+        if (total != written || r.sha256Hex != writtenSha) return abortTmp (Status::fail ("verify_failed"));
+        if (! expectSha.empty() && writtenSha != expectSha) return abortTmp (Status::fail ("content_mismatch", "source bytes differ from the recorded hash"));
     }
     if (hook) hook ("before_publish");
     const LONG rs = renameRelative (tmp.h, parent.dir.h, parent.leaf, replace);
@@ -384,9 +446,11 @@ WriteResult writeImpl (const RootRegistry& reg, const std::string& rootId, const
 } // namespace
 
 WriteResult SafeWriter::createNew (const std::string& rootId, const std::string& rel, const std::vector<std::uint8_t>& bytes) const
-{ return writeImpl (reg_, rootId, rel, bytes, false, testHook); }
+{ return writeImpl (reg_, rootId, rel, vectorProducer (bytes), {}, false, testHook); }
+WriteResult SafeWriter::createNewStream (const std::string& rootId, const std::string& rel, const Producer& p, const std::string& expectSha) const
+{ return writeImpl (reg_, rootId, rel, p, expectSha, false, testHook); }
 WriteResult SafeWriter::replaceOwn (const std::string& rootId, const std::string& rel, const std::vector<std::uint8_t>& bytes) const
-{ return writeImpl (reg_, rootId, rel, bytes, true, testHook); }
+{ return writeImpl (reg_, rootId, rel, vectorProducer (bytes), {}, true, testHook); }
 
 #else
 // ================================================================ POSIX implementation (openat/O_NOFOLLOW)
@@ -465,6 +529,31 @@ Status RootRegistry::add (const std::string& id, const std::string& path, RootKi
     return Status::good();
 }
 
+Located RootRegistry::locate (const std::string& filePath) const
+{
+    Located L;
+    Fd f (::open (filePath.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_NOCTTY));
+    if (! f.valid()) { L.status = Status::fail (errno == ENOENT ? "missing" : errno == ELOOP ? "reparse_point" : "open_failed", filePath); return L; }
+    struct stat st {}; if (::fstat (f.fd, &st) != 0 || ! S_ISREG (st.st_mode)) { L.status = Status::fail ("not_regular", filePath); return L; }
+    L.identity = identityOf (st); L.size = (std::uint64_t) st.st_size; L.links = (std::uint32_t) st.st_nlink;
+    char buf[4096]; const std::string self = "/proc/self/fd/" + std::to_string (f.fd);
+    const ssize_t n = ::readlink (self.c_str(), buf, sizeof buf - 1);
+    if (n <= 0) { L.status = Status::fail ("final_path_failed", filePath); return L; }
+    L.finalPath.assign (buf, (size_t) n);
+    const auto slash = L.finalPath.find_last_of ('/');
+    const std::string parent = slash == 0 ? "/" : L.finalPath.substr (0, slash);
+    // the parent must still contain this very file (no swap between the two opens)
+    Fd pd (::open (parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    struct stat again {};
+    if (! pd.valid() || ::fstatat (pd.fd, L.finalPath.c_str() + slash + 1, &again, AT_SYMLINK_NOFOLLOW) != 0 || identityOf (again) != L.identity)
+    { L.status = Status::fail ("unstable_location", filePath); return L; }
+    const auto chain = ancestorIdentities (parent);
+    for (const auto& id : chain)
+        for (const auto& r : roots_) if (r.identity == id) { if (! L.root) L.root = &r; L.chain.push_back (&r); }
+    L.status = Status::good();
+    return L;
+}
+
 Status RootRegistry::revalidate() const
 {
     RootRegistry fresh;
@@ -484,7 +573,7 @@ Status RootRegistry::revalidate() const
 
 namespace
 {
-WriteResult writeImpl (const RootRegistry& reg, const std::string& rootId, const std::string& rel, const std::vector<std::uint8_t>& bytes,
+WriteResult writeImpl (const RootRegistry& reg, const std::string& rootId, const std::string& rel, const Producer& produce, const std::string& expectSha,
                        bool replace, const std::function<void (const std::string&)>& hook)
 {
     WriteResult r;
@@ -523,13 +612,23 @@ WriteResult writeImpl (const RootRegistry& reg, const std::string& rootId, const
     Fd tmp (::openat (cur.fd, tmpName.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644));
     if (! tmp.valid()) { r.status = Status::fail ("create_failed", "temp"); return r; }
     auto abortTmp = [&] (Status s) { ::unlinkat (cur.fd, tmpName.c_str(), 0); r.status = std::move (s); return r; };
-    size_t off = 0;
-    while (off < bytes.size())
+    sd::Sha256 wh; std::uint64_t written = 0; std::vector<std::uint8_t> chunk (1 << 20);
+    for (;;)
     {
-        const ssize_t w = ::write (tmp.fd, bytes.data() + off, std::min<size_t> (bytes.size() - off, 1 << 20));
-        if (w <= 0) { if (w < 0 && errno == EINTR) continue; return abortTmp (Status::fail ("write_failed", errno == ENOSPC ? "disk full" : "I/O error")); }
-        off += (size_t) w;
+        const long long n = produce (chunk.data(), chunk.size());
+        if (n < 0) return abortTmp (Status::fail ("source_read_failed"));
+        if (n == 0) break;
+        wh.update (chunk.data(), (size_t) n);
+        size_t off = 0;
+        while (off < (size_t) n)
+        {
+            const ssize_t w = ::write (tmp.fd, chunk.data() + off, (size_t) n - off);
+            if (w <= 0) { if (w < 0 && errno == EINTR) continue; return abortTmp (Status::fail ("write_failed", errno == ENOSPC ? "disk full" : "I/O error")); }
+            off += (size_t) w;
+        }
+        written += (std::uint64_t) n;
     }
+    const std::string writtenSha = wh.finishHex();
     if (::fsync (tmp.fd) != 0) return abortTmp (Status::fail ("flush_failed"));
     {
         ::lseek (tmp.fd, 0, SEEK_SET);
@@ -542,7 +641,8 @@ WriteResult writeImpl (const RootRegistry& reg, const std::string& rootId, const
             h.update (buf.data(), (size_t) got); total += (std::uint64_t) got;
         }
         r.sha256Hex = h.finishHex(); r.bytes = total;
-        if (total != bytes.size() || r.sha256Hex != sha256Hex (bytes)) return abortTmp (Status::fail ("verify_failed"));
+        if (total != written || r.sha256Hex != writtenSha) return abortTmp (Status::fail ("verify_failed"));
+        if (! expectSha.empty() && writtenSha != expectSha) return abortTmp (Status::fail ("content_mismatch", "source bytes differ from the recorded hash"));
     }
     if (hook) hook ("before_publish");
     if (replace)
@@ -559,9 +659,11 @@ WriteResult writeImpl (const RootRegistry& reg, const std::string& rootId, const
 } // namespace
 
 WriteResult SafeWriter::createNew (const std::string& rootId, const std::string& rel, const std::vector<std::uint8_t>& bytes) const
-{ return writeImpl (reg_, rootId, rel, bytes, false, testHook); }
+{ return writeImpl (reg_, rootId, rel, vectorProducer (bytes), {}, false, testHook); }
+WriteResult SafeWriter::createNewStream (const std::string& rootId, const std::string& rel, const Producer& p, const std::string& expectSha) const
+{ return writeImpl (reg_, rootId, rel, p, expectSha, false, testHook); }
 WriteResult SafeWriter::replaceOwn (const std::string& rootId, const std::string& rel, const std::vector<std::uint8_t>& bytes) const
-{ return writeImpl (reg_, rootId, rel, bytes, true, testHook); }
+{ return writeImpl (reg_, rootId, rel, vectorProducer (bytes), {}, true, testHook); }
 #endif
 
 const Root* RootRegistry::find (const std::string& id) const

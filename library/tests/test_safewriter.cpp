@@ -207,3 +207,35 @@ TEST (SafeWriter, RootRegistrationRefusesFilesAndLinks)
     CHECK (r.add ("z", f.data.string(), RootKind::Data).ok);
     CHECK_EQ (r.add ("z", f.assets.string(), RootKind::Assets).error, std::string ("duplicate_id"));
 }
+
+TEST (SafeWriter, LocateFindsTheRealRootByIdentity)
+{
+    namespace fsys = std::filesystem;
+    const auto base = fsys::path (sldt::tempDir ("locate"));
+    fsys::create_directories (base / "Samples" / "Kicks"); fsys::create_directories (base / "AppData" / "scratch"); fsys::create_directories (base / "Elsewhere");
+    std::ofstream (base / "Samples" / "Kicks" / "k.wav") << "RIFF";
+    std::ofstream (base / "AppData" / "scratch" / "tmp.wav") << "RIFF";
+    std::ofstream (base / "Elsewhere" / "x.wav") << "RIFF";
+    sld::fs::RootRegistry reg;
+    CHECK (reg.add ("src", (base / "Samples").string(), sld::fs::RootKind::Source).ok);
+    CHECK (reg.add ("data", (base / "AppData").string(), sld::fs::RootKind::Data).ok);
+    auto a = reg.locate ((base / "Samples" / "Kicks" / "k.wav").string());
+    CHECK (a.status.ok); CHECK (a.root != nullptr && a.root->id == "src"); CHECK_EQ (a.size, (std::uint64_t) 4);
+    auto b = reg.locate ((base / "AppData" / "scratch" / "tmp.wav").string());
+    CHECK (b.root != nullptr && b.root->id == "data");
+    auto c = reg.locate ((base / "Elsewhere" / "x.wav").string());
+    CHECK (c.status.ok); CHECK (c.root == nullptr);
+    CHECK_EQ (reg.locate ((base / "Samples" / "nope.wav").string()).status.error, std::string ("missing"));
+    std::error_code ec;
+    fsys::create_symlink (base / "Samples" / "Kicks" / "k.wav", base / "Elsewhere" / "link.wav", ec);
+    if (! ec) CHECK_EQ (reg.locate ((base / "Elsewhere" / "link.wav").string()).status.error, std::string ("reparse_point"));
+    // a directory alias (symlink / junction) into the data root is still recognised as the data root
+    fsys::create_directory_symlink (base / "AppData" / "scratch", base / "Elsewhere" / "alias", ec);
+    if (! ec)
+    {
+        auto d = reg.locate ((base / "Elsewhere" / "alias" / "tmp.wav").string());
+        CHECK (d.status.ok); CHECK (d.root != nullptr && d.root->id == "data");
+        sldt::note ("alias_final_path", d.finalPath);
+    }
+    else sldt::note ("alias", "directory symlink not permitted here: " + ec.message());
+}

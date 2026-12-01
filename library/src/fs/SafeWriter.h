@@ -47,6 +47,20 @@ struct Status
 // Validates a relative path ("a/b/c.wav"); returns the components or an error. Pure function, no I/O.
 Status splitRelativePath (const std::string& rel, std::vector<std::string>& outComponents);
 
+struct Root;
+// Where a file really is: opened without following a final link, final path and identity taken from the HANDLE, and the
+// registered roots among its ancestors found by identity (innermost first). A string-prefix check is never used.
+struct Located
+{
+    Status status;
+    const Root* root = nullptr;             // innermost registered root containing the file (nullptr: outside every root)
+    std::vector<const Root*> chain;         // every registered root containing it, innermost first
+    std::string finalPath;                  // display path from the handle
+    FileIdentity identity;
+    std::uint64_t size = 0;
+    std::uint32_t links = 0;
+};
+
 class RootRegistry
 {
 public:
@@ -57,10 +71,15 @@ public:
     const std::vector<Root>& roots() const { return roots_; }
     // Re-checks every root: identity unchanged and writable roots still disjoint (run at start and before writes).
     Status revalidate() const;
+    Located locate (const std::string& filePath) const;
 
 private:
     std::vector<Root> roots_;
 };
+
+// Supplies the bytes of a new file: fills buf (capacity cap) and returns the count, 0 at the end, -1 on a read error.
+using Producer = std::function<long long (std::uint8_t* buf, size_t cap)>;
+Producer vectorProducer (const std::vector<std::uint8_t>& bytes);
 
 struct WriteResult
 {
@@ -81,6 +100,9 @@ public:
     // If the target exists -> Status "exists" and nothing is changed.
     WriteResult createNew (const std::string& rootId, const std::string& relPath, const std::vector<std::uint8_t>& bytes) const;
 
+    // Streaming variant (exports, assets): the bytes come from `p`. If expectSha is set, the written content must have
+    // that SHA-256 (e.g. the ContentHash recorded for a sample) or nothing is published ("content_mismatch").
+    WriteResult createNewStream (const std::string& rootId, const std::string& relPath, const Producer& p, const std::string& expectSha = {}) const;
     // Replace a library-owned file inside the DATA root only (settings, backups). Refuses targets with link count > 1
     // or that are links/reparse points. Atomic replace.
     WriteResult replaceOwn (const std::string& rootId, const std::string& relPath, const std::vector<std::uint8_t>& bytes) const;
