@@ -1,0 +1,79 @@
+# Sample Library Dudu CI (library-* branches only). READ-ONLY: no pushes, no branch publication, no release;
+# results are uploaded as Actions artifacts (G0-ter correction 1). The sampler workflows do not exist on library refs.
+name: library
+on:
+  push:
+    branches: [ "library-*" ]
+permissions:
+  contents: read
+concurrency: { group: "library-${{ github.ref }}", cancel-in-progress: true }
+env:
+  TRIAL_PIN: "b68acfd858e9598f12b2b286601069afef00f53d"
+
+jobs:
+  isolation:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 1, persist-credentials: false }
+      - name: Fetch trial pin (read-only)
+        run: git fetch --no-tags --depth=1 origin "$TRIAL_PIN"
+      - name: Sampler tree unchanged vs trial pin (defence in depth, R-ISO-3)
+        run: |
+          set -e
+          paths="core plugin reaper tests docs m0 tools CMakeLists.txt CHANGELOG.md README.md .gitignore"
+          if ! git diff --quiet "$TRIAL_PIN" HEAD -- $paths; then
+            echo "::error::Sampler files differ from the trial pin"; git diff --stat "$TRIAL_PIN" HEAD -- $paths; exit 1
+          fi
+          echo "sampler tree identical to $TRIAL_PIN" | tee isolation.txt
+      - name: Only library workflows on library refs
+        run: |
+          set -e
+          ls .github/workflows
+          extra=$(ls .github/workflows | grep -v '^library' || true)
+          if [ -n "$extra" ]; then echo "::error::non-library workflow present: $extra"; exit 1; fi
+          echo "workflows: $(ls .github/workflows | tr '\n' ' ')" | tee -a isolation.txt
+      - name: Changed paths are library-only
+        run: |
+          set -e
+          git diff --name-only "$TRIAL_PIN" HEAD | tee changed.txt
+          bad=$(grep -v -E '^(library/|\.github/workflows/library)' changed.txt | grep -v -E '^\.github/workflows/(m0-experiments|m0-probes|m1)\.yml$' || true)
+          if [ -n "$bad" ]; then echo "::error::changes outside library/: $bad"; exit 1; fi
+      - uses: actions/upload-artifact@v4
+        with: { name: isolation, path: "isolation.txt\nchanged.txt" }
+
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - name: Build (ASan+UBSan) and test
+        run: |
+          set -e
+          cmake -S library -B build -DCMAKE_BUILD_TYPE=Debug -DSLD_SANITIZE="address;undefined"
+          cmake --build build -j4
+          mkdir -p out
+          ./build/sld_tests --results out/sld_tests-linux.jsonl | tee out/sld_tests-linux.txt
+          { gcc --version | head -1; cmake --version | head -1; echo "runner $ImageOS $ImageVersion"; echo "commit $GITHUB_SHA"; } > out/TOOLCHAIN-linux.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: results-linux, path: out }
+
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - name: Build (MSVC) and test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake -S library -B build -G "Visual Studio 17 2022" -A x64
+          cmake --build build --config Release -- /m
+          New-Item -ItemType Directory -Force out | Out-Null
+          .\build\Release\sld_tests.exe --results out\sld_tests-windows.jsonl | Tee-Object out\sld_tests-windows.txt
+          if ($LASTEXITCODE -ne 0) { throw "tests failed" }
+          "runner $env:ImageOS $env:ImageVersion`ncommit $env:GITHUB_SHA" | Out-File out\TOOLCHAIN-windows.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: results-windows, path: out }

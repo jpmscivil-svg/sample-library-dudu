@@ -1,0 +1,96 @@
+// Sample Library Dudu - filesystem boundary (N01 §4, SLD-G0b-002, G0-ter correction 3).
+// Every byte the library writes goes through this module. Source and protected roots can never be written:
+//  - writable roots (data, assets, export) must be disjoint from every source/protected root (checked by identity,
+//    not by path text, at registration and again before each write);
+//  - writes walk the path component by component relative to an OPEN root handle, refusing symlinks, junctions,
+//    mount points, alternate data streams, '..', device names and 8.3-style aliases;
+//  - new files are created exclusively and published without replace; an existing target is never overwritten;
+//  - only the data root may replace its own files (settings/DB backups), and never a file with more than one link.
+#pragma once
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace sld::fs
+{
+enum class RootKind { Source, Protected, Data, Assets, Export };
+const char* toString (RootKind);
+inline bool isWritable (RootKind k) { return k == RootKind::Data || k == RootKind::Assets || k == RootKind::Export; }
+
+// Stable identity of a directory or file: volume + file id (Windows: volume serial + 128-bit file id; POSIX: dev+ino).
+struct FileIdentity
+{
+    std::uint64_t volume = 0, idHigh = 0, idLow = 0;
+    bool operator== (const FileIdentity& o) const { return volume == o.volume && idHigh == o.idHigh && idLow == o.idLow; }
+    bool operator!= (const FileIdentity& o) const { return ! (*this == o); }
+};
+
+struct Root
+{
+    std::string id;            // stable id chosen by the library (never written into the root)
+    std::string path;          // as registered (UTF-8)
+    RootKind kind = RootKind::Source;
+    FileIdentity identity;     // captured at registration; a swapped root (different identity) is refused
+};
+
+struct Status
+{
+    bool ok = true;
+    std::string error;                      // stable code, e.g. "not_disjoint", "reparse_point", "exists"
+    std::string detail;
+    static Status good() { return {}; }
+    static Status fail (std::string code, std::string d = {}) { Status s; s.ok = false; s.error = std::move (code); s.detail = std::move (d); return s; }
+};
+
+// Validates a relative path ("a/b/c.wav"); returns the components or an error. Pure function, no I/O.
+Status splitRelativePath (const std::string& rel, std::vector<std::string>& outComponents);
+
+class RootRegistry
+{
+public:
+    // Opens the directory (no-follow), captures its identity and checks disjointness against all roots of the opposite
+    // class (writable vs source/protected). Fails if the path is a link/reparse point or not a directory.
+    Status add (const std::string& id, const std::string& path, RootKind kind);
+    const Root* find (const std::string& id) const;
+    const std::vector<Root>& roots() const { return roots_; }
+    // Re-checks every root: identity unchanged and writable roots still disjoint (run at start and before writes).
+    Status revalidate() const;
+
+private:
+    std::vector<Root> roots_;
+};
+
+struct WriteResult
+{
+    Status status;
+    std::string finalRelPath;
+    FileIdentity identity;
+    std::uint64_t bytes = 0;
+    std::string sha256Hex;      // hash of the bytes read back from disk after fsync
+};
+
+class SafeWriter
+{
+public:
+    explicit SafeWriter (const RootRegistry& reg) : reg_ (reg) {}
+
+    // Create a NEW file under a writable root. Missing directories are created (also handle-relative).
+    // The content is written to an exclusive temp file, flushed, read back and hashed, then published WITHOUT replace.
+    // If the target exists -> Status "exists" and nothing is changed.
+    WriteResult createNew (const std::string& rootId, const std::string& relPath, const std::vector<std::uint8_t>& bytes) const;
+
+    // Replace a library-owned file inside the DATA root only (settings, backups). Refuses targets with link count > 1
+    // or that are links/reparse points. Atomic replace.
+    WriteResult replaceOwn (const std::string& rootId, const std::string& relPath, const std::vector<std::uint8_t>& bytes) const;
+
+    // Test hook: called between temp creation and publish, to inject races (e.g. a concurrent creator). Not for production use.
+    std::function<void (const std::string& stage)> testHook;
+
+private:
+    const RootRegistry& reg_;
+};
+
+std::string sha256Hex (const std::vector<std::uint8_t>& data);
+} // namespace sld::fs
