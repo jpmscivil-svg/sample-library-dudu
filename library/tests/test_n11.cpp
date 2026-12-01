@@ -346,3 +346,10 @@ TEST (N11, R018_CheckpointResultIsInspected)
     CHECK (c2.complete());
 }
 #endif
+
+// CI gate probe (N12): with SLD_CI_GATE_PROBE set this case fails on purpose; CI runs it through the same pipeline as
+// the real suite and requires the step to fail, proving that a failing test can never be reported as green.
+TEST (CIGate, FailsOnlyWhenProbed)
+{
+    if (std::getenv ("SLD_CI_GATE_PROBE")) CHECK (! "deliberate failure for the CI gate probe");
+}

@@ -18,6 +18,7 @@ env:
 jobs:
   isolation:
     runs-on: ubuntu-24.04
+    defaults: { run: { shell: bash } }   # bash -eo pipefail: a failing command before "| tee" fails the step (N12)
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 1, persist-credentials: false }
@@ -49,6 +50,7 @@ jobs:
 
   sqlite-provenance:
     runs-on: ubuntu-24.04
+    defaults: { run: { shell: bash } }   # bash -eo pipefail: a failing command before "| tee" fails the step (N12)
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
@@ -72,6 +74,7 @@ jobs:
 
   linux:
     runs-on: ubuntu-24.04
+    defaults: { run: { shell: bash } }   # bash -eo pipefail: a failing command before "| tee" fails the step (N12)
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
@@ -81,6 +84,9 @@ jobs:
           cmake -S library -B build -DCMAKE_BUILD_TYPE=Debug -DSLD_SANITIZE="address;undefined;float-cast-overflow" -DSLD_WITH_JUCE=OFF
           cmake --build build -j4
           mkdir -p out
+          # gate probe (N12): a test failure seen through the same pipeline MUST fail; proves pipefail is in effect
+          if SLD_CI_GATE_PROBE=1 ./build/sld_tests --filter CIGate | tee /dev/null; then echo "::error::a failing test did not fail the pipeline"; exit 1; fi
+          echo "gate probe: a failing test fails the step" | tee out/ci-gate-probe-linux.txt
           ./build/sld_tests --results out/sld_tests-linux.jsonl | tee out/sld_tests-linux.txt
           echo "::group::machine-readable results (JSONL)"; cat out/sld_tests-linux.jsonl; echo "::endgroup::"
           # C-4: no network code linked into the product exe
@@ -94,6 +100,7 @@ jobs:
 
   linux-juce:
     runs-on: ubuntu-24.04
+    defaults: { run: { shell: bash } }   # bash -eo pipefail: a failing command before "| tee" fails the step (N12)
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
@@ -111,6 +118,7 @@ jobs:
           cmake --build build
           mkdir -p out
           T=$(find build -name sld_tests -type f | head -1); J=$(find build -name sld_juce_tests -type f | head -1)
+          if SLD_CI_GATE_PROBE=1 $T --filter CIGate | tee /dev/null; then echo "::error::a failing test did not fail the pipeline"; exit 1; fi
           $T --results out/sld_tests-linux-juce.jsonl | tee out/sld_tests-linux-juce.txt
           $J --results out/sld_juce_tests-linux.jsonl | tee out/sld_juce_tests-linux.txt
           echo "::group::machine-readable results (JSONL)"; cat out/sld_tests-linux-juce.jsonl out/sld_juce_tests-linux.jsonl; echo "::endgroup::"
@@ -175,6 +183,8 @@ jobs:
           New-Item -ItemType Directory -Force out | Out-Null
           $T = (Get-ChildItem build -Recurse -Filter sld_tests.exe | Select-Object -First 1).FullName
           $J = (Get-ChildItem build -Recurse -Filter sld_juce_tests.exe | Select-Object -First 1).FullName
+          $env:SLD_CI_GATE_PROBE = '1'; & $T --filter CIGate | Out-Null; $probe = $LASTEXITCODE; Remove-Item Env:SLD_CI_GATE_PROBE
+          if ($probe -eq 0) { throw "gate probe: a failing test did not fail" }
           & $T --results out\sld_tests-windows.jsonl | Tee-Object out\sld_tests-windows.txt
           if ($LASTEXITCODE -ne 0) { throw "sld_tests failed" }
           & $J --results out\sld_juce_tests-windows.jsonl | Tee-Object out\sld_juce_tests-windows.txt
