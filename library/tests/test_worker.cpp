@@ -152,8 +152,8 @@ TEST (Worker, MemoryLimitKillsTheWorker)
     std::string err;
     Worker* w = pool.get ("scan", err);
     CHECK (w != nullptr); if (! w) return;
-    auto small = req ("test_alloc"); small.set ("mb", mj::Value::integer (64));
-    CHECK_EQ (std::string (kindName (w->call (small, 20000).kind)), std::string ("ok"));
+    auto little = req ("test_alloc"); little.set ("mb", mj::Value::integer (64));
+    CHECK_EQ (std::string (kindName (w->call (little, 20000).kind)), std::string ("ok"));
     auto big = req ("test_alloc"); big.set ("mb", mj::Value::integer (900));
     auto r = w->call (big, 60000);
     CHECK_EQ (std::string (kindName (r.kind)), std::string ("limit"));
