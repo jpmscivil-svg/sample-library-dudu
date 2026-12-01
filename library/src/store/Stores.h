@@ -1,0 +1,54 @@
+// Sample Library Dudu - the two stores (N01 §6, C-12):
+//  * UserData  (userdata.sqlite) - the single AUTHORITY for everything the owner did: favourites, ratings, likes,
+//                protect, soft archive, collections, tags, saved searches, registered roots, settings, history.
+//  * Index     (index.sqlite)    - a rebuildable CACHE of what scanning found. Deleting it never loses user data.
+// Rolling JSON backups cover ALL user-data tables, carry a schema version and a SHA-256 manifest, and restore into a
+// fresh database (T-L10). Schema changes go through numbered, transactional migrations.
+#pragma once
+#include "Db.h"
+#include <functional>
+
+namespace sld::store
+{
+struct Migration { int toVersion; std::string sql; };
+
+// Applies every migration with toVersion > current, each in its own transaction; stops at the first failure
+// (that step is rolled back and the database stays at the last good version).
+DbResult migrate (Db& db, const std::vector<Migration>& steps, int& outVersion);
+int schemaVersion (Db& db);
+
+const std::vector<Migration>& userDataMigrations();
+const std::vector<Migration>& indexMigrations();
+const std::vector<std::string>& userDataTables();     // every table that holds user data (backup scope)
+
+class UserData
+{
+public:
+    DbResult open (const fs::RootRegistry& reg, const std::string& dataRootId, const std::string& rel = "userdata.sqlite",
+                   const std::vector<Migration>* extraSteps = nullptr);
+    Db& db() { return db_; }
+    int version() const { return version_; }
+
+    // Transaction-consistent JSON export of all user-data tables (with schema version and per-table SHA-256).
+    DbResult exportJson (std::string& out);
+    // Restore into an EMPTY database at the same schema version; verifies the manifest first; all-or-nothing.
+    DbResult importJson (const std::string& json);
+    // Writes a new backup file data/backups/userdata-<stamp>.json via SafeWriter (never overwrites).
+    DbResult writeBackup (const fs::SafeWriter& w, const std::string& dataRootId, const std::string& stamp, std::string& outRel);
+    // Deterministic digest of all user-data rows (used by tests to prove nothing was lost or changed).
+    std::string contentDigest();
+
+private:
+    Db db_;
+    int version_ = 0;
+};
+
+class Index
+{
+public:
+    DbResult open (const fs::RootRegistry& reg, const std::string& dataRootId, const std::string& rel = "index.sqlite");
+    Db& db() { return db_; }
+private:
+    Db db_;
+};
+} // namespace sld::store

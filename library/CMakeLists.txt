@@ -23,13 +23,30 @@ if(SLD_SANITIZE AND NOT MSVC)
 endif()
 
 # ---- JUCE-free safety core of the library (filesystem boundary etc.)
+# SQLite (public domain), provenance-checked against sqlite.org by CI (see third_party/sqlite/README.md)
+add_library(sld_sqlite STATIC third_party/sqlite/sqlite3.c)
+target_include_directories(sld_sqlite PUBLIC third_party/sqlite)
+target_compile_definitions(sld_sqlite PUBLIC SQLITE_THREADSAFE=2 SQLITE_OMIT_LOAD_EXTENSION SQLITE_DEFAULT_FOREIGN_KEYS=1
+  SQLITE_TEMP_STORE=3 SQLITE_SECURE_DELETE SQLITE_DQS=0 SQLITE_DEFAULT_WAL_SYNCHRONOUS=2)
+if(MSVC)
+  target_compile_options(sld_sqlite PRIVATE /W0)
+else()
+  target_compile_options(sld_sqlite PRIVATE -w)
+  find_package(Threads REQUIRED)
+  target_link_libraries(sld_sqlite PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
+endif()
+
 add_library(sld_safety STATIC
   src/fs/SafeWriter.cpp
+  src/store/Db.cpp
+  src/store/Stores.cpp
+  src/util/MiniJson.cpp
   ${SLD_REPO_ROOT}/core/src/Sha256.cpp)
 target_include_directories(sld_safety PUBLIC src ${SLD_REPO_ROOT}/core/include)
+target_link_libraries(sld_safety PUBLIC sld_sqlite)
 
 enable_testing()
-add_executable(sld_tests tests/TMain.cpp tests/test_safewriter.cpp)
+add_executable(sld_tests tests/TMain.cpp tests/test_safewriter.cpp tests/test_stores.cpp)
 target_include_directories(sld_tests PRIVATE tests)
 target_link_libraries(sld_tests PRIVATE sld_safety)
 add_test(NAME sld_tests COMMAND sld_tests --results sld_tests.jsonl)
