@@ -234,14 +234,17 @@ jobs:
             Start-Process pm\Procmon64.exe -ArgumentList '/AcceptEula','/Quiet','/Minimized','/BackingFile',$pml
             & pm\Procmon64.exe /AcceptEula /WaitForIdle | Out-Null
             # 1. the product's own bootstrap (GUI process + worker), 2. the full session - both in this capture
-            $st = Start-Process $P -ArgumentList '--selftest',"$base\AppData","$base\Samples" -Wait -NoNewWindow -PassThru -RedirectStandardOutput (Join-Path $env:GITHUB_WORKSPACE "out\$name-selftest.json")
+            # stdout through a pipe (not a file the harness creates for the product), saved after the capture
+            $stOut = & $P --selftest "$base\AppData" "$base\Samples" | Out-String
+            $stRc = $LASTEXITCODE
             & $FR --run $base $P @extra | Out-Host
             $rc = $LASTEXITCODE
-            if ($st.ExitCode -ne 0) { $rc = 100 + $st.ExitCode }
+            if ($stRc -ne 0 -or -not ($stOut -match '"screenshot":true')) { $rc = 100 + $stRc }
             & pm\Procmon64.exe /AcceptEula /Terminate | Out-Null
             Start-Sleep -Seconds 3
             Start-Process pm\Procmon64.exe -ArgumentList '/AcceptEula','/Quiet','/OpenLog',$pml,'/SaveAs',$csv -Wait
             Remove-Item $pml -ErrorAction SilentlyContinue
+            $stOut | Out-File (Join-Path $env:GITHUB_WORKSPACE "out\$name-selftest.json"); $stOut | Out-Host
             python library\tools\write_monitor.py procmon $base $csv (Join-Path $env:GITHUB_WORKSPACE "out\write-monitor-$name") | Out-Host
             $mon = $LASTEXITCODE
             Compress-Archive $csv "$csv.zip"; Remove-Item $csv
