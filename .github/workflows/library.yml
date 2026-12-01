@@ -50,16 +50,16 @@ jobs:
       - name: Vendored SQLite is byte-identical to the official sqlite.org amalgamation
         run: |
           set -e
-          mkdir -p out/official /tmp/official
+          mkdir -p out /tmp/official
           cd library/third_party/sqlite
           sha256sum -c SHA256SUMS
-          curl -fsSL --retry 3 -o /tmp/official/amal.zip https://www.sqlite.org/2026/sqlite-amalgamation-3540100.zip
-          unzip -q -o /tmp/official/amal.zip -d /tmp/official
-          cp /tmp/official/sqlite-amalgamation-3540100/sqlite3.[ch] "$GITHUB_WORKSPACE/out/official/"
-          echo "official zip sha256 $(sha256sum /tmp/official/amal.zip | cut -d' ' -f1)" | tee "$GITHUB_WORKSPACE/out/sqlite-provenance.txt"
-          (cd /tmp/official/sqlite-amalgamation-3540100 && sha256sum sqlite3.c sqlite3.h) | tee -a "$GITHUB_WORKSPACE/out/sqlite-provenance.txt"
-          cmp sqlite3.c /tmp/official/sqlite-amalgamation-3540100/sqlite3.c
-          cmp sqlite3.h /tmp/official/sqlite-amalgamation-3540100/sqlite3.h
+          curl -fsSL --retry 3 -o /tmp/official/autoconf.tgz https://www.sqlite.org/2026/sqlite-autoconf-3520000.tar.gz
+          echo "f6b50b0c103392af32a8be15b2b9d25959de9a00a70c3979128aafeaa5338b3f  /tmp/official/autoconf.tgz" | sha256sum -c -
+          tar -xzf /tmp/official/autoconf.tgz -C /tmp/official
+          O=/tmp/official/sqlite-autoconf-3520000
+          { echo "official tarball sha256 $(sha256sum /tmp/official/autoconf.tgz | cut -d' ' -f1)"; (cd $O && sha256sum sqlite3.c sqlite3.h); } | tee "$GITHUB_WORKSPACE/out/sqlite-provenance.txt"
+          cmp sqlite3.c $O/sqlite3.c
+          cmp sqlite3.h $O/sqlite3.h
           echo "byte-identical: yes" | tee -a "$GITHUB_WORKSPACE/out/sqlite-provenance.txt"
       - uses: actions/upload-artifact@v4
         if: always()
