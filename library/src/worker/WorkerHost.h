@@ -6,6 +6,7 @@
 #pragma once
 #include "Ipc.h"
 #include "util/MiniJson.h"
+#include "fs/SafeWriter.h"
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -20,6 +21,8 @@ struct WorkerLimits
 {
     std::uint64_t memoryBytes = 512ull << 20;
     int stallMs = 30000;      // fingerprint/hash watchdog: no progress for this long -> kill
+    std::size_t maxQueuedBytes = 32u << 20;   // N09 SLD-G1a-006: unread frames held by the host, all together
+    std::uint64_t maxStaleFrames = 10000;     // frames for other request ids during one call
 };
 
 struct CallResult
@@ -47,6 +50,7 @@ public:
     CallResult wait (std::int64_t id, int totalTimeoutMs = 0, bool returnOnFirstNonProgress = false);
 
     bool alive();
+    bool busy() const { return busy_; }
     void kill();
     int pid() const { return pid_; }
     const std::string& role() const { return role_; }
@@ -70,30 +74,41 @@ private:
     std::mutex m_;
     std::condition_variable cv_;
     std::deque<std::string> frames_;
-    bool readerDone_ = false;
+    bool readerDone_ = false, queueOverflow_ = false;
+    std::size_t queuedBytes_ = 0;
     ReadStatus readerStatus_ = ReadStatus::Ok;
+    bool busy_ = false;
     int reapedCode_ = 0; bool reaped_ = false, reapedSignalled_ = false;
 };
 
 // Global cap on worker processes (owner budget: 2 in total, any roles).
+// Scratch (N09 SLD-G1a-002): each worker gets a NEW private directory created handle-relative inside the data root by
+// SafeWriter (never by path, links refused, an existing name refused), labelled Low through the verified handle on
+// Windows; it is removed again (identity-checked, links never followed) when the worker is retired.
 class WorkerPool
 {
 public:
     static constexpr int kMaxWorkersTotal = 2;
-    WorkerPool (std::string exePath, std::string scratchRoot, WorkerLimits lim = {}, int maxWorkers = kMaxWorkersTotal);
-    // Returns a live worker for the role, spawning one if under the cap; nullptr if the cap is reached by other roles.
+    WorkerPool (std::string exePath, const fs::SafeWriter* writer = nullptr, std::string dataRootId = {}, WorkerLimits lim = {},
+                int maxWorkers = kMaxWorkersTotal);
+    ~WorkerPool();
+    // Returns a live, idle worker for the role, spawning one if under the cap; nullptr if the cap is reached or the
+    // role's worker is busy with another call (N09 SLD-G1a-006: one caller per worker at a time).
     Worker* get (const std::string& role, std::string& error);
     void retire (Worker* w);   // kill + remove (after a fatal result)
     int liveCount();
     int maxWorkers() const { return max_; }
+    std::string scratchOf (const Worker* w) const;
 
 private:
-    std::string exe_, scratchRoot_;
+    struct Slot { std::unique_ptr<Worker> w; std::string scratchRel, scratchAbs, scratchToken; fs::FileIdentity scratchId; };
+    void cleanup (Slot& s);
+    std::string exe_;
+    const fs::SafeWriter* writer_;
+    std::string dataRoot_;
     WorkerLimits lim_;
     int max_;
-    std::vector<std::unique_ptr<Worker>> workers_;
+    int counter_ = 0;
+    std::vector<Slot> workers_;
 };
-
-// Creates <dataRoot>/scratch/<name> and gives it a Low mandatory label (Windows) so a Low-integrity worker can write it.
-bool makeScratchDir (const std::string& dir, std::string& error);
 } // namespace sld::worker

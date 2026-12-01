@@ -107,6 +107,22 @@ public:
     // or that are links/reparse points. Atomic replace.
     WriteResult replaceOwn (const std::string& rootId, const std::string& relPath, const std::vector<std::uint8_t>& bytes) const;
 
+    // ---- owned directories (N09 SLD-G1a-002 / -011)
+    // Creates a NEW directory (it must not exist) under a writable root, handle-relative, refusing links on the way.
+    // lowIntegrityLabel (Windows): the Low mandatory label is applied through the verified handle, never by name.
+    // A private directory also holds an ownership marker (".sld-owned", random token): identities alone can be reused
+    // after deletion on POSIX file systems (same inode number), so removal requires identity AND token.
+    struct DirResult { Status status; std::string absPath; FileIdentity identity; std::string token; };
+    DirResult makePrivateDir (const std::string& rootId, const std::string& relPath, bool lowIntegrityLabel = false) const;
+    // Deletes a directory tree that WE created: the directory must still have `expected` identity; entries are removed
+    // handle-relative without following links (a link inside is removed as a link, its target is never touched).
+    Status removeOwnedTree (const std::string& rootId, const std::string& relPath, const FileIdentity& expected, const std::string& token) const;
+    // Renames an owned file or directory inside one writable root, never replacing: used to publish a fully verified
+    // staging folder or file in one step. `expected` must be the identity of `fromRel`.
+    Status publishOwned (const std::string& rootId, const std::string& fromRel, const std::string& toRel, const FileIdentity& expected) const;
+    // Identity of an existing entry under a root (no links followed).
+    Status identityOf (const std::string& rootId, const std::string& relPath, FileIdentity& out) const;
+
     // Test hook: called between temp creation and publish, to inject races (e.g. a concurrent creator). Not for production use.
     std::function<void (const std::string& stage)> testHook;
 

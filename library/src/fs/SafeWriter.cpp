@@ -16,6 +16,8 @@
  #endif
  #include <windows.h>
  #include <winternl.h>
+ #include <aclapi.h>
+ #include <sddl.h>
 #else
  #include <cerrno>
  #include <climits>
@@ -23,6 +25,7 @@
  #include <fcntl.h>
  #include <sys/stat.h>
  #include <unistd.h>
+ #include <dirent.h>
  #if defined(__linux__)
   #include <sys/syscall.h>
  #endif
@@ -53,6 +56,8 @@ const char* toString (RootKind k)
     }
     return "?";
 }
+
+bool ownerTokenMatches (const RootRegistry& reg, const std::string& rootId, const std::string& rel, const std::string& token);
 
 std::string sha256Hex (const std::vector<std::uint8_t>& data)
 {
@@ -321,23 +326,61 @@ Status RootRegistry::revalidate() const
 
 namespace
 {
-struct OpenedParent { Handle dir; std::wstring leaf; };
+// N09 SLD-G1a-001: for the whole operation the root, every ancestor of the root and every directory below it on the
+// way to the target are held open WITHOUT FILE_SHARE_DELETE. Renaming or moving a directory needs DELETE access, which
+// these handles deny, so no directory on the path can be relocated (e.g. into a source root) while we write. If any of
+// them is already open for delete/rename elsewhere, our open fails and the write fails closed.
+constexpr DWORD kLockShare = FILE_SHARE_READ | FILE_SHARE_WRITE;
+struct OpenedParent { Handle dir; std::wstring leaf; std::vector<Handle> locks; };
+
+Handle openRootDirLocked (const std::string& path)
+{
+    HANDLE h = CreateFileW (widen (path).c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE, kLockShare, nullptr, OPEN_EXISTING,
+                            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    return Handle (h);
+}
+
+Status lockRootAncestors (HANDLE root, std::vector<Handle>& locks)
+{
+    wchar_t buf[32768];
+    DWORD n = GetFinalPathNameByHandleW (root, buf, 32768, FILE_NAME_NORMALIZED | VOLUME_NAME_GUID);
+    if (n == 0 || n >= 32768) return Status::fail ("final_path_failed", "root");
+    const std::wstring before (buf, n);
+    std::wstring p = before;
+    for (int depth = 0; depth < 256; ++depth)
+    {
+        if (p.size() <= 49) break;                                                  // volume root reached
+        const auto cut = p.find_last_of (L'\\', p.back() == L'\\' ? p.size() - 2 : std::wstring::npos);
+        if (cut == std::wstring::npos || cut < 48) break;
+        p = p.substr (0, cut == 48 ? 49 : cut);
+        HANDLE a = CreateFileW (p.c_str(), FILE_READ_ATTRIBUTES | SYNCHRONIZE, kLockShare, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (a == INVALID_HANDLE_VALUE) return Status::fail ("ancestor_busy", narrowW (p));
+        locks.emplace_back (a);
+    }
+    // nothing moved while we were locking: the root's location is unchanged
+    n = GetFinalPathNameByHandleW (root, buf, 32768, FILE_NAME_NORMALIZED | VOLUME_NAME_GUID);
+    if (n == 0 || n >= 32768 || std::wstring (buf, n) != before) return Status::fail ("containment_changed", "root moved");
+    return Status::good();
+}
 
 Status openParentChain (const Root& root, const std::vector<std::string>& comps, bool create, OpenedParent& out)
 {
-    Handle cur = openRootDir (root.path);
+    Handle cur = openRootDirLocked (root.path);
+    if (! cur.valid()) return Status::fail (GetLastError() == ERROR_SHARING_VIOLATION ? "root_busy" : "root_unavailable", root.path);
     FileIdentity id; DWORD attrs = 0;
     if (! cur.valid() || ! identityOf (cur.h, id, &attrs)) return Status::fail ("root_unavailable", root.path);
     if (id != root.identity || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return Status::fail ("root_swapped", root.path);
+    if (auto s = lockRootAncestors (cur.h, out.locks); ! s.ok) return s;
     for (size_t i = 0; i + 1 < comps.size(); ++i)
     {
         LONG st = 0;
         Handle next = openRel (cur.h, widen (comps[i]), FILE_LIST_DIRECTORY | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_READ_ATTRIBUTES,
-                               create ? kFILE_OPEN_IF : kFILE_OPEN, kFILE_DIRECTORY_FILE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &st);
-        if (! next.valid()) return Status::fail ("open_failed", comps[i]);
+                               create ? kFILE_OPEN_IF : kFILE_OPEN, kFILE_DIRECTORY_FILE, kLockShare, &st);
+        if (! next.valid()) return Status::fail (st == (LONG) 0xC0000043 /* STATUS_SHARING_VIOLATION */ ? "busy" : "open_failed", comps[i]);
         DWORD a = 0; FileIdentity nid;
         if (! identityOf (next.h, nid, &a)) return Status::fail ("identity_failed", comps[i]);
         if (a & FILE_ATTRIBUTE_REPARSE_POINT) return Status::fail ("reparse_point", comps[i]);
+        out.locks.push_back (std::move (cur));                                       // keep every level locked
         cur = std::move (next);
     }
     out.dir = std::move (cur); out.leaf = widen (comps.back());
@@ -361,6 +404,15 @@ LONG renameRelative (HANDLE file, HANDLE dir, const std::wstring& newName, bool 
     return fn (file, &io, ri, (ULONG) bytes, 10 /* FileRenameInformation */);
 }
 constexpr LONG kSTATUS_OBJECT_NAME_COLLISION = (LONG) 0xC0000035;
+
+bool containedWin (HANDLE dir, const FileIdentity& rootId)
+{
+    wchar_t buf[32768];
+    const DWORD n = GetFinalPathNameByHandleW (dir, buf, 32768, FILE_NAME_NORMALIZED | VOLUME_NAME_GUID);
+    if (n == 0 || n >= 32768) return false;
+    const auto chain = ancestorIdentities (narrowW (std::wstring (buf, n)));
+    return std::find (chain.begin(), chain.end(), rootId) != chain.end();
+}
 
 bool deleteByHandle (HANDLE file)
 {
@@ -414,6 +466,7 @@ WriteResult writeImpl (const RootRegistry& reg, const std::string& rootId, const
             if (! WriteFile (tmp.h, chunk.data() + off, (DWORD) ((size_t) n - off), &wrote, nullptr) || wrote == 0) return abortTmp (Status::fail ("write_failed", "disk full or I/O error"));
             off += wrote;
         }
+        if (written == 0 && hook) hook ("after_first_chunk");
         written += (std::uint64_t) n;
     }
     const std::string writtenSha = wh.finishHex();
@@ -433,17 +486,161 @@ WriteResult writeImpl (const RootRegistry& reg, const std::string& rootId, const
         if (! expectSha.empty() && writtenSha != expectSha) return abortTmp (Status::fail ("content_mismatch", "source bytes differ from the recorded hash"));
     }
     if (hook) hook ("before_publish");
+    if (! containedWin (parent.dir.h, root->identity)) return abortTmp (Status::fail ("containment_changed", rel));
+    if (auto s = reg.revalidate(); ! s.ok) return abortTmp (s);
     const LONG rs = renameRelative (tmp.h, parent.dir.h, parent.leaf, replace);
     if (rs < 0)
     {
         char code[16]; std::snprintf (code, sizeof code, "0x%08lX", (unsigned long) rs);
         return abortTmp (Status::fail (rs == kSTATUS_OBJECT_NAME_COLLISION ? "exists" : "publish_failed", rel + " ntstatus " + code));
     }
+    if (! containedWin (parent.dir.h, root->identity))
+    {   // defence in depth: cannot happen while the locks hold; never report success for a file outside the root
+        deleteByHandle (tmp.h);
+        r.status = Status::fail ("containment_changed", rel + " (after publish; removed)");
+        return r;
+    }
     DWORD links = 0, a = 0; identityOf (tmp.h, r.identity, &a, &links);
     r.finalRelPath = rel; r.status = Status::good();
     return r;
 }
 } // namespace
+
+// ================================================================ owned directories (Windows)
+namespace
+{
+std::string joinWin (const std::string& rootPath, const std::string& rel)
+{
+    std::string r = rel; for (auto& c : r) if (c == '/') c = '\\';
+    std::string b = rootPath; while (! b.empty() && (b.back() == '\\' || b.back() == '/')) b.pop_back();
+    return b + "\\" + r;
+}
+const Root* writableRoot (const RootRegistry& reg, const std::string& rootId, Status& st)
+{
+    const Root* root = reg.find (rootId);
+    if (! root) { st = Status::fail ("unknown_root", rootId); return nullptr; }
+    if (! isWritable (root->kind)) { st = Status::fail ("root_not_writable", rootId); return nullptr; }
+    if (auto s = reg.revalidate(); ! s.ok) { st = s; return nullptr; }
+    return root;
+}
+Status deleteTreeWin (HANDLE dir, int depth)
+{
+    if (depth > 64) return Status::fail ("too_deep");
+    struct Entry { std::wstring name; bool isDir; };
+    std::vector<Entry> entries;
+    std::vector<std::uint8_t> buf (64 * 1024);
+    bool first = true;
+    for (;;)
+    {
+        if (! GetFileInformationByHandleEx (dir, first ? FileFullDirectoryRestartInfo : FileFullDirectoryInfo, buf.data(), (DWORD) buf.size()))
+        {
+            if (GetLastError() == ERROR_NO_MORE_FILES) break;
+            return Status::fail ("enumerate_failed");
+        }
+        first = false;
+        for (auto* e = reinterpret_cast<FILE_FULL_DIR_INFO*> (buf.data());; e = reinterpret_cast<FILE_FULL_DIR_INFO*> (reinterpret_cast<std::uint8_t*> (e) + e->NextEntryOffset))
+        {
+            std::wstring n (e->FileName, e->FileNameLength / sizeof (wchar_t));
+            if (n != L"." && n != L"..")
+                entries.push_back ({ n, (e->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) && ! (e->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) });
+            if (e->NextEntryOffset == 0) break;
+        }
+    }
+    for (auto& e : entries)
+    {
+        Handle h = openRel (dir, e.name, DELETE | FILE_READ_ATTRIBUTES | (e.isDir ? FILE_LIST_DIRECTORY : 0), kFILE_OPEN, e.isDir ? kFILE_DIRECTORY_FILE : 0,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+        if (! h.valid()) return Status::fail ("open_failed", narrowW (e.name));
+        DWORD a = 0; FileIdentity id; identityOf (h.h, id, &a);
+        if (e.isDir && ! (a & FILE_ATTRIBUTE_REPARSE_POINT)) { if (auto s = deleteTreeWin (h.h, depth + 1); ! s.ok) return s; }
+        if (! deleteByHandle (h.h)) return Status::fail ("delete_failed", narrowW (e.name));
+    }
+    return Status::good();
+}
+} // namespace
+
+SafeWriter::DirResult SafeWriter::makePrivateDir (const std::string& rootId, const std::string& rel, bool lowLabel) const
+{
+    DirResult d;
+    const Root* root = writableRoot (reg_, rootId, d.status); if (! root) return d;
+    std::vector<std::string> comps;
+    if (auto s = splitRelativePath (rel, comps); ! s.ok) { d.status = s; return d; }
+    OpenedParent parent;
+    if (auto s = openParentChain (*root, comps, true, parent); ! s.ok) { d.status = s; return d; }
+    LONG st = 0;
+    Handle h = openRel (parent.dir.h, parent.leaf, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_OWNER | WRITE_DAC,
+                        kFILE_CREATE, kFILE_DIRECTORY_FILE, kLockShare, &st);
+    if (! h.valid()) { d.status = Status::fail (st == kSTATUS_OBJECT_NAME_COLLISION ? "exists" : "create_failed", rel); return d; }
+    DWORD a = 0; sld::fs::identityOf (h.h, d.identity, &a);
+    if (lowLabel)
+    {
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        if (! ConvertStringSecurityDescriptorToSecurityDescriptorW (L"S:(ML;OICI;NW;;;LW)", SDDL_REVISION_1, &sd, nullptr)) { d.status = Status::fail ("sddl_failed"); return d; }
+        PACL sacl = nullptr; BOOL present = FALSE, defaulted = FALSE;
+        GetSecurityDescriptorSacl (sd, &present, &sacl, &defaulted);
+        const DWORD rc = SetSecurityInfo (h.h, SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION, nullptr, nullptr, nullptr, sacl);
+        LocalFree (sd);
+        if (rc != ERROR_SUCCESS) { d.status = Status::fail ("label_failed", std::to_string (rc)); return d; }
+    }
+    if (! containedWin (parent.dir.h, root->identity)) { deleteByHandle (h.h); d.status = Status::fail ("containment_changed", rel); return d; }
+    d.token = randomToken() + randomToken();
+    {
+        const auto wr = createNew (rootId, rel + "/.sld-owned", std::vector<std::uint8_t> (d.token.begin(), d.token.end()));
+        if (! wr.status.ok) { d.status = Status::fail ("marker_failed", wr.status.error); return d; }
+    }
+    d.absPath = joinWin (root->path, rel); d.status = Status::good();
+    return d;
+}
+
+Status SafeWriter::identityOf (const std::string& rootId, const std::string& rel, FileIdentity& out) const
+{
+    Status st; const Root* root = writableRoot (reg_, rootId, st); if (! root) return st;
+    std::vector<std::string> comps;
+    if (auto s = splitRelativePath (rel, comps); ! s.ok) return s;
+    OpenedParent parent;
+    if (auto s = openParentChain (*root, comps, false, parent); ! s.ok) return s;
+    Handle h = openRel (parent.dir.h, parent.leaf, FILE_READ_ATTRIBUTES, kFILE_OPEN, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    if (! h.valid()) return Status::fail ("missing", rel);
+    DWORD a = 0; if (! sld::fs::identityOf (h.h, out, &a)) return Status::fail ("identity_failed", rel);
+    if (a & FILE_ATTRIBUTE_REPARSE_POINT) return Status::fail ("reparse_point", rel);
+    return Status::good();
+}
+
+Status SafeWriter::removeOwnedTree (const std::string& rootId, const std::string& rel, const FileIdentity& expected, const std::string& token) const
+{
+    if (! ownerTokenMatches (reg_, rootId, rel, token)) return Status::fail ("not_owned", rel + " (marker)");
+    Status st; const Root* root = writableRoot (reg_, rootId, st); if (! root) return st;
+    std::vector<std::string> comps;
+    if (auto s = splitRelativePath (rel, comps); ! s.ok) return s;
+    OpenedParent parent;
+    if (auto s = openParentChain (*root, comps, false, parent); ! s.ok) return s;
+    Handle h = openRel (parent.dir.h, parent.leaf, DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, kFILE_OPEN, kFILE_DIRECTORY_FILE, kLockShare);
+    if (! h.valid()) return Status::fail ("missing", rel);
+    DWORD a = 0; FileIdentity id;
+    if (! sld::fs::identityOf (h.h, id, &a) || id != expected || (a & FILE_ATTRIBUTE_REPARSE_POINT)) return Status::fail ("not_owned", rel);
+    if (auto s = deleteTreeWin (h.h, 0); ! s.ok) return s;
+    return deleteByHandle (h.h) ? Status::good() : Status::fail ("delete_failed", rel);
+}
+
+Status SafeWriter::publishOwned (const std::string& rootId, const std::string& fromRel, const std::string& toRel, const FileIdentity& expected) const
+{
+    Status st; const Root* root = writableRoot (reg_, rootId, st); if (! root) return st;
+    std::vector<std::string> fc, tc;
+    if (auto s = splitRelativePath (fromRel, fc); ! s.ok) return s;
+    if (auto s = splitRelativePath (toRel, tc); ! s.ok) return s;
+    OpenedParent from, to;
+    if (auto s = openParentChain (*root, fc, false, from); ! s.ok) return s;
+    if (auto s = openParentChain (*root, tc, true, to); ! s.ok) return s;
+    Handle h = openRel (from.dir.h, from.leaf, DELETE | FILE_READ_ATTRIBUTES, kFILE_OPEN, 0, kLockShare);
+    if (! h.valid()) return Status::fail ("missing", fromRel);
+    DWORD a = 0; FileIdentity id;
+    if (! sld::fs::identityOf (h.h, id, &a) || id != expected || (a & FILE_ATTRIBUTE_REPARSE_POINT)) return Status::fail ("not_owned", fromRel);
+    if (! containedWin (to.dir.h, root->identity)) return Status::fail ("containment_changed", toRel);
+    const LONG rs = renameRelative (h.h, to.dir.h, to.leaf, false);
+    if (rs < 0) return Status::fail (rs == kSTATUS_OBJECT_NAME_COLLISION ? "exists" : "publish_failed", toRel);
+    if (! containedWin (to.dir.h, root->identity)) return Status::fail ("containment_changed", toRel + " (after publish)");
+    return Status::good();
+}
 
 WriteResult SafeWriter::createNew (const std::string& rootId, const std::string& rel, const std::vector<std::uint8_t>& bytes) const
 { return writeImpl (reg_, rootId, rel, vectorProducer (bytes), {}, false, testHook); }
@@ -491,6 +688,21 @@ std::vector<FileIdentity> ancestorIdentities (const std::string& path)
         cur = std::move (up);
     }
     return out;
+}
+
+bool containedPosix (int dirfd, const FileIdentity& rootId)
+{
+    Fd cur (::openat (dirfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    for (int depth = 0; cur.valid() && depth < 4096; ++depth)
+    {
+        struct stat st {}; if (::fstat (cur.fd, &st) != 0) return false;
+        if (identityOf (st) == rootId) return true;
+        Fd up (::openat (cur.fd, "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        struct stat us {}; if (! up.valid() || ::fstat (up.fd, &us) != 0) return false;
+        if (identityOf (us) == identityOf (st)) return false;          // reached "/"
+        cur = std::move (up);
+    }
+    return false;
 }
 
 bool renameNoReplace (int dirfd, const char* from, const char* to)
@@ -626,6 +838,7 @@ WriteResult writeImpl (const RootRegistry& reg, const std::string& rootId, const
             if (w <= 0) { if (w < 0 && errno == EINTR) continue; return abortTmp (Status::fail ("write_failed", errno == ENOSPC ? "disk full" : "I/O error")); }
             off += (size_t) w;
         }
+        if (written == 0 && hook) hook ("after_first_chunk");
         written += (std::uint64_t) n;
     }
     const std::string writtenSha = wh.finishHex();
@@ -645,6 +858,13 @@ WriteResult writeImpl (const RootRegistry& reg, const std::string& rootId, const
         if (! expectSha.empty() && writtenSha != expectSha) return abortTmp (Status::fail ("content_mismatch", "source bytes differ from the recorded hash"));
     }
     if (hook) hook ("before_publish");
+    // N09 SLD-G1a-001 (Linux): directories cannot be locked against rename, so containment is re-proved by walking the
+    // REAL parent chain ("..") of the open parent handle up to the root identity, immediately before and after publish.
+    // A relocation in between is detected and the published name is removed again; the write never reports success.
+    // Residual (documented): a relocation can place our temp/output inside another directory for the duration of the
+    // write. Linux is CI-only; the Windows product prevents the relocation itself (locked ancestors).
+    if (! containedPosix (cur.fd, root->identity)) return abortTmp (Status::fail ("containment_changed", rel));
+    if (auto s = reg.revalidate(); ! s.ok) return abortTmp (s);
     if (replace)
     {
         if (::renameat (cur.fd, tmpName.c_str(), cur.fd, leaf.c_str()) != 0) return abortTmp (Status::fail ("publish_failed", rel));
@@ -653,10 +873,159 @@ WriteResult writeImpl (const RootRegistry& reg, const std::string& rootId, const
         return abortTmp (Status::fail (errno == EEXIST ? "exists" : "publish_failed", rel));
     ::fsync (cur.fd);
     struct stat fin {}; ::fstat (tmp.fd, &fin); r.identity = identityOf (fin);
+    if (! containedPosix (cur.fd, root->identity) || reg.revalidate().ok == false)
+    {
+        struct stat now {};
+        if (::fstatat (cur.fd, leaf.c_str(), &now, AT_SYMLINK_NOFOLLOW) == 0 && identityOf (now) == r.identity) ::unlinkat (cur.fd, leaf.c_str(), 0);
+        r.status = Status::fail ("containment_changed", rel + " (after publish; removed)");
+        return r;
+    }
     r.finalRelPath = rel; r.status = Status::good();
     return r;
 }
 } // namespace
+
+// ================================================================ owned directories (POSIX)
+namespace
+{
+const Root* writableRootP (const RootRegistry& reg, const std::string& rootId, Status& st)
+{
+    const Root* root = reg.find (rootId);
+    if (! root) { st = Status::fail ("unknown_root", rootId); return nullptr; }
+    if (! isWritable (root->kind)) { st = Status::fail ("root_not_writable", rootId); return nullptr; }
+    if (auto s = reg.revalidate(); ! s.ok) { st = s; return nullptr; }
+    return root;
+}
+// opens the parent of the last component, handle-relative, never following links; creates missing directories
+Status openParentP (const Root& root, const std::vector<std::string>& comps, bool create, Fd& out)
+{
+    Fd cur = openRootDir (root.path);
+    struct stat st {};
+    if (! cur.valid() || ::fstat (cur.fd, &st) != 0 || identityOf (st) != root.identity) return Status::fail ("root_swapped", root.path);
+    for (size_t i = 0; i + 1 < comps.size(); ++i)
+    {
+        Fd next (::openat (cur.fd, comps[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        if (! next.valid() && errno == ENOENT && create)
+        {
+            if (::mkdirat (cur.fd, comps[i].c_str(), 0755) != 0 && errno != EEXIST) return Status::fail ("mkdir_failed", comps[i]);
+            next = Fd (::openat (cur.fd, comps[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        }
+        if (! next.valid()) return Status::fail (errno == ELOOP || errno == ENOTDIR ? "reparse_point" : (errno == ENOENT ? "missing" : "open_failed"), comps[i]);
+        cur = std::move (next);
+    }
+    out = std::move (cur);
+    return Status::good();
+}
+Status deleteTreeP (int dirfd, int depth)
+{
+    if (depth > 64) return Status::fail ("too_deep");
+    const int dupfd = ::dup (dirfd);
+    if (dupfd < 0) return Status::fail ("dup_failed");
+    DIR* d = ::fdopendir (dupfd);
+    if (! d) { ::close (dupfd); return Status::fail ("enumerate_failed"); }
+    std::vector<std::string> names;
+    while (auto* e = ::readdir (d)) { const std::string n = e->d_name; if (n != "." && n != "..") names.push_back (n); }
+    ::closedir (d);
+    for (auto& n : names)
+    {
+        struct stat st {};
+        if (::fstatat (dirfd, n.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+        if (S_ISDIR (st.st_mode))
+        {
+            Fd sub (::openat (dirfd, n.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+            if (! sub.valid()) return Status::fail ("open_failed", n);
+            if (auto s = deleteTreeP (sub.fd, depth + 1); ! s.ok) return s;
+            if (::unlinkat (dirfd, n.c_str(), AT_REMOVEDIR) != 0) return Status::fail ("delete_failed", n);
+        }
+        else if (::unlinkat (dirfd, n.c_str(), 0) != 0) return Status::fail ("delete_failed", n);   // links removed as links
+    }
+    return Status::good();
+}
+} // namespace
+
+SafeWriter::DirResult SafeWriter::makePrivateDir (const std::string& rootId, const std::string& rel, bool) const
+{
+    DirResult d;
+    const Root* root = writableRootP (reg_, rootId, d.status); if (! root) return d;
+    std::vector<std::string> comps;
+    if (auto s = splitRelativePath (rel, comps); ! s.ok) { d.status = s; return d; }
+    Fd parent;
+    if (auto s = openParentP (*root, comps, true, parent); ! s.ok) { d.status = s; return d; }
+    if (::mkdirat (parent.fd, comps.back().c_str(), 0700) != 0) { d.status = Status::fail (errno == EEXIST ? "exists" : "create_failed", rel); return d; }
+    Fd h (::openat (parent.fd, comps.back().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    struct stat st {};
+    if (! h.valid() || ::fstat (h.fd, &st) != 0) { d.status = Status::fail ("create_failed", rel); return d; }
+    d.identity = sld::fs::identityOf (st);
+    if (! containedPosix (parent.fd, root->identity)) { ::unlinkat (parent.fd, comps.back().c_str(), AT_REMOVEDIR); d.status = Status::fail ("containment_changed", rel); return d; }
+    d.token = randomToken() + randomToken();
+    {
+        const auto wr = createNew (rootId, rel + "/.sld-owned", std::vector<std::uint8_t> (d.token.begin(), d.token.end()));
+        if (! wr.status.ok) { d.status = Status::fail ("marker_failed", wr.status.error); return d; }
+    }
+    d.absPath = root->path + "/" + rel; d.status = Status::good();
+    return d;
+}
+
+Status SafeWriter::identityOf (const std::string& rootId, const std::string& rel, FileIdentity& out) const
+{
+    Status st; const Root* root = writableRootP (reg_, rootId, st); if (! root) return st;
+    std::vector<std::string> comps;
+    if (auto s = splitRelativePath (rel, comps); ! s.ok) return s;
+    Fd parent;
+    if (auto s = openParentP (*root, comps, false, parent); ! s.ok) return s;
+    struct stat e {};
+    if (::fstatat (parent.fd, comps.back().c_str(), &e, AT_SYMLINK_NOFOLLOW) != 0) return Status::fail ("missing", rel);
+    if (S_ISLNK (e.st_mode)) return Status::fail ("reparse_point", rel);
+    out = sld::fs::identityOf (e);
+    return Status::good();
+}
+
+Status SafeWriter::removeOwnedTree (const std::string& rootId, const std::string& rel, const FileIdentity& expected, const std::string& token) const
+{
+    if (! ownerTokenMatches (reg_, rootId, rel, token)) return Status::fail ("not_owned", rel + " (marker)");
+    Status st; const Root* root = writableRootP (reg_, rootId, st); if (! root) return st;
+    std::vector<std::string> comps;
+    if (auto s = splitRelativePath (rel, comps); ! s.ok) return s;
+    Fd parent;
+    if (auto s = openParentP (*root, comps, false, parent); ! s.ok) return s;
+    Fd h (::openat (parent.fd, comps.back().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    struct stat e {};
+    if (! h.valid() || ::fstat (h.fd, &e) != 0) return Status::fail ("missing", rel);
+    if (sld::fs::identityOf (e) != expected) return Status::fail ("not_owned", rel);
+    if (auto s = deleteTreeP (h.fd, 0); ! s.ok) return s;
+    struct stat again {};
+    if (::fstatat (parent.fd, comps.back().c_str(), &again, AT_SYMLINK_NOFOLLOW) != 0 || sld::fs::identityOf (again) != expected) return Status::fail ("not_owned", rel);
+    return ::unlinkat (parent.fd, comps.back().c_str(), AT_REMOVEDIR) == 0 ? Status::good() : Status::fail ("delete_failed", rel);
+}
+
+Status SafeWriter::publishOwned (const std::string& rootId, const std::string& fromRel, const std::string& toRel, const FileIdentity& expected) const
+{
+    Status st; const Root* root = writableRootP (reg_, rootId, st); if (! root) return st;
+    std::vector<std::string> fc, tc;
+    if (auto s = splitRelativePath (fromRel, fc); ! s.ok) return s;
+    if (auto s = splitRelativePath (toRel, tc); ! s.ok) return s;
+    Fd from, to;
+    if (auto s = openParentP (*root, fc, false, from); ! s.ok) return s;
+    if (auto s = openParentP (*root, tc, true, to); ! s.ok) return s;
+    struct stat e {};
+    if (::fstatat (from.fd, fc.back().c_str(), &e, AT_SYMLINK_NOFOLLOW) != 0) return Status::fail ("missing", fromRel);
+    if (S_ISLNK (e.st_mode) || sld::fs::identityOf (e) != expected) return Status::fail ("not_owned", fromRel);
+    if (! containedPosix (to.fd, root->identity) || ! containedPosix (from.fd, root->identity)) return Status::fail ("containment_changed", toRel);
+#if defined(__linux__) && defined(SYS_renameat2)
+    if (::syscall (SYS_renameat2, from.fd, fc.back().c_str(), to.fd, tc.back().c_str(), 1u /* RENAME_NOREPLACE */) != 0)
+        return Status::fail (errno == EEXIST ? "exists" : "publish_failed", toRel);
+#else
+    return Status::fail ("publish_unsupported", toRel);
+#endif
+    if (! containedPosix (to.fd, root->identity))
+    {
+        struct stat now {};
+        if (::fstatat (to.fd, tc.back().c_str(), &now, AT_SYMLINK_NOFOLLOW) == 0 && sld::fs::identityOf (now) == expected)
+            ::renameat (to.fd, tc.back().c_str(), from.fd, fc.back().c_str());   // move it back out of the foreign place
+        return Status::fail ("containment_changed", toRel + " (after publish)");
+    }
+    return Status::good();
+}
 
 WriteResult SafeWriter::createNew (const std::string& rootId, const std::string& rel, const std::vector<std::uint8_t>& bytes) const
 { return writeImpl (reg_, rootId, rel, vectorProducer (bytes), {}, false, testHook); }
@@ -672,6 +1041,25 @@ bool insideByIdentity (const std::string& path, const std::string& container)
     const auto c = ancestorIdentities (container);
     if (chain.empty() || c.empty()) return false;
     return std::find (chain.begin(), chain.end(), c.front()) != chain.end();
+}
+
+// reads the ownership marker of an owned directory (a small file we wrote; links are refused by the caller's walk)
+bool ownerTokenMatches (const RootRegistry& reg, const std::string& rootId, const std::string& rel, const std::string& token)
+{
+    const Root* root = reg.find (rootId);
+    if (! root || token.empty()) return false;
+    const auto loc = reg.locate (root->path + "/" + rel + "/.sld-owned");
+    if (! loc.status.ok || ! loc.root || loc.root->id != rootId || loc.links != 1) return false;
+    std::FILE* f = nullptr;
+#if defined(_WIN32)
+    std::string p = root->path + "\\" + rel + "\\.sld-owned"; for (auto& c : p) if (c == '/') c = '\\';
+    f = _wfopen (widen (p).c_str(), L"rb");
+#else
+    f = std::fopen ((root->path + "/" + rel + "/.sld-owned").c_str(), "rb");
+#endif
+    if (! f) return false;
+    char buf[128]; const size_t n = std::fread (buf, 1, sizeof buf, f); std::fclose (f);
+    return std::string (buf, n) == token;
 }
 
 const Root* RootRegistry::find (const std::string& id) const

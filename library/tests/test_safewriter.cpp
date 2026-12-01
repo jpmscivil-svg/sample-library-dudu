@@ -239,3 +239,68 @@ TEST (SafeWriter, LocateFindsTheRealRootByIdentity)
     }
     else sldt::note ("alias", "directory symlink not permitted here: " + ec.message());
 }
+
+// ---------------------------------------------------------------------------------------------------- N09 SLD-G1a-001
+// R-001: an attacker relocates a directory of the destination path into a source root at different stages of the write.
+// Required on every platform: no file of ours remains in the source, and the write never reports success unless the
+// file is really inside the declared root. Windows additionally refuses the relocation itself (locked chain).
+namespace
+{
+bool relocate (const fsys::path& from, const fsys::path& to)
+{
+    std::error_code ec; fsys::rename (from, to, ec);
+    return ! ec;
+}
+size_t filesUnder (const fsys::path& p)
+{
+    size_t n = 0; std::error_code ec;
+    for (auto it = fsys::recursive_directory_iterator (p, ec); ! ec && it != fsys::recursive_directory_iterator(); ++it) n += it->is_regular_file();
+    return n;
+}
+} // namespace
+
+TEST (SafeWriter, N09_001_RelocationIntoSourceAtEveryStage)
+{
+    for (const std::string stage : { "after_first_chunk", "before_publish" })
+        for (const bool moveRoot : { false, true })
+        {
+            Fixture f ("sw-reloc");
+            fsys::create_directories (f.exportDir / "sub");
+            SafeWriter w (f.reg);
+            bool moved = false;
+            w.testHook = [&] (const std::string& s)
+            {
+                if (s != stage) return;
+                moved = moveRoot ? relocate (f.exportDir, f.src / "stolen-root") : relocate (f.exportDir / "sub", f.src / "stolen");
+            };
+            const auto before = filesUnder (f.src);
+            const auto r = w.createNewStream ("export", "sub/out.wav", vectorProducer (std::vector<std::uint8_t> (3u << 20, 7)));
+            const auto after = filesUnder (f.src);
+            const std::string tag = stage + (moveRoot ? "_root" : "_sub");
+            sldt::note (tag, std::string ("moved=") + (moved ? "yes" : "no") + " status=" + (r.status.ok ? "ok" : r.status.error));
+            CHECK_EQ (after, before);                                  // nothing of ours is left in the source
+            if (moved) CHECK (! r.status.ok);                          // never a false success after a relocation
+            else CHECK (r.status.ok && fsys::exists (f.exportDir / "sub" / "out.wav"));
+#if defined(_WIN32)
+            CHECK (! moved);                                           // Windows: the locked chain refuses the move
+#endif
+        }
+}
+
+TEST (SafeWriter, N09_001_SwapToLinkDuringWrite)
+{
+    Fixture f ("sw-swap");
+    fsys::create_directories (f.exportDir / "sub");
+    SafeWriter w (f.reg);
+    bool swapped = false;
+    w.testHook = [&] (const std::string& s)
+    {
+        if (s != "after_first_chunk") return;
+        if (relocate (f.exportDir / "sub", f.src / "swapped")) swapped = makeDirLink (f.exportDir / "sub", f.src / "swapped");
+    };
+    const auto before = filesUnder (f.src);
+    const auto r = w.createNewStream ("export", "sub/out.wav", vectorProducer (std::vector<std::uint8_t> (2u << 20, 3)));
+    sldt::note ("swapped", swapped ? "yes" : "no");
+    CHECK_EQ (filesUnder (f.src), before);
+    if (swapped) CHECK (! r.status.ok);
+}

@@ -26,6 +26,7 @@
 
 namespace sld::worker
 {
+
 const char* kindName (CallResult::Kind k)
 {
     switch (k)
@@ -35,33 +36,6 @@ const char* kindName (CallResult::Kind k)
         case CallResult::Protocol: return "protocol"; case CallResult::Unavailable: return "unavailable";
     }
     return "?";
-}
-
-bool makeScratchDir (const std::string& dir, std::string& error)
-{
-    // create only the MISSING components (never "create" attempts on existing ancestors outside the data root)
-    namespace fsys = std::filesystem;
-    std::error_code ec;
-    const fsys::path target (std::u8string (dir.begin(), dir.end()));
-    std::vector<fsys::path> missing;
-    for (fsys::path p = target; ! p.empty() && ! fsys::exists (p, ec); p = p.parent_path())
-    {
-        missing.push_back (p);
-        if (p == p.parent_path()) break;
-    }
-    for (auto it = missing.rbegin(); it != missing.rend(); ++it)
-        if (! fsys::create_directory (*it, ec) && ec) { error = "mkdir_failed: " + ec.message(); return false; }
-#ifdef _WIN32
-    PSECURITY_DESCRIPTOR sd = nullptr;
-    if (! ConvertStringSecurityDescriptorToSecurityDescriptorW (L"S:(ML;OICI;NW;;;LW)", SDDL_REVISION_1, &sd, nullptr)) { error = "sddl_failed"; return false; }
-    PACL sacl = nullptr; BOOL present = FALSE, defaulted = FALSE;
-    GetSecurityDescriptorSacl (sd, &present, &sacl, &defaulted);
-    std::wstring w = plat::widen (dir);
-    const DWORD rc = SetNamedSecurityInfoW (w.data(), SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION, nullptr, nullptr, nullptr, sacl);
-    LocalFree (sd);
-    if (rc != ERROR_SUCCESS) { error = "label_failed:" + std::to_string (rc); return false; }
-#endif
-    return true;
 }
 
 #ifdef _WIN32
@@ -179,6 +153,8 @@ Worker::~Worker()
 #else
 std::unique_ptr<Worker> Worker::spawn (const std::string& exe, const std::string& role, const WorkerLimits& lim, const std::string& scratch, std::string& error)
 {
+    static const bool ignoredSigpipe = [] { ::signal (SIGPIPE, SIG_IGN); return true; }();   // a dead worker = write error, not a signal
+    (void) ignoredSigpipe;
     std::unique_ptr<Worker> w (new Worker());
     w->role_ = role; w->lim_ = lim;
     int toChild[2], fromChild[2];
@@ -258,6 +234,11 @@ void Worker::readerLoop()
         const auto st = readFrame (fromChild_, f);
         std::lock_guard<std::mutex> l (m_);
         if (st != ReadStatus::Ok) { readerDone_ = true; readerStatus_ = st; cv_.notify_all(); return; }
+        queuedBytes_ += f.size() + 64;
+        if (queuedBytes_ > lim_.maxQueuedBytes)
+        {   // the host stops reading: the worker is killed by the caller as a protocol violation
+            queueOverflow_ = true; readerDone_ = true; frames_.clear(); queuedBytes_ = 0; cv_.notify_all(); return;
+        }
         frames_.push_back (std::move (f));
         cv_.notify_all();
     }
@@ -273,24 +254,39 @@ bool Worker::alive()
 
 bool Worker::post (mj::Value request, std::int64_t& id)
 {
-    if (! alive()) return false;
+    if (busy_ || ! alive()) return false;                        // one outstanding request per worker
     id = nextId_++;
     request.set ("id", mj::Value::integer (id));
-    return writeFrame (toChild_, mj::write (request));
+    const auto text = mj::write (request);
+    if (text.size() > (1u << 20)) return false;                  // requests stay far below the pipe buffer
+    busy_ = true;
+    if (! writeFrame (toChild_, text)) { busy_ = false; return false; }
+    return true;
 }
 
 CallResult Worker::call (mj::Value request, int totalTimeoutMs)
 {
     std::int64_t id = 0;
-    if (! post (std::move (request), id)) { CallResult r; r.kind = alive() ? CallResult::Protocol : CallResult::Crashed; r.detail = "send_failed"; return r; }
+    if (! post (std::move (request), id))
+    {
+        CallResult r;
+        r.kind = busy_ ? CallResult::Unavailable : alive() ? CallResult::Protocol : CallResult::Crashed;
+        r.detail = busy_ ? "busy" : "send_failed";
+        return r;
+    }
     return wait (id, totalTimeoutMs);
 }
 
+// N09 SLD-G1a-006: deadlines (stall, total, memory) are checked on EVERY iteration before any frame is handled, at
+// most a bounded batch of frames is handled per iteration, stale/unknown frames never count as progress, progress
+// counts only when it increases, the host-side queue is bounded in bytes, and the frame schema is strict.
 CallResult Worker::wait (std::int64_t id, int totalTimeoutMs, bool returnOnFirstNonProgress)
 {
+    struct Idle { bool& b; ~Idle() { b = false; } } idle { busy_ };
     CallResult res;
     const auto start = plat::nowMs();
     auto lastProgress = start; std::int64_t lastBytes = -1;
+    std::uint64_t stale = 0;
     auto fatal = [&] (CallResult::Kind k, std::string why)
     {
         kill();
@@ -300,33 +296,59 @@ CallResult Worker::wait (std::int64_t id, int totalTimeoutMs, bool returnOnFirst
     };
     for (;;)
     {
-        std::string frame; bool done = false; ReadStatus rst = ReadStatus::Ok;
+        const auto now = plat::nowMs();
+        if (const auto rss = residentBytes(); rss > lim_.memoryBytes) return fatal (CallResult::Limit, "rss_over_limit:" + std::to_string (rss));
+        if (lim_.stallMs > 0 && now - lastProgress > lim_.stallMs) return fatal (CallResult::Stalled, "no_progress_ms:" + std::to_string (now - lastProgress));
+        if (totalTimeoutMs > 0 && now - start > totalTimeoutMs) return fatal (CallResult::Timeout, "total_ms:" + std::to_string (now - start));
+
+        std::deque<std::string> batch; bool done = false, overflow = false; ReadStatus rst = ReadStatus::Ok;
         {
             std::unique_lock<std::mutex> l (m_);
             cv_.wait_for (l, std::chrono::milliseconds (10), [&] { return ! frames_.empty() || readerDone_; });
-            if (! frames_.empty()) { frame = std::move (frames_.front()); frames_.pop_front(); }
-            else if (readerDone_) { done = true; rst = readerStatus_; }
+            for (int k = 0; k < 64 && ! frames_.empty(); ++k)
+            {
+                queuedBytes_ -= std::min (queuedBytes_, frames_.front().size() + 64);
+                batch.push_back (std::move (frames_.front())); frames_.pop_front();
+            }
+            if (batch.empty() && readerDone_) { done = true; rst = readerStatus_; overflow = queueOverflow_; }
         }
-        if (! frame.empty())
+        for (auto& frame : batch)
         {
             mj::Value v; std::string err;
-            if (! mj::parse (frame, v, err) || v.type != mj::Type::Object) return fatal (CallResult::Protocol, "bad_json_frame");
-            if (v.get ("id").i != id) continue;                         // stale frame from an earlier request
+            if (! mj::parse (frame, v, err, 16) || v.type != mj::Type::Object) return fatal (CallResult::Protocol, "bad_json_frame");
+            if (v.get ("id").type != mj::Type::Int) return fatal (CallResult::Protocol, "frame_without_id");
+            const auto fid = v.get ("id").i;
+            if (fid > id) return fatal (CallResult::Protocol, "frame_for_unknown_request");
+            if (fid < id)
+            {
+                if (++stale > lim_.maxStaleFrames) return fatal (CallResult::Protocol, "stale_frame_flood");
+                continue;                                          // late frame of an earlier, finished request
+            }
             if (v.get ("progress").type == mj::Type::Int)
             {
+                if (v.o.size() != 2 || v.get ("progress").i < 0) return fatal (CallResult::Protocol, "bad_progress_frame");
                 if (v.get ("progress").i > lastBytes) { lastBytes = v.get ("progress").i; lastProgress = plat::nowMs(); }
             }
             else if (v.get ("ok").type == mj::Type::Bool)
             {
-                if (v.get ("ok").b) { res.kind = CallResult::Ok; res.result = v.get ("result"); }
-                else { res.kind = CallResult::Error; res.detail = v.get ("error").s; }
+                if (v.get ("ok").b)
+                {
+                    if (v.o.size() != 3 || v.get ("result").type == mj::Type::Null) return fatal (CallResult::Protocol, "bad_result_frame");
+                    res.kind = CallResult::Ok; res.result = v.get ("result");
+                }
+                else
+                {
+                    if (v.o.size() != 3 || v.get ("error").type != mj::Type::String) return fatal (CallResult::Protocol, "bad_error_frame");
+                    res.kind = CallResult::Error; res.detail = v.get ("error").s;
+                }
                 return res;
             }
             else if (returnOnFirstNonProgress) { res.kind = CallResult::Ok; res.result = v; return res; }
-            continue;
+            else return fatal (CallResult::Protocol, "unknown_frame");
         }
         if (done)
         {
+            if (overflow) return fatal (CallResult::Protocol, "queue_over_budget");
             if (rst == ReadStatus::TooLarge) return fatal (CallResult::Protocol, "oversized_frame");
             // pipe closed: the worker exited; collect its exit code
             int code = 0; bool sig = false;
@@ -337,42 +359,67 @@ CallResult Worker::wait (std::int64_t id, int totalTimeoutMs, bool returnOnFirst
             else { res.kind = CallResult::Crashed; res.detail = std::string (sig ? "signal " : "exit ") + std::to_string (code); }
             return res;
         }
-        const auto now = plat::nowMs();
-        if (const auto rss = residentBytes(); rss > lim_.memoryBytes) return fatal (CallResult::Limit, "rss_over_limit:" + std::to_string (rss));
-        if (lim_.stallMs > 0 && now - lastProgress > lim_.stallMs) return fatal (CallResult::Stalled, "no_progress_ms:" + std::to_string (now - lastProgress));
-        if (totalTimeoutMs > 0 && now - start > totalTimeoutMs) return fatal (CallResult::Timeout, "total_ms:" + std::to_string (now - start));
     }
 }
 
-WorkerPool::WorkerPool (std::string exe, std::string scratchRoot, WorkerLimits lim, int maxWorkers)
-    : exe_ (std::move (exe)), scratchRoot_ (std::move (scratchRoot)), lim_ (lim), max_ (std::clamp (maxWorkers, 1, kMaxWorkersTotal)) {}
+WorkerPool::WorkerPool (std::string exe, const fs::SafeWriter* writer, std::string dataRootId, WorkerLimits lim, int maxWorkers)
+    : exe_ (std::move (exe)), writer_ (writer), dataRoot_ (std::move (dataRootId)), lim_ (lim), max_ (std::clamp (maxWorkers, 1, kMaxWorkersTotal)) {}
+
+WorkerPool::~WorkerPool()
+{
+    for (auto& s : workers_) { s.w.reset(); cleanup (s); }
+}
+
+void WorkerPool::cleanup (Slot& s)
+{
+    if (writer_ && ! s.scratchRel.empty()) writer_->removeOwnedTree (dataRoot_, s.scratchRel, s.scratchId, s.scratchToken);
+    s.scratchRel.clear();
+}
 
 int WorkerPool::liveCount()
 {
-    workers_.erase (std::remove_if (workers_.begin(), workers_.end(), [] (auto& w) { return ! w->alive(); }), workers_.end());
+    for (auto it = workers_.begin(); it != workers_.end();)
+    {
+        if (! it->w->alive()) { it->w.reset(); cleanup (*it); it = workers_.erase (it); }
+        else ++it;
+    }
     return (int) workers_.size();
+}
+
+std::string WorkerPool::scratchOf (const Worker* w) const
+{
+    for (auto& s : workers_) if (s.w.get() == w) return s.scratchAbs;
+    return {};
 }
 
 Worker* WorkerPool::get (const std::string& role, std::string& error)
 {
     liveCount();
-    for (auto& w : workers_) if (w->role() == role) return w.get();
+    for (auto& s : workers_)
+        if (s.w->role() == role)
+        {
+            if (s.w->busy()) { error = "worker_busy"; return nullptr; }
+            return s.w.get();
+        }
     if ((int) workers_.size() >= max_) { error = "worker_cap_reached"; return nullptr; }
-    std::string scratch;
-    if (! scratchRoot_.empty())
+    Slot slot;
+    std::string scratchAbs;
+    if (writer_)
     {
-        scratch = scratchRoot_ + "/" + role + "-" + std::to_string (plat::nowMs());
-        if (! makeScratchDir (scratch, error)) return nullptr;
+        slot.scratchRel = "scratch/" + role + "-" + std::to_string (plat::nowMs()) + "-" + std::to_string (++counter_);
+        const auto d = writer_->makePrivateDir (dataRoot_, slot.scratchRel, true);
+        if (! d.status.ok) { error = "scratch_refused: " + d.status.error + " " + d.status.detail; return nullptr; }
+        slot.scratchId = d.identity; scratchAbs = d.absPath; slot.scratchAbs = d.absPath; slot.scratchToken = d.token;
     }
-    auto w = Worker::spawn (exe_, role, lim_, scratch, error);
-    if (! w) return nullptr;
-    workers_.push_back (std::move (w));
-    return workers_.back().get();
+    slot.w = Worker::spawn (exe_, role, lim_, scratchAbs, error);
+    if (! slot.w) { cleanup (slot); return nullptr; }
+    workers_.push_back (std::move (slot));
+    return workers_.back().w.get();
 }
 
 void WorkerPool::retire (Worker* w)
 {
     for (auto it = workers_.begin(); it != workers_.end(); ++it)
-        if (it->get() == w) { (*it)->kill(); workers_.erase (it); return; }
+        if (it->w.get() == w) { it->w->kill(); it->w.reset(); cleanup (*it); workers_.erase (it); return; }
 }
 } // namespace sld::worker

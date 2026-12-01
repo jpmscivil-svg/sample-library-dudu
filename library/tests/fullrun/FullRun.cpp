@@ -61,7 +61,7 @@ int run (const fsys::path& base, const std::string& exe, bool negativeControl)
     fs::SafeWriter w (reg);
     store::UserData ud; if (auto r = ud.open (reg, "data"); ! r.ok) return fail ("userdata " + r.message);
     store::Index idx; if (auto r = idx.open (reg, "data"); ! r.ok) return fail ("index " + r.message);
-    worker::WorkerPool pool (exe, s8 (base / "AppData" / "scratch"));
+    worker::WorkerPool pool (exe, &w, "data");
     worker::Quarantine q (idx.db());
     worker::Dispatcher d (pool, q);
     // scan every file through the workers

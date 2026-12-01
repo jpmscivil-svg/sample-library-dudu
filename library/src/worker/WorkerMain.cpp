@@ -375,6 +375,28 @@ bool testOp (std::int64_t id, const std::string& op, const mj::Value& req)
         return true;
     }
     if (op == "test_badjson") { writeFrame (gOut, "{\"id\":"); return true; }
+    // N09 SLD-G1a-006 adversarial frames
+    if (op == "test_flood_stale")       // frames for an older request id, forever
+    {
+        const std::string big (req.get ("bytes").i > 0 ? (size_t) req.get ("bytes").i : 16, 'x');
+        for (;;) { auto r = reply (id - 1); r.set ("progress", mj::Value::integer (1)); writeFrame (gOut, mj::write (r)); if (big.size() > 16) writeFrame (gOut, "{\"id\":" + std::to_string (id - 1) + ",\"progress\":\"" + big + "\"}"); }
+    }
+    if (op == "test_flood_same_progress") { for (;;) sendProgress (id, 5); }
+    if (op == "test_flood_big")         // valid but huge frames that the host must not queue without limit
+    {
+        const std::string big ((size_t) 15 << 20, 'y');
+        for (;;) { mj::Value r = reply (id - 1); r.set ("pad", mj::Value::string (big)); writeFrame (gOut, mj::write (r)); }
+    }
+    if (op == "test_unknown_frame") { auto r = reply (id); r.set ("surprise", mj::Value::integer (1)); send (r); std::this_thread::sleep_for (std::chrono::seconds (60)); return true; }
+    if (op == "test_future_id") { auto r = reply (id + 5); r.set ("ok", mj::Value::boolean (true)); r.set ("result", mj::Value::integer (1)); send (r); std::this_thread::sleep_for (std::chrono::seconds (60)); return true; }
+    if (op == "test_partial_then_exit") { const unsigned char hdr[4] = { 100, 0, 0, 0 }; 
+#ifdef _WIN32
+        DWORD w; WriteFile ((HANDLE) gOut, hdr, 4, &w, nullptr); WriteFile ((HANDLE) gOut, "{\"id\"", 6, &w, nullptr);
+#else
+        (void) ! ::write (gOut, hdr, 4); (void) ! ::write (gOut, "{\"id\"", 6);
+#endif
+        std::_Exit (0); }
+    if (op == "test_slow_ok") { std::this_thread::sleep_for (std::chrono::milliseconds (req.get ("ms").i)); sendResult (id, mj::Value::integer (1)); return true; }
     if (op == "test_trywrite")
     {
         const std::string p = req.get ("path").s;

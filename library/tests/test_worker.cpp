@@ -121,7 +121,8 @@ TEST (Worker, CrashQuarantinesUntilTheFileChanges)
     writeFile (e.src / "evil.wav", 1000);
     store::Index idx; CHECK (idx.open (e.reg, "data").ok);
     Quarantine q (idx.db());
-    WorkerPool pool (kTestWorker, (e.data / "scratch").string());
+    fs::SafeWriter sw (e.reg);
+    WorkerPool pool (kTestWorker, &sw, "data");
     Dispatcher d (pool, q);
     const auto path = (e.src / "evil.wav").string();
     auto r1 = d.run ("test_crash", path, "src:evil.wav", 10000);
@@ -148,7 +149,8 @@ TEST (Worker, MemoryLimitKillsTheWorker)
     writeFile (e.src / "a.wav", 100);
     store::Index idx; CHECK (idx.open (e.reg, "data").ok);
     Quarantine q (idx.db());
-    WorkerPool pool (kTestWorker, (e.data / "scratch").string());
+    fs::SafeWriter sw (e.reg);
+    WorkerPool pool (kTestWorker, &sw, "data");
     std::string err;
     Worker* w = pool.get ("scan", err);
     CHECK (w != nullptr); if (! w) return;
@@ -207,7 +209,8 @@ TEST (Worker, ProtocolViolationsKillTheWorker)
 TEST (Worker, AtMostTwoWorkersInTotal)
 {
     Env e ("w-cap");
-    WorkerPool pool (kTestWorker, (e.data / "scratch").string(), {}, 5);
+    fs::SafeWriter sw (e.reg);
+    WorkerPool pool (kTestWorker, &sw, "data", {}, 5);
     CHECK_EQ (pool.maxWorkers(), 2);                                                        // owner budget: 2 x 512 MB
     std::string err;
     CHECK (pool.get ("scan", err) != nullptr);
@@ -226,9 +229,11 @@ TEST (Worker, LowIntegrityWorkerCannotWriteOwnerFolders)
     sldt::skip ("Windows-only: integrity levels do not exist on Linux (CI evidence is the Windows job)");
 #else
     Env e ("w-lowil");
-    const auto scratch = (e.data / "scratch" / "t").string();
+    fs::SafeWriter sw (e.reg);
+    const auto sd = sw.makePrivateDir ("data", "scratch/t", true);
+    CHECK (sd.status.ok);
+    const auto scratch = sd.absPath;
     std::string err;
-    CHECK (makeScratchDir (scratch, err));
     auto w = Worker::spawn (kTestWorker, "scan", {}, scratch, err);
     CHECK (w != nullptr); if (! w) return;
     auto tw = [&] (const fsys::path& p) { auto r = req ("test_trywrite"); r.set ("path", mj::Value::string (p.string())); return w->call (r, 10000); };
@@ -266,4 +271,104 @@ TEST (Worker, StableReadDeniesOrDetectsConcurrentWrites)
     CHECK (! done.result.get ("stable").b);                                                 // Linux: detected, not prevented
     CHECK (! done.result.get ("write_denied_during_read").b);
 #endif
+}
+
+// ---------------------------------------------------------------------------------------------------- N09 SLD-G1a-006
+TEST (Worker, N09_006_FloodsAndMalformedFramesCannotBypassDeadlines)
+{
+    std::string err;
+    auto run = [&] (const std::string& op, WorkerLimits lim, int total, mj::Value extra = mj::Value::object())
+    {
+        auto w = Worker::spawn (kTestWorker, "scan", lim, "", err);
+        CallResult r; if (! w) return r;
+        auto q = req (op); for (auto& kv : extra.o) q.set (kv.first, kv.second);
+        const auto t0 = plat::nowMs();
+        r = w->call (q, total);
+        sldt::note (op, std::string (kindName (r.kind)) + " " + r.detail + " after " + std::to_string (plat::nowMs() - t0) + " ms");
+        CHECK (! w->alive());
+        return r;
+    };
+    WorkerLimits fast; fast.stallMs = 300;
+    // continuous stale frames never count as progress: the stall watchdog or the stale limit ends the call
+    { auto r = run ("test_flood_stale", fast, 5000); CHECK (r.kind == CallResult::Stalled || (r.kind == CallResult::Protocol && r.detail == "stale_frame_flood")); }
+    { WorkerLimits l = fast; l.maxStaleFrames = 1u << 30; auto r = run ("test_flood_stale", l, 5000); CHECK_EQ ((int) r.kind, (int) CallResult::Stalled); }
+    // repeated identical progress is not progress
+    { auto r = run ("test_flood_same_progress", fast, 5000); CHECK_EQ ((int) r.kind, (int) CallResult::Stalled); }
+    // the host never queues more than its byte budget
+    { WorkerLimits l; l.stallMs = 5000; l.maxQueuedBytes = 40u << 20; auto r = run ("test_flood_big", l, 20000); CHECK (r.kind == CallResult::Protocol || r.kind == CallResult::Stalled); }
+    // unknown frame kinds and frames for requests that were never sent are protocol violations
+    CHECK_EQ ((int) run ("test_unknown_frame", fast, 5000).kind, (int) CallResult::Protocol);
+    CHECK_EQ ((int) run ("test_future_id", fast, 5000).kind, (int) CallResult::Protocol);
+    // a partial frame then exit is a crash, never a result
+    CHECK_EQ ((int) run ("test_partial_then_exit", fast, 5000).kind, (int) CallResult::Crashed);
+}
+
+TEST (Worker, N09_006_OneCallerPerWorker)
+{
+    Env e ("w-lease");
+    fs::SafeWriter sw (e.reg);
+    WorkerPool pool (kTestWorker, &sw, "data");
+    std::string err;
+    Worker* w = pool.get ("scan", err);
+    CHECK (w != nullptr); if (! w) return;
+    auto slow = req ("test_slow_ok"); slow.set ("ms", mj::Value::integer (400));
+    std::int64_t id = 0;
+    CHECK (w->post (slow, id));
+    CHECK (w->busy());
+    CHECK (pool.get ("scan", err) == nullptr); CHECK_EQ (err, std::string ("worker_busy"));     // no second caller
+    std::int64_t id2 = 0; CHECK (! w->post (req ("selfcheck"), id2));
+    auto r = w->wait (id, 5000);
+    CHECK_EQ ((int) r.kind, (int) CallResult::Ok);
+    CHECK (! w->busy());
+    CHECK (pool.get ("scan", err) == w);
+    // the scratch directory is private, inside the data root, and removed when the worker is retired
+    const auto scratch = pool.scratchOf (w);
+    CHECK (! scratch.empty()); CHECK (fsys::exists (fsys::path (scratch)));
+    pool.retire (w);
+    CHECK (! fsys::exists (fsys::path (scratch)));
+}
+
+// ---------------------------------------------------------------------------------------------------- N09 SLD-G1a-002
+TEST (Worker, N09_002_ScratchNeverFollowsALinkIntoASource)
+{
+    Env e ("w-scratchlink");
+    // R-002: data/scratch is a link to the source root
+    fsys::remove_all (e.data / "scratch");
+    std::error_code ec; fsys::create_directory_symlink (e.src, e.data / "scratch", ec);
+#if defined(_WIN32)
+    if (ec) { const std::string cmd = "cmd /c mklink /J \"" + (e.data / "scratch").string() + "\" \"" + e.src.string() + "\" >NUL 2>&1"; ec.clear(); if (std::system (cmd.c_str()) != 0) ec = std::make_error_code (std::errc::not_supported); }
+#endif
+    if (ec) { sldt::skip ("cannot create a directory link here"); return; }
+    const auto before = snapshot (e.src);
+    fs::SafeWriter sw (e.reg);
+    WorkerPool pool (kTestWorker, &sw, "data");
+    std::string err;
+    Worker* w = pool.get ("scan", err);
+    CHECK (w == nullptr);
+    CHECK (err.find ("scratch_refused") == 0);
+    sldt::note ("refusal", err);
+    CHECK_EQ (snapshot (e.src), before);
+    // a pre-created name is refused too (never adopted)
+    fsys::remove (e.data / "scratch");
+    fsys::create_directories (e.data / "scratch" / "taken");
+    CHECK_EQ (sw.makePrivateDir ("data", "scratch/taken").status.error, std::string ("exists"));
+    // cleanup never follows a link planted inside our own scratch
+    auto d = sw.makePrivateDir ("data", "scratch/mine");
+    CHECK (d.status.ok);
+    fsys::create_directory_symlink (e.src, fsys::path (d.absPath) / "evil", ec);
+    std::ofstream (fsys::path (d.absPath) / "f.tmp") << "x";
+    CHECK (sw.removeOwnedTree ("data", "scratch/mine", d.identity, d.token).ok);
+    CHECK (! fsys::exists (fsys::path (d.absPath)));
+    CHECK_EQ (snapshot (e.src), before);
+    // and never removes a directory that is not the one we created
+    auto d2 = sw.makePrivateDir ("data", "scratch/other");
+    CHECK (d2.status.ok); sldt::note ("d2", d2.absPath + " " + d2.status.error);
+    std::error_code rmEc; fsys::remove_all (fsys::path (d2.absPath), rmEc); fsys::create_directory (fsys::path (d2.absPath), rmEc);
+    { std::ofstream (fsys::path (d2.absPath) / "keep.txt") << "someone else's"; }
+    sldt::note ("recreate", rmEc.message() + " exists=" + std::to_string (fsys::exists (fsys::path (d2.absPath))));
+    sldt::note ("keep_before", std::to_string (fsys::exists (fsys::path (d2.absPath) / "keep.txt")));
+    const auto rr = sw.removeOwnedTree ("data", "scratch/other", d2.identity, d2.token);
+    sldt::note ("remove", rr.error + " | " + rr.detail);
+    CHECK (rr.error.rfind ("not_owned", 0) == 0);
+    CHECK (fsys::exists (fsys::path (d2.absPath) / "keep.txt"));
 }

@@ -43,10 +43,11 @@ bool writeAll (PipeHandle h, const void* buf, std::size_t n)
     {
 #ifdef _WIN32
         DWORD w = 0;
-        if (! WriteFile ((HANDLE) h, p + done, (DWORD) (n - done > (1u << 20) ? (1u << 20) : n - done), &w, nullptr)) return false;
+        if (! WriteFile ((HANDLE) h, p + done, (DWORD) (n - done > (1u << 20) ? (1u << 20) : n - done), &w, nullptr) || w == 0) return false;
 #else
         const ssize_t w = ::write (h, p + done, n - done);
         if (w < 0) { if (errno == EINTR) continue; return false; }
+        if (w == 0) return false;                                  // no progress: never spin
 #endif
         done += (std::size_t) w;
     }

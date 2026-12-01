@@ -53,7 +53,7 @@ struct World
         CHECK (reg.add ("exp1", s8 (exp1), fs::RootKind::Export).ok);
         CHECK (reg.add ("exp2", s8 (exp2), fs::RootKind::Export).ok);
         w = std::make_unique<fs::SafeWriter> (reg);
-        pool = std::make_unique<worker::WorkerPool> (s8 (app / exe.filename()), s8 (data / "scratch"));
+        pool = std::make_unique<worker::WorkerPool> (s8 (app / exe.filename()), w.get(), "data");
     }
 };
 
@@ -265,7 +265,7 @@ TEST (Export, TAsset1_ReferencedKit)
     fsys::create_directories (W.base / "AppData2");
     CHECK (reg2.add ("data", s8 (W.base / "AppData2"), fs::RootKind::Data).ok);
     const fsys::path exe (SLD_PRODUCT_EXE);
-    worker::WorkerPool pool2 (exe.string(), "");
+    worker::WorkerPool pool2 (exe.string());
     kit::Validator v2 (reg2, pool2);
     auto vr = v2.validateKit (k3);
     CHECK (! vr.ok);

@@ -42,7 +42,7 @@ bool AppModel::open (const std::string& dataDir, const std::string& exePath, std
         const auto id = std::get<std::string> (r[0]); const auto path = std::get<std::string> (r[1]); const auto kind = std::get<std::string> (r[2]);
         if (auto s = reg_.add (id, path, kindFrom (kind)); ! s.ok) failed_.push_back ({ id, path, kind, s.error });
     }
-    pool_ = std::make_unique<worker::WorkerPool> (exe_, s8 (p8 (dataDir_) / "scratch"));
+    pool_ = std::make_unique<worker::WorkerPool> (exe_, writer_.get(), "data");
     return true;
 }
 
