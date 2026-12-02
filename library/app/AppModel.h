@@ -22,7 +22,13 @@ public:
     std::string dataDir() const { return dataDir_; }
     std::string appDir() const { return appDir_; }
 
-    fs::Status addSource (const std::string& path);
+    // L0b T-ID-4 (N01 §5.2): a folder with the identity of an OFFLINE saved source is that source come back under
+    // another path (relabelled drive): it is reattached under its own id (status detail "relabelled:<id>"). A folder
+    // whose bounded read-only signature (names/kinds/sizes of its first two levels) equals a saved source's but whose
+    // identity differs may be a clone or copy: with SameAs::Ask it is NOT added ("possible_clone_or_copy"), and the
+    // owner decides; SameAs::NewRoot adds it as a separate root. Nothing is ever merged automatically.
+    enum class SameAs { Ask, NewRoot };
+    fs::Status addSource (const std::string& path, SameAs choice = SameAs::Ask);
     fs::Status setAssets (const std::string& path);    // must be outside the app folder and the data root
     fs::Status addExport (const std::string& path);
     std::vector<RootRow> roots();
@@ -41,7 +47,7 @@ public:
     const std::string& bootstrapWal() const { return bootWal_; }     // what the bootstrap snapshot recovered from the WAL
 
 private:
-    fs::Status addRoot (const std::string& path, fs::RootKind kind, const std::string& prefix);
+    fs::Status addRoot (const std::string& path, fs::RootKind kind, const std::string& prefix, std::string* idOut = nullptr);
     std::string dataDir_, appDir_, exe_;
     fs::RootRegistry reg_;
     std::unique_ptr<fs::SafeWriter> writer_;

@@ -83,6 +83,9 @@ public:
     // writable root lies inside it, and callers must then fail closed.
     Status addOffline (const std::string& id, const std::string& path, RootKind kind, const FileIdentity& identity);
     const std::vector<Root>& offline() const { return offline_; }
+    // L0b T-ID-4: an offline saved root has come back under ANOTHER path (relabelled drive: same identity). It is
+    // registered again under its own id at the new path, only if the folder there has exactly the saved identity.
+    Status promoteOffline (const std::string& id, const std::string& newPath);
     // N11 SLD-G1a-017: one authoritative protection set - every online source/protected root plus every offline or
     // replaced identity. SafeWriter refuses to enter (or create inside) a directory with a protected identity, wherever
     // it now sits, including the ancestors of a writable root.

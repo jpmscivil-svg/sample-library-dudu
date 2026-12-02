@@ -65,7 +65,7 @@ struct ScanReport
     std::string error;                                  // store failure (the scan stops; nothing uncommitted is claimed)
     std::int64_t generation = 0;
     std::int64_t dirs = 0, unreadableDirs = 0, goneDirs = 0;
-    std::int64_t files = 0, identified = 0, unchanged = 0, missing = 0;
+    std::int64_t files = 0, identified = 0, unchanged = 0, missing = 0, moved = 0;
     std::int64_t unstable = 0, busy = 0, unsupported = 0, failed = 0, quarantined = 0;
     std::int64_t links = 0, others = 0, skippedNames = 0;
 };

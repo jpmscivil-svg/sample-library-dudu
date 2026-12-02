@@ -1,4 +1,6 @@
 #include "AppModel.h"
+#include "sd/Sha256.h"
+#include <algorithm>
 #include "util/Platform.h"
 #include <ctime>
 #include <filesystem>
@@ -184,9 +186,10 @@ bool AppModel::open (const std::string& dataDir, const std::string& exePath, std
     return true;
 }
 
-fs::Status AppModel::addRoot (const std::string& path, fs::RootKind kind, const std::string& prefix)
+fs::Status AppModel::addRoot (const std::string& path, fs::RootKind kind, const std::string& prefix, std::string* idOut)
 {
-    const std::string id = prefix + "-" + std::to_string (std::time (nullptr)) + "-" + std::to_string (reg_.roots().size());
+    const std::string id = prefix + "-" + std::to_string (std::time (nullptr)) + "-" + std::to_string (reg_.roots().size() + reg_.offline().size());
+    if (idOut) *idOut = id;
     if (auto s = reg_.add (id, path, kind); ! s.ok) return s;
     const auto& ident = reg_.find (id)->identity;
     store::Db::Tx tx (ud_.db());
@@ -204,7 +207,75 @@ fs::Status AppModel::addRoot (const std::string& path, fs::RootKind kind, const 
     return fs::Status::good();
 }
 
-fs::Status AppModel::addSource (const std::string& path) { return addRoot (path, fs::RootKind::Source, "src"); }
+namespace
+{
+// bounded and read-only: names, kinds and sizes of the root's first two levels (at most 512 entries), sorted. Too little
+// content (fewer than 4 entries, or no non-empty file) gives no signature: an empty folder is never "the same" as
+// another empty folder.
+std::string rootSignature (const std::string& path, const fs::FileIdentity& id)
+{
+    std::vector<std::string> items; bool anyData = false;
+    auto top = fs::listBeneath (path, id, "", 4096);
+    if (! top.status.ok) return {};
+    for (auto& e : top.entries)
+    {
+        if (items.size() >= 512) break;
+        items.push_back ("1|" + e.name + "|" + std::to_string ((int) e.kind) + "|" + (e.kind == fs::DirEntry::File ? std::to_string (e.size) : std::string ("-")));
+        anyData |= e.kind == fs::DirEntry::File && e.size > 0;
+        if (e.kind != fs::DirEntry::Dir) continue;
+        auto sub = fs::listBeneath (path, id, e.name, 4096);
+        if (! sub.status.ok) continue;
+        for (auto& c : sub.entries)
+        {
+            if (items.size() >= 512) break;
+            items.push_back ("2|" + e.name + "/" + c.name + "|" + std::to_string ((int) c.kind) + "|" + (c.kind == fs::DirEntry::File ? std::to_string (c.size) : std::string ("-")));
+            anyData |= c.kind == fs::DirEntry::File && c.size > 0;
+        }
+    }
+    if (items.size() < 4 || ! anyData) return {};
+    std::sort (items.begin(), items.end());
+    sd::Sha256 h;
+    for (auto& it : items) { h.update (it.data(), it.size()); h.update ("\n", 1); }
+    return "sig1:" + h.finishHex();
+}
+} // namespace
+
+fs::Status AppModel::addSource (const std::string& path, SameAs choice)
+{
+    const auto st = plat::statNoFollow (path);
+    if (! st.ok || ! st.isDir) return addRoot (path, fs::RootKind::Source, "src");          // add() reports the problem
+    const fs::FileIdentity ident { st.volume, st.idHigh, st.idLow };
+    // relabelled drive: the identity of an offline saved source (never a "-previous" replaced identity)
+    std::vector<fs::Root> off = reg_.offline();
+    for (const auto& o : off)
+    {
+        if (o.identity != ident || o.kind != fs::RootKind::Source || (o.id.size() >= 9 && o.id.compare (o.id.size() - 9, 9, "-previous") == 0)) continue;
+        if (auto s = reg_.promoteOffline (o.id, path); ! s.ok) return s;
+        store::Db::Tx tx (ud_.db());
+        auto r = tx.active() ? ud_.db().run ("UPDATE roots SET path = ? WHERE id = ?", { path, o.id }) : store::DbResult { false, 0, tx.beginResult().message };
+        if (r.ok) r = tx.commit();
+        if (! r.ok)
+        {   // fail closed: back to offline under its saved identity
+            reg_.remove (o.id); reg_.addOffline (o.id, o.path, o.kind, o.identity);
+            return fs::Status::fail ("root_not_saved", r.message);
+        }
+        failed_.erase (std::remove_if (failed_.begin(), failed_.end(), [&] (const RootRow& f) { return f.id == o.id; }), failed_.end());
+        auto ok = fs::Status::good(); ok.detail = "relabelled:" + o.id;
+        return ok;
+    }
+    const auto sig = rootSignature (path, ident);
+    if (choice == SameAs::Ask && ! sig.empty())
+    {
+        std::vector<store::Row> same;
+        ud_.db().query ("SELECT id, path FROM roots WHERE kind = 'source' AND marker_hash = ?", { sig }, same);
+        if (! same.empty())
+            return fs::Status::fail ("possible_clone_or_copy", std::get<std::string> (same[0][0]) + " (" + std::get<std::string> (same[0][1]) + ")");
+    }
+    std::string id;
+    if (auto s = addRoot (path, fs::RootKind::Source, "src", &id); ! s.ok) return s;
+    if (! sig.empty()) ud_.db().run ("UPDATE roots SET marker_hash = ? WHERE id = ?", { sig, id });
+    return fs::Status::good();
+}
 fs::Status AppModel::addExport (const std::string& path) { return addRoot (path, fs::RootKind::Export, "exp"); }
 
 fs::Status AppModel::setAssets (const std::string& path)

@@ -1826,6 +1826,17 @@ Status RootRegistry::addOffline (const std::string& id, const std::string& path,
     return Status::good();
 }
 
+Status RootRegistry::promoteOffline (const std::string& id, const std::string& newPath)
+{
+    const auto it = std::find_if (offline_.begin(), offline_.end(), [&] (const Root& r) { return r.id == id; });
+    if (it == offline_.end()) return Status::fail ("not_offline", id);
+    const Root saved = *it;
+    if (auto s = add (id, newPath, saved.kind); ! s.ok) return s;
+    if (find (id)->identity != saved.identity) { remove (id); return Status::fail ("identity_differs", newPath); }
+    offline_.erase (std::find_if (offline_.begin(), offline_.end(), [&] (const Root& r) { return r.id == id; }));
+    return Status::good();
+}
+
 bool RootRegistry::isProtected (const FileIdentity& id) const
 {
     for (const auto& r : roots_) if (! isWritable (r.kind) && r.identity == id) return true;

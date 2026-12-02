@@ -97,3 +97,47 @@ TEST (AppModel, N09_003_RootThatCannotBeSavedIsNotKept)
     CHECK (! st.ok); CHECK_EQ (st.error, std::string ("root_not_saved"));
     for (auto& r : m.roots()) CHECK (r.kind != "export");                   // not registered after a failed save
 }
+
+// ------------------------------------------------------------------------------------------------ L0b T-ID-4
+// A relabelled drive (the same folder - same identity - under another path) is recognised and reattached under its own
+// root id; a clone or copy (same content signature, different identity) is asked about and never merged.
+TEST (AppModel, TID4_RelabelledDriveIsRecognisedAndACloneIsAskedAbout)
+{
+    const auto base = fsys::path (sldt::tempDir ("am-tid4"));
+    for (auto d : { "Kicks", "Snares", "Pads" }) fsys::create_directories (base / "E-Drive" / "Library" / d);
+    for (auto f : { "Kicks/k1.wav", "Snares/s1.wav", "Pads/p1.wav", "readme.txt" }) std::ofstream (base / "E-Drive" / "Library" / f, std::ios::binary) << "data-" << f;
+    std::string firstId;
+    {
+        app::AppModel m; std::string err;
+        CHECK (m.open (s8 (base / "Data"), kExe, err));
+        CHECK (m.addSource (s8 (base / "E-Drive" / "Library")).ok);
+        for (auto& r : m.roots()) if (r.kind == "source") firstId = r.id;
+    }
+    fsys::rename (base / "E-Drive", base / "F-Drive");                       // the drive comes back with another letter
+    app::AppModel m; std::string err;
+    CHECK (m.open (s8 (base / "Data"), kExe, err));
+    std::string state; for (auto& r : m.roots()) if (r.id == firstId) state = r.state;
+    sldt::note ("before", state);
+    const auto s = m.addSource (s8 (base / "F-Drive" / "Library"));
+    sldt::note ("relabel", s.ok ? "ok " + s.detail : s.error + " " + s.detail);
+    CHECK (s.ok); CHECK_EQ (s.detail, "relabelled:" + firstId);
+    int sources = 0; std::string path;
+    for (auto& r : m.roots()) if (r.kind == "source") { ++sources; if (r.id == firstId && r.state == "ok") path = r.path; }
+    CHECK_EQ (sources, 1);
+    CHECK_EQ (path, s8 (base / "F-Drive" / "Library"));
+    // a copy of the library (same content, another folder): asked about, not added
+    fsys::create_directories (base / "Backup");
+    fsys::copy (base / "F-Drive" / "Library", base / "Backup" / "Library", fsys::copy_options::recursive);
+    const auto c = m.addSource (s8 (base / "Backup" / "Library"));
+    sldt::note ("clone", c.ok ? "ok" : c.error + " " + c.detail);
+    CHECK (! c.ok); CHECK_EQ (c.error, std::string ("possible_clone_or_copy"));
+    sources = 0; for (auto& r : m.roots()) if (r.kind == "source") ++sources;
+    CHECK_EQ (sources, 1);
+    // the owner decides it is a separate library
+    CHECK (m.addSource (s8 (base / "Backup" / "Library"), app::AppModel::SameAs::NewRoot).ok);
+    sources = 0; for (auto& r : m.roots()) if (r.kind == "source") ++sources;
+    CHECK_EQ (sources, 2);
+    // two unrelated EMPTY folders are never "the same"
+    fsys::create_directories (base / "EmptyA"); fsys::create_directories (base / "EmptyB");
+    CHECK (m.addSource (s8 (base / "EmptyA")).ok); CHECK (m.addSource (s8 (base / "EmptyB")).ok);
+}

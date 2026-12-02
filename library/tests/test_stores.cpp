@@ -111,19 +111,19 @@ TEST (Stores, RestoreRejectsTamperedBackup)
 TEST (Stores, MigrationsAreTransactionalAndOrdered)
 {
     Env e ("st-migrate");
-    std::vector<Migration> extra { { 3, "ALTER TABLE item_user ADD COLUMN colour TEXT; UPDATE item_user SET colour = 'red';" },
-                                   { 4, "CREATE TABLE ok_part (x INTEGER); THIS IS NOT SQL;" } };
+    std::vector<Migration> extra { { 4, "ALTER TABLE item_user ADD COLUMN colour TEXT; UPDATE item_user SET colour = 'red';" },
+                                   { 5, "CREATE TABLE ok_part (x INTEGER); THIS IS NOT SQL;" } };
     {
         UserData u; CHECK (u.open (e.reg, "data").ok); populate (u);
     }
     UserData u; const auto r = u.open (e.reg, "data", "userdata.sqlite", &extra);
     CHECK (! r.ok);
-    CHECK_EQ (u.version(), 3);                                                                   // v3 applied, v4 rolled back
-    CHECK_EQ (schemaVersion (u.db()), 3);
+    CHECK_EQ (u.version(), 4);                                                                   // built-in v1..3, extra v4 applied, v5 rolled back
+    CHECK_EQ (schemaVersion (u.db()), 4);
     CHECK_EQ (u.db().scalarInt ("SELECT count(*) FROM sqlite_master WHERE name='ok_part'").value_or (-1), (std::int64_t) 0);
     CHECK_EQ (u.db().scalarInt ("SELECT count(*) FROM item_user WHERE colour='red'").value_or (-1), (std::int64_t) 2);
-    std::vector<Migration> gap { { 6, "SELECT 1" } };
-    int v = 0; CHECK (! migrate (u.db(), gap, v).ok); CHECK_EQ (v, 3);
+    std::vector<Migration> gap { { 7, "SELECT 1" } };
+    int v = 0; CHECK (! migrate (u.db(), gap, v).ok); CHECK_EQ (v, 4);
 }
 
 TEST (Stores, DiskFullRollsBackAndKeepsData)

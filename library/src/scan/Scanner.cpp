@@ -106,7 +106,30 @@ ScanReport Scanner::scanRoot (const std::string& rootId, const ScanOptions& opt)
         if (next.empty())
         {
             point ("before_complete");
+            store::Db::Tx tx (db);
+            if (! tx.active()) return storeFail (tx.beginResult(), "begin");
+            // N01 §5.2 rename/move: a file at a NEW location with the same (strong) FsInstanceId and the same ContentHash
+            // as a missing row, in any root, is that item moved: location-scoped user data follows it (applied to the
+            // user-data authority by applyIndexEvents). Weak ids (FAT fallback) never match.
+            std::vector<Row> pairs;
+            if (auto r = db.query ("SELECT x.id, x.root_id, x.rel_path, y.id, y.root_id, y.rel_path, x.content_hash, x.pcm_id FROM files x JOIN files y"
+                                   " ON y.fs_volume = x.fs_volume AND y.fs_id_hi = x.fs_id_hi AND y.fs_id_lo = x.fs_id_lo AND y.content_hash = x.content_hash"
+                                   " WHERE x.new_location = 1 AND x.state = 'present' AND x.weak_id = 0 AND y.state = 'missing' AND y.weak_id = 0 AND y.id <> x.id"
+                                   " ORDER BY x.id, y.id", {}, pairs); ! r.ok) return storeFail (r, "moves");
+            std::set<std::int64_t> usedX, usedY;
+            for (auto& p : pairs)
+            {
+                const auto xid = asInt (p[0]), yid = asInt (p[3]);
+                if (usedX.count (xid) || usedY.count (yid)) continue;
+                usedX.insert (xid); usedY.insert (yid);
+                if (auto r = db.run ("INSERT INTO index_events (kind, root_id, rel_path, from_root_id, from_rel_path, old_content_hash, old_pcm_id, new_content_hash, new_pcm_id, generation, at)"
+                                     " VALUES ('moved', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", { p[1], p[2], p[4], p[5], p[6], p[7], p[6], p[7], G, wallMs() }); ! r.ok) return storeFail (r, "moves");
+                if (auto r = db.run ("UPDATE files SET state = 'moved', detail = ? WHERE id = ?", { asText (p[1]) + ":" + asText (p[2]), yid }); ! r.ok) return storeFail (r, "moves");
+                if (auto r = db.run ("UPDATE files SET new_location = 0 WHERE id = ?", { xid }); ! r.ok) return storeFail (r, "moves");
+                ++rep.moved;
+            }
             if (auto r = db.run ("UPDATE generations SET completed_at = ? WHERE root_id = ? AND generation = ?", { wallMs(), rootId, G }); ! r.ok) return storeFail (r, "complete");
+            if (auto r = tx.commit(); ! r.ok) return storeFail (r, "commit");
             rep.completed = true;
             point ("completed");
             return rep;
@@ -205,11 +228,19 @@ ScanReport Scanner::scanRoot (const std::string& rootId, const ScanOptions& opt)
                 else if (v.state == "quarantined") ++rep.quarantined;
                 else ++rep.failed;
                 const bool keepContent = v.verified || (v.state == "unsupported" && res[k].stable && res[k].id == e.id && res[k].size == e.size && res[k].mtimeNs == e.mtimeNs && ! res[k].contentHash.empty());
+                const auto prev = known.find (join (D, e.name));
+                // N01 §5.2 replacement: a verified item at this Location is now a different file (FsInstanceId) or
+                // different bytes (ContentHash). Recorded only once the new file is itself verified.
+                if (v.verified && prev != known.end() && prev->second.state == "present" && ! prev->second.contentHash.empty()
+                    && (prev->second.id != e.id || prev->second.contentHash != res[k].contentHash))
+                    if (auto r = db.run ("INSERT INTO index_events (kind, root_id, rel_path, old_content_hash, old_pcm_id, new_content_hash, new_pcm_id, generation, at)"
+                                         " SELECT 'replaced', ?, ?, content_hash, pcm_id, ?, ?, ?, ? FROM files WHERE id = ?",
+                                         { rootId, join (D, e.name), res[k].contentHash, res[k].pcmId, G, wallMs(), prev->second.rowId }); ! r.ok) return storeFail (r, "event");
                 const Row row { rootId, join (D, e.name), D, i64 (e.id.volume), i64 (e.id.idHigh), i64 (e.id.idLow), i64 (e.size), e.mtimeNs, e.ctimeNs,
                                 (std::int64_t) (e.weakId ? 1 : 0), keepContent ? textOrNull (res[k].contentHash) : Value {}, v.verified ? textOrNull (res[k].pcmId) : Value {},
-                                keepContent ? textOrNull (res[k].format) : Value {}, G, v.state, textOrNull (v.detail) };
-                if (auto r = db.run ("INSERT INTO files (root_id, rel_path, dir_rel, fs_volume, fs_id_hi, fs_id_lo, size, mtime_ns, ctime_ns, weak_id, content_hash, pcm_id, format, generation, state, detail)"
-                                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                                keepContent ? textOrNull (res[k].format) : Value {}, G, v.state, textOrNull (v.detail), (std::int64_t) (prev == known.end() ? 1 : 0) };
+                if (auto r = db.run ("INSERT INTO files (root_id, rel_path, dir_rel, fs_volume, fs_id_hi, fs_id_lo, size, mtime_ns, ctime_ns, weak_id, content_hash, pcm_id, format, generation, state, detail, new_location)"
+                                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                                      " ON CONFLICT (root_id, rel_path) DO UPDATE SET dir_rel = excluded.dir_rel, fs_volume = excluded.fs_volume, fs_id_hi = excluded.fs_id_hi,"
                                      " fs_id_lo = excluded.fs_id_lo, size = excluded.size, mtime_ns = excluded.mtime_ns, ctime_ns = excluded.ctime_ns, weak_id = excluded.weak_id,"
                                      " content_hash = excluded.content_hash, pcm_id = excluded.pcm_id, format = excluded.format, generation = excluded.generation,"
@@ -248,9 +279,9 @@ ScanReport Scanner::scanRoot (const std::string& rootId, const ScanOptions& opt)
             }
             rep.unchanged += (std::int64_t) unchanged.size();
             const auto before = db.scalarInt ("SELECT count(*) FROM files WHERE root_id = ? AND state = 'missing'", { rootId }).value_or (0);
-            if (auto r = db.run ("UPDATE files SET state = 'missing', detail = NULL WHERE root_id = ? AND dir_rel = ? AND generation < ? AND state <> 'missing'", { rootId, D, G }); ! r.ok) return storeFail (r, "missing");
+            if (auto r = db.run ("UPDATE files SET state = 'missing', detail = NULL WHERE root_id = ? AND dir_rel = ? AND generation < ? AND state NOT IN ('missing','moved')", { rootId, D, G }); ! r.ok) return storeFail (r, "missing");
             std::vector<Row> dirs;
-            if (auto r = db.query ("SELECT DISTINCT dir_rel FROM files WHERE root_id = ? AND state <> 'missing' AND dir_rel <> ?", { rootId, D }, dirs); ! r.ok) return storeFail (r, "subtrees");
+            if (auto r = db.query ("SELECT DISTINCT dir_rel FROM files WHERE root_id = ? AND state NOT IN ('missing','moved') AND dir_rel <> ?", { rootId, D }, dirs); ! r.ok) return storeFail (r, "subtrees");
             const std::string prefix = D.empty() ? std::string() : D + "/";
             for (auto& dr : dirs)
             {
@@ -258,7 +289,7 @@ ScanReport Scanner::scanRoot (const std::string& rootId, const ScanOptions& opt)
                 if (d.compare (0, prefix.size(), prefix) != 0 || d.size() == prefix.size()) continue;
                 const auto child = d.substr (prefix.size(), d.find ('/', prefix.size()) == std::string::npos ? std::string::npos : d.find ('/', prefix.size()) - prefix.size());
                 if (std::binary_search (subdirs.begin(), subdirs.end(), child)) continue;
-                if (auto r = db.run ("UPDATE files SET state = 'missing', detail = NULL WHERE root_id = ? AND dir_rel = ? AND state <> 'missing'", { rootId, d }); ! r.ok) return storeFail (r, "missing");
+                if (auto r = db.run ("UPDATE files SET state = 'missing', detail = NULL WHERE root_id = ? AND dir_rel = ? AND state NOT IN ('missing','moved')", { rootId, d }); ! r.ok) return storeFail (r, "missing");
             }
             rep.missing += db.scalarInt ("SELECT count(*) FROM files WHERE root_id = ? AND state = 'missing'", { rootId }).value_or (0) - before;
             if (auto r = db.run ("UPDATE scan_dirs SET state = 'done' WHERE root_id = ? AND generation = ? AND rel_dir = ?", { rootId, G, D }); ! r.ok) return storeFail (r, "dir");

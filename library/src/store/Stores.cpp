@@ -57,6 +57,12 @@ INSERT INTO meta VALUES ('store','userdata'),('created_by','SampleLibraryDudu');
 ALTER TABLE roots ADD COLUMN fs_volume INTEGER;
 ALTER TABLE roots ADD COLUMN fs_id_hi INTEGER;
 ALTER TABLE roots ADD COLUMN fs_id_lo INTEGER;
+)SQL" },
+        { 3, R"SQL(
+-- L0b WP3: location-scoped user data of a REPLACED file (or of a move whose target already had its own) is kept here,
+-- complete, until the owner re-attaches or discards it. Nothing is applied to new content silently.
+CREATE TABLE reattach_offers (id INTEGER PRIMARY KEY, location TEXT NOT NULL, reason TEXT NOT NULL,
+  old_content_hash TEXT, old_pcm_id TEXT, payload TEXT NOT NULL, created_at INTEGER NOT NULL);
 )SQL" } };
     return steps;
 }
@@ -64,7 +70,7 @@ ALTER TABLE roots ADD COLUMN fs_id_lo INTEGER;
 const std::vector<std::string>& userDataTables()
 {
     static const std::vector<std::string> t { "meta", "item_user", "location_user", "collections", "collection_items", "tags", "item_tags",
-                                              "saved_searches", "roots", "settings", "history" };
+                                              "saved_searches", "roots", "settings", "history", "reattach_offers" };
     return t;
 }
 
@@ -112,6 +118,15 @@ ALTER TABLE files ADD COLUMN detail TEXT;           -- why a file is not verifie
 ALTER TABLE files ADD COLUMN format TEXT;
 CREATE INDEX files_dir ON files (root_id, dir_rel);
 CREATE INDEX files_fsid ON files (fs_volume, fs_id_hi, fs_id_lo);
+)SQL" },
+        { 5, R"SQL(
+-- L0b WP3 (N01 §5.2): identity events for the user-data authority. moved = same FsInstanceId and same ContentHash at
+-- a new Location (location-scoped user data follows); replaced = same Location with a new FsInstanceId or a new
+-- ContentHash (a NEW item: location-scoped user data is offered for re-attachment, never moved silently).
+ALTER TABLE files ADD COLUMN new_location INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE index_events (id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('moved','replaced')),
+  root_id TEXT NOT NULL, rel_path TEXT NOT NULL, from_root_id TEXT, from_rel_path TEXT,
+  old_content_hash TEXT, old_pcm_id TEXT, new_content_hash TEXT, new_pcm_id TEXT, generation INTEGER NOT NULL, at INTEGER NOT NULL);
 )SQL" } };
     return steps;
 }
