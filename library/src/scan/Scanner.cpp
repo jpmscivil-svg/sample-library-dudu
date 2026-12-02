@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <limits>
 #include <map>
 #include <set>
 #include <thread>
@@ -73,7 +74,6 @@ ScanReport Scanner::scanRoot (const std::string& rootId, const ScanOptions& opt)
     auto point = [&] (const char* p) { if (opt.testPoint) opt.testPoint (p); };
     auto cancelled = [&] { return cancel_.load() || (opt.externalCancel && opt.externalCancel->load()); };
     std::int64_t lastCheckpointMs = 0;
-    bool walLarge = false;   // N20 R2-07: the last bounded checkpoint missed its reset with a large WAL
     auto storeFail = [&] (const store::DbResult& r, const std::string& what) { rep.error = what + ": " + r.message; return rep; };
     const auto* root = reg_.find (rootId);
     if (! root || root->kind != fs::RootKind::Source) { rep.error = "not_a_source_root: " + rootId; return rep; }
@@ -151,27 +151,41 @@ ScanReport Scanner::scanRoot (const std::string& rootId, const ScanOptions& opt)
                 if (f == floorOf.end())
                 {
                     std::vector<Row> g;
-                    if (root == rootId) db.query ("SELECT max(generation) FROM generations WHERE root_id = ? AND completed_at IS NOT NULL AND generation < ?", { root, G }, g);
-                    else db.query ("SELECT generation FROM generations WHERE root_id = ? AND completed_at IS NOT NULL ORDER BY generation DESC LIMIT 1 OFFSET 1", { root }, g);
-                    f = floorOf.emplace (root, g.empty() || isNull (g[0][0]) ? 0 : asInt (g[0][0])).first;
+                    const auto q = root == rootId
+                        ? db.query ("SELECT max(generation) FROM generations WHERE root_id = ? AND completed_at IS NOT NULL AND generation < ?", { root, G }, g)
+                        : db.query ("SELECT generation FROM generations WHERE root_id = ? AND completed_at IS NOT NULL ORDER BY generation DESC LIMIT 1 OFFSET 1", { root }, g);
+                    // N20 R3-12: if the floor cannot be read, no row of that root is a move source (fail closed: no move)
+                    f = floorOf.emplace (root, ! q.ok ? std::numeric_limits<std::int64_t>::max() : g.empty() || isNull (g[0][0]) ? 0 : asInt (g[0][0])).first;
                 }
                 return lastSeen >= f->second;
             };
             struct Src { bool event; std::int64_t id; std::string root, rel; };
             std::map<std::int64_t, std::vector<Src>> srcOf;                  // x id -> sources
             std::map<std::string, int> targetsOf;                            // "e|id" / "y|id" -> number of targets
+            // N20 R3-04: this scan's replaced events are read ONCE (indexed by scan + generation), not once per candidate
+            std::multimap<std::string, Src> replacedBy;                      // "vol|hi|lo|hash" -> replaced event
+            {
+                std::vector<Row> es;
+                if (auto r = db.query ("SELECT id, root_id, rel_path, old_vol, old_hi, old_lo, old_content_hash FROM index_events"
+                                       " WHERE scan_root = ? AND generation = ? AND kind = 'replaced' AND old_vol IS NOT NULL AND old_content_hash IS NOT NULL",
+                                       { rootId, G }, es); ! r.ok) return storeFail (r, "moves");
+                for (auto& e : es)
+                    replacedBy.emplace (std::to_string (asInt (e[3])) + "|" + std::to_string (asInt (e[4])) + "|" + std::to_string (asInt (e[5])) + "|" + asText (e[6]),
+                                        Src { true, asInt (e[0]), asText (e[1]), asText (e[2]) });
+            }
             for (auto& x : xs)
             {
-                std::vector<Row> ys, es;
+                std::vector<Row> ys;
                 if (auto r = db.query ("SELECT id, root_id, rel_path, generation FROM files WHERE lv_vol = ? AND lv_hi = ? AND lv_lo = ? AND lv_hash = ? AND state = 'missing' AND weak_id = 0 AND id <> ?",
                                        { x.vol, x.hi, x.lo, x.hash, x.id }, ys); ! r.ok) return storeFail (r, "moves");
-                if (auto r = db.query ("SELECT id, root_id, rel_path FROM index_events WHERE kind = 'replaced' AND scan_root = ? AND generation = ? AND old_vol = ? AND old_hi = ? AND old_lo = ?"
-                                       " AND old_content_hash = ? AND NOT (root_id = ? AND rel_path = ?)", { rootId, G, x.vol, x.hi, x.lo, x.hash, x.root, x.rel }, es); ! r.ok) return storeFail (r, "moves");
                 auto& v = srcOf[x.id];
                 for (auto& y : ys)
                     if (sameVolume (x.root, asText (y[1])) && recentlyMissing (asText (y[1]), asInt (y[3])))
                         v.push_back ({ false, asInt (y[0]), asText (y[1]), asText (y[2]) });
-                for (auto& ev : es) v.push_back ({ true, asInt (ev[0]), asText (ev[1]), asText (ev[2]) });
+                const auto range = replacedBy.equal_range (std::to_string (x.vol) + "|" + std::to_string (x.hi) + "|" + std::to_string (x.lo) + "|" + x.hash);
+                for (auto it = range.first; it != range.second; ++it)
+                    if (! (it->second.root == x.root && it->second.rel == x.rel) && sameVolume (x.root, it->second.root))   // N20 R3-08: same volume, as for missing rows
+                        v.push_back (it->second);
                 for (auto& src : v) ++targetsOf[(src.event ? "e|" : "y|") + std::to_string (src.id)];
             }
             for (auto& x : xs)
@@ -191,9 +205,11 @@ ScanReport Scanner::scanRoot (const std::string& rootId, const ScanOptions& opt)
                 const auto& src = v[0];
                 if (targetsOf[(src.event ? "e|" : "y|") + std::to_string (src.id)] != 1) continue;
                 if (src.event)
-                {   // the departed item of a replaced location is this one: the event becomes its move
-                    if (auto r = db.run ("UPDATE index_events SET kind = 'moved', from_root_id = root_id, from_rel_path = rel_path, root_id = ?, rel_path = ?,"
-                                         " new_content_hash = ?, new_pcm_id = ? WHERE id = ?", { x.root, x.rel, x.hash, textOrNull (x.pcm), src.id }); ! r.ok) return storeFail (r, "moves");
+                {   // the departed item of a replaced location is this one. N20 R3-01/R3-02: the replaced event stays (it may
+                    // already be applied: the data is then an offer); a new move names it and takes its data from that offer
+                    if (auto r = db.run ("INSERT INTO index_events (kind, root_id, rel_path, from_root_id, from_rel_path, old_content_hash, old_pcm_id, new_content_hash, new_pcm_id, generation, at, old_vol, old_hi, old_lo, scan_root, from_event)"
+                                         " SELECT 'moved', ?, ?, root_id, rel_path, old_content_hash, old_pcm_id, ?, ?, ?, ?, old_vol, old_hi, old_lo, ?, id FROM index_events WHERE id = ?",
+                                         { x.root, x.rel, x.hash, textOrNull (x.pcm), G, wallMs(), rootId, src.id }); ! r.ok) return storeFail (r, "moves");
                 }
                 else
                 {
@@ -204,6 +220,25 @@ ScanReport Scanner::scanRoot (const std::string& rootId, const ScanOptions& opt)
                 }
                 if (auto r = db.run ("UPDATE files SET new_location = 0 WHERE id = ?", { x.id }); ! r.ok) return storeFail (r, "moves");
                 ++rep.moved;
+            }
+            // N20 R3-06: a NEW name of a file with several names (hard links) is never a move target (R1-19), but a recently
+            // missing name of the same file may be the one that was renamed: its data is OFFERED at the new name
+            // (never moved). Its row stays missing; the data is not lost either way.
+            {
+                std::vector<Row> hl;
+                if (auto r = db.query ("SELECT id, root_id, rel_path, content_hash, pcm_id, fs_volume, fs_id_hi, fs_id_lo FROM files WHERE root_id = ? AND born_gen = ? AND links > 1"
+                                       " AND state = 'present' AND weak_id = 0 AND content_hash IS NOT NULL", { rootId, G }, hl); ! r.ok) return storeFail (r, "links");
+                for (auto& h : hl)
+                {
+                    std::vector<Row> ys;
+                    if (auto r = db.query ("SELECT id, root_id, rel_path, generation FROM files WHERE lv_vol = ? AND lv_hi = ? AND lv_lo = ? AND lv_hash = ? AND state = 'missing' AND weak_id = 0 AND id <> ?",
+                                           { h[5], h[6], h[7], h[3], h[0] }, ys); ! r.ok) return storeFail (r, "links");
+                    for (auto& y : ys)
+                        if (sameVolume (asText (h[1]), asText (y[1])) && recentlyMissing (asText (y[1]), asInt (y[3])))
+                            if (auto r = db.run ("INSERT INTO index_events (kind, root_id, rel_path, from_root_id, from_rel_path, old_content_hash, old_pcm_id, new_content_hash, new_pcm_id, generation, at, old_vol, old_hi, old_lo, scan_root)"
+                                                 " VALUES ('ambiguous', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                                 { h[1], h[2], y[1], y[2], h[3], h[4], h[3], h[4], G, wallMs(), h[5], h[6], h[7], rootId }); ! r.ok) return storeFail (r, "links");
+                }
             }
             // W4: candidates of this root inserted before this generation stop being move targets (they had one full
             // generation of their own root in which a matching disappearance could be seen)
@@ -375,13 +410,14 @@ ScanReport Scanner::scanRoot (const std::string& rootId, const ScanOptions& opt)
             point ("before_batch_commit");
             if (auto r = tx.commit(); ! r.ok) return storeFail (r, "commit");
             prog.filesDone += (std::int64_t) n;
-            // N20 R1-10 (L-P7 peak): fold the WAL back every 250 ms while indexing. N20 R2-07: the checkpoint waits only
-            // briefly for active readers (Discover), then gives up until the next time; the wait grows only while the
-            // WAL is actually large (a reset was missed), so the scan is held at most 50 ms normally, 1 s at worst
-            if (const auto now = wallMs(); now - lastCheckpointMs >= 250)
+            // N20 R1-10 (L-P7 peak): fold the WAL back while indexing - every 250 ms, and sooner once the WAL passes 8 MB
+            // (a time-only trigger let the WAL grow with the write speed: 80 MB on a fast CI runner). N20 R2-07: the
+            // checkpoint waits only briefly for active readers (Discover) and otherwise gives up until the next time; it
+            // waits longer (1 s) only while the WAL is already large, so the scan is held 50 ms normally, 1 s at worst.
+            if (const auto now = wallMs(), wb = db.walBytes();
+                now - lastCheckpointMs >= 250 || (wb > ((std::int64_t) 8 << 20) && now - lastCheckpointMs >= 50))
             {
-                const auto c = db.checkpointBounded (walLarge ? 1000 : 50);
-                walLarge = c.busy && (std::int64_t) c.logFrames * 4096 > ((std::int64_t) 8 << 20);
+                db.checkpointBounded (wb > ((std::int64_t) 16 << 20) ? 1000 : 50);
                 lastCheckpointMs = wallMs();
             }
             point ("after_batch");

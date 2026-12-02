@@ -89,30 +89,25 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Index& idx, Follow
         const auto v = asText (st[0][0]); const auto c = v.find (':');
         if (c != std::string::npos && v.substr (0, c) == std::to_string (*inst)) last = std::stoll (v.substr (c + 1));
     }
-  // N20 R1-13: bounded chunks, each in its own transaction with its own exactly-once marker. N20 R2-01: only events of
-  // COMPLETED scans are applied (a scan's replaced events may still become moves when it completes) - the chunk stops
-  // at the first event of an unfinished scan - and a scan's events are never split across chunks.
-  auto scanComplete = [&] (const Row& e) -> bool
-  {
-      const auto root = isNull (e[8]) ? asText (e[2]) : asText (e[8]);
-      return ix.scalarInt ("SELECT count(*) FROM generations WHERE root_id = ? AND generation = ? AND completed_at IS NOT NULL", { root, asInt (e[9]) }).value_or (0) > 0;
-  };
-  const std::string cols = "SELECT id, kind, root_id, rel_path, from_root_id, from_rel_path, old_content_hash, old_pcm_id, scan_root, generation FROM index_events";
+  // N20 R1-13: bounded chunks, each in its own transaction with its own exactly-once marker; a scan's events are never
+  // split across chunks (a scan's moves are applied together: swaps and chains).
+  // N20 R3-01/R3-02: events are applied as soon as they are committed - NOT held until their scan completes (R2-01 did
+  // that, which blocked every root behind one interrupted scan, and let a replaced file keep the old item's data while
+  // the scan was open). A replaced event that later turns out to be a move is continued by a separate 'moved' event that
+  // names it (from_event) and takes the data from the replaced offer.
+  const std::string cols = "SELECT id, kind, root_id, rel_path, from_root_id, from_rel_path, old_content_hash, old_pcm_id, scan_root, generation, from_event FROM index_events";
   for (;;)
   {
     std::vector<Row> ev;
     if (auto r = ix.query (cols + " WHERE id > ? ORDER BY id LIMIT 2000", { last }, ev); ! r.ok) return r;
-    if (! ev.empty())
+    if (ev.empty()) return {};
     {   // extend to the end of the last scan's events
         const auto& t = ev.back();
         std::vector<Row> more;
-        if (auto r = ix.query (cols + " WHERE id > ? AND coalesce (scan_root, root_id) = ? AND generation = ? ORDER BY id", { asInt (t[0]), isNull (t[8]) ? asText (t[2]) : asText (t[8]), asInt (t[9]) }, more); ! r.ok) return r;
+        if (auto r = ix.query (cols + " WHERE scan_root = ? AND generation = ? AND id > ? ORDER BY id", { isNull (t[8]) ? asText (t[2]) : asText (t[8]), asInt (t[9]), asInt (t[0]) }, more); ! r.ok) return r;
         ev.insert (ev.end(), more.begin(), more.end());
         std::sort (ev.begin(), ev.end(), [] (const Row& x, const Row& y) { return asInt (x[0]) < asInt (y[0]); });
     }
-    size_t n = 0; while (n < ev.size() && scanComplete (ev[n])) ++n;   // the applicable prefix
-    ev.resize (n);
-    if (ev.empty()) return {};
     store::Db::Tx tx (u);
     if (! tx.active()) return tx.beginResult();
     // 1. replaced: the departed item's location data is offered
@@ -141,16 +136,34 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Index& idx, Follow
         ++out.offers;
     }
     // 2. moved, all at once (N20 R2-01: swaps and chains): every source is taken first, then every target is filled
-    struct Move { std::string from, to; mj::Value data; bool any = false; const Row* e = nullptr; };
+    struct Move { std::string from, to; mj::Value data; bool any = false; const Row* e = nullptr; std::int64_t offerId = 0; };
     std::vector<Move> moves;
     for (auto& e : ev)
     {
         if (asText (e[1]) != "moved") continue;
         Move m; m.from = asText (e[4]) + ":" + asText (e[5]); m.to = asText (e[2]) + ":" + asText (e[3]); m.e = &e;
-        if (auto r = collect (u, m.from, m.data, m.any); ! r.ok) return r;
+        if (! isNull (e[10]))
+        {   // N20 R3-02: the departed item of a replaced location: its data is the replaced offer (if the owner has not
+            // already accepted or dismissed it), never the live data at `from` (that belongs to the new occupant)
+            std::vector<Row> o;
+            if (auto r = u.query ("SELECT id, payload FROM reattach_offers WHERE location = ? AND reason = 'replaced' AND old_content_hash IS ? ORDER BY id DESC LIMIT 1",
+                                  { m.from, e[6] }, o); ! r.ok) return r;
+            if (! o.empty())
+            {
+                std::string perr;
+                if (! mj::parse (asText (o[0][1]), m.data, perr)) return { false, 0, "offer_unreadable: " + perr };
+                m.any = true; m.offerId = asInt (o[0][0]);
+            }
+        }
+        else if (auto r = collect (u, m.from, m.data, m.any); ! r.ok) return r;
         moves.push_back (std::move (m));
     }
-    for (auto& m : moves) if (m.any) if (auto r = remove (u, m.from); ! r.ok) return r;
+    for (auto& m : moves)
+    {
+        if (! m.any) continue;
+        if (m.offerId) { if (auto r = u.run ("DELETE FROM reattach_offers WHERE id = ?", { m.offerId }); ! r.ok) return r; }
+        else if (auto r = remove (u, m.from); ! r.ok) return r;
+    }
     for (auto& m : moves)
     {
         ++out.moved;

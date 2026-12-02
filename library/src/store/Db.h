@@ -65,6 +65,7 @@ public:
     struct Checkpoint { int rc = 0; int busy = 0; int logFrames = -1; int checkpointed = -1; bool complete() const { return rc == 0 && busy == 0 && logFrames == checkpointed; } };
     Checkpoint checkpoint();
     Checkpoint checkpointBounded (int waitMs); // N20 R2-07: waits at most waitMs for readers, then gives up (BUSY)
+    std::int64_t walBytes() const;             // N20: current size of this database's -wal file (0 if none/unknown)
     static constexpr int kBusyTimeoutMs = 5000;
     // Re-checks the database files and their directory (no links, single link, same location). Fail closed on error.
     DbResult verifyFiles() const;

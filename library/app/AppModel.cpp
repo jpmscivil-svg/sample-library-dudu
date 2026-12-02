@@ -407,9 +407,10 @@ scan::ScanReport AppModel::scanSource (const std::string& rootId, std::function<
     auto r = sc.scanRoot (rootId, o);
     { std::lock_guard<std::mutex> g (scanMu_); activeScan_ = nullptr; }
     // whatever the outcome (complete, cancelled, offline, stopped): Discover's same-audio set follows the index, and
-    // the WAL is folded back (L-P7: WAL + temp stay small; TRUNCATE is skipped, not forced, while a reader is active)
+    // the WAL is folded back (L-P7: WAL + temp stay small). N20 R3-11: bounded like the in-scan checkpoints - it waits
+    // at most 1 s for active readers, then leaves the WAL for the next checkpoint (it never holds the caller for 5 s)
     if (auto d = idx_.rebuildDuplicates(); ! d.ok && r.error.empty()) r.error = "duplicates: " + d.message;
-    idx_.db().checkpoint();
+    idx_.db().checkpointBounded (1000);
     return r;
 }
 

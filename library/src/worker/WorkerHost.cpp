@@ -31,6 +31,7 @@ std::uint64_t peakWorkerBytes() { return gPeakWorkerBytes.load(); }
  #include <cstdio>
  #include <fcntl.h>
  #include <sys/prctl.h>
+ #include <poll.h>
  #include <sys/resource.h>
  #include <sys/wait.h>
  #include <unistd.h>
@@ -224,22 +225,27 @@ std::unique_ptr<Worker> Worker::spawn (const std::string& exe, const std::string
     if (pid == 0)
     {
         // child: async-signal-safe calls only
+        const char failed = 1;   // N20 R3-10: every early exit says so on the exec pipe (EOF alone means exec succeeded)
         prctl (PR_SET_PDEATHSIG, SIGKILL);
-        if (getppid() != parent) _exit (70);
+        if (getppid() != parent) { ssize_t ig = ::write (execPipe[1], &failed, 1); (void) ig; _exit (70); }
         prctl (PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
         if (lowerPriority) setpriority (PRIO_PROCESS, 0, 10);
-        if (dup2 (toChild[0], 0) < 0 || dup2 (fromChild[1], 1) < 0) _exit (71);
+        if (dup2 (toChild[0], 0) < 0 || dup2 (fromChild[1], 1) < 0) { ssize_t ig = ::write (execPipe[1], &failed, 1); (void) ig; _exit (71); }
         for (int fd = 3; fd < 1024; ++fd) if (fd != execPipe[1]) ::close (fd);   // only stdin/stdout (IPC), stderr and the exec pipe survive
         execv (exe.c_str(), argv.data());
-        { const char failed = 1; ssize_t ignored = ::write (execPipe[1], &failed, 1); (void) ignored; }
+        { ssize_t ignored = ::write (execPipe[1], &failed, 1); (void) ignored; }
         _exit (72);
     }
     ::close (execPipe[1]);
     });
     if (pid < 0) { for (int f : { toChild[0], toChild[1], fromChild[0], fromChild[1], execPipe[0] }) ::close (f); error = "fork_failed"; return nullptr; }
     {
-        char b = 0; ssize_t n;
-        do n = ::read (execPipe[0], &b, 1); while (n < 0 && errno == EINTR);
+        // N20 R3-10: bounded - a child stopped before exec must not hold the pool (the spawn runs under its mutex)
+        char b = 0; ssize_t n = -1;
+        pollfd pf { execPipe[0], POLLIN, 0 };
+        int pr;
+        do pr = ::poll (&pf, 1, 10000); while (pr < 0 && errno == EINTR);
+        if (pr > 0) do n = ::read (execPipe[0], &b, 1); while (n < 0 && errno == EINTR);
         ::close (execPipe[0]);
         if (n != 0)
         {   // exec failed (or could not be confirmed): the child is reaped, nothing is used
@@ -497,12 +503,21 @@ Worker* WorkerPool::get (const std::string& role, std::string& error)
 {
     std::lock_guard<std::mutex> g (mu_);
     reapLocked();
-    for (auto& s : workers_)
+    for (auto it = workers_.begin(); it != workers_.end(); ++it)
+    {
+        auto& s = *it;
         if (s.w->role() == role && ! s.leased && ! s.viaLease)                  // N20 R1-04: the two populations never mix
         {
             if (s.w->busy()) { error = "worker_busy"; return nullptr; }
+            if (! s.w->alive())
+            {   // N20 R3-03: it died while idle (OOM killer, external kill): never hand it out (the next VALID file would be
+                // quarantined as its crash). The object is parked, not freed: a caller may still hold its pointer.
+                deadIdle_.push_back (std::move (s.w)); cleanup (s); workers_.erase (it);
+                break;                                                           // a fresh one is made below
+            }
             return s.w.get();
         }
+    }
     if ((int) workers_.size() >= max_) { error = "worker_cap_reached"; return nullptr; }
     Slot slot;
     std::string scratchAbs;

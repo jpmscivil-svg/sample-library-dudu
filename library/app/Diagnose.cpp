@@ -216,6 +216,10 @@ std::vector<std::string> savedRootPaths (const std::string& json) { std::vector<
 // N20 R2-03: inside a saved root by its recorded path OR by its identity (renamed folder, other drive letter)
 bool insideSavedRoot (const std::string& path, const std::vector<SavedRoot>& roots, std::string& which)
 {
+    // N20 R3-07: fail CLOSED. If the folder's identity chain cannot be read - its last component is a link (symlink,
+    // junction, directory link: refused by the no-follow open) or it cannot be opened - it is NOT proven to lie outside
+    // the saved roots, so it is treated as inside one (nothing is created through a link that could lead into a source).
+    if (! fs::identityChainReadable (path)) { which = "(location not verifiable: a link or unreadable folder: " + path + ")"; return true; }
     for (auto& r : roots)
         if ((! r.path.empty() && fs::insideByIdentity (path, r.path)) || (r.haveId && fs::insideIdentity (path, r.id))) { which = r.path; return true; }
     return false;

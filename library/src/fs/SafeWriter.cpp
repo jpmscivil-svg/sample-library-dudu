@@ -1856,6 +1856,7 @@ WriteResult SafeWriter::replaceOwn (const std::string& rootId, const std::string
 { std::vector<CreatedDir> d; auto r = writeImpl (reg_, rootId, rel, vectorProducer (bytes), {}, true, testHook, &d); recordWrite (rootId, r, d); return r; }
 #endif
 
+bool identityChainReadable (const std::string& path) { return ! ancestorIdentities (path).empty(); }
 bool insideIdentity (const std::string& path, const FileIdentity& container)
 {
     const auto chain = ancestorIdentities (path);

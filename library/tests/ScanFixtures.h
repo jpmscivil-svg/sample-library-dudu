@@ -28,6 +28,7 @@ inline std::string s8 (const fsys::path& p) { const auto u = p.u8string(); retur
 inline void writeFile (const fsys::path& p, const std::string& bytes) { fsys::create_directories (p.parent_path()); std::ofstream (p, std::ios::binary) << bytes; }
 
 // in-process stand-in for the scan worker: one handle, SHA-256 of the bytes, before/after metadata
+// N20 R3-06 (fixture change, disclosed): reports the link count as the real worker does (it was always 1 here)
 struct FakeIdentifier : scan::Identifier
 {
     std::function<void (const scan::IdentifyRequest&)> beforeRead;     // test hook: mutate between listing and read
@@ -59,8 +60,9 @@ struct FakeIdentifier : scan::Identifier
         r.mtimeNs = before.mtimeNs;
 #ifdef _WIN32
         { FILE_BASIC_INFO b {}; if (GetFileInformationByHandleEx ((HANDLE) h.native, FileBasicInfo, &b, sizeof b)) r.ctimeNs = (b.ChangeTime.QuadPart - 116444736000000000LL) * 100; }
+        { FILE_STANDARD_INFO si {}; if (GetFileInformationByHandleEx ((HANDLE) h.native, FileStandardInfo, &si, sizeof si)) r.links = si.NumberOfLinks; }
 #else
-        { struct stat st {}; if (::fstat ((int) h.native, &st) == 0) r.ctimeNs = (std::int64_t) st.st_ctim.tv_sec * 1000000000LL + st.st_ctim.tv_nsec; }
+        { struct stat st {}; if (::fstat ((int) h.native, &st) == 0) { r.ctimeNs = (std::int64_t) st.st_ctim.tv_sec * 1000000000LL + st.st_ctim.tv_nsec; r.links = (std::uint64_t) st.st_nlink; } }
 #endif
         r.stable = before.ok && after.ok && before.size == after.size && before.mtimeNs == after.mtimeNs && off == before.size
                    && fs::FileIdentity { before.volume, before.idHigh, before.idLow } == h.identity;

@@ -35,6 +35,7 @@ struct ItemResult
     enum Status { Done, WorkerError, Quarantined, Skipped, NoWorker, NotARegularFile } status = NoWorker;
     CallResult call;
     std::string detail;
+    bool retriedAfterCrash = false;   // N20 R3-03: the first worker crashed; the result is from a fresh one
 };
 
 class Dispatcher

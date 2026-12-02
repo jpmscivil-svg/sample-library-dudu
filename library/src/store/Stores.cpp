@@ -187,6 +187,15 @@ INSERT INTO index_events_v9 (id, kind, root_id, rel_path, from_root_id, from_rel
   SELECT id, kind, root_id, rel_path, from_root_id, from_rel_path, old_content_hash, old_pcm_id, new_content_hash, new_pcm_id, generation, at, root_id FROM index_events;
 DROP TABLE index_events;
 ALTER TABLE index_events_v9 RENAME TO index_events;
+)SQL" },
+        { 10, R"SQL(
+-- N20 R3-01/R3-02: events are applied as soon as they are committed (no longer held until their scan completes): a
+-- replaced location's data becomes an offer at once. When the same scan later finds the departed item at a new
+-- location, it records a NEW 'moved' event naming the replaced event it continues (from_event): that move takes its data
+-- from the replaced offer, never from the live data at the old location (which belongs to the new occupant).
+-- N20 R3-04: the pairing and the per-scan lookups are indexed.
+ALTER TABLE index_events ADD COLUMN from_event INTEGER;
+CREATE INDEX index_events_scan ON index_events (scan_root, generation, kind);
 )SQL" } };
     return steps;
 }

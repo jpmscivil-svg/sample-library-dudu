@@ -8,8 +8,6 @@ IdentifyResult WorkerIdentifier::identify (const IdentifyRequest& q)
 {
     IdentifyResult r;
     std::string err;
-    auto lease = pool_.lease ("scan", err, waitMs_);
-    if (! lease) { r.status = IdentifyResult::Failed; r.detail = "no_worker: " + err; return r; }
     mj::Value req = mj::Value::object();
     req.set ("op", mj::Value::string ("identify"));
     req.set ("root", mj::Value::string (q.rootPath));
@@ -19,10 +17,18 @@ IdentifyResult WorkerIdentifier::identify (const IdentifyRequest& q)
     rid.set ("id_lo", mj::Value::integer ((std::int64_t) q.rootIdentity.idLow));
     req.set ("root_id", rid);
     req.set ("rel", mj::Value::string (q.rel));
-    const auto c = lease.get()->call (req, timeoutMs_);
+    worker::CallResult c;
+    for (int attempt = 0; ; ++attempt)
+    {
+        auto lease = pool_.lease ("scan", err, waitMs_);
+        if (! lease) { r.status = IdentifyResult::Failed; r.detail = "no_worker: " + err; return r; }
+        c = lease.get()->call (req, timeoutMs_);
+        if (c.fatal()) lease.retire();
+        // N20 R3-03: a crash is charged to the file only if it happens again in a fresh worker
+        if (c.kind != worker::CallResult::Crashed || attempt == 1) break;
+    }
     if (c.fatal())
     {
-        lease.retire();
         r.status = IdentifyResult::Quarantined;
         r.detail = std::string (worker::kindName (c.kind)) + (c.detail.empty() ? "" : " " + c.detail);
         return r;

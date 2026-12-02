@@ -407,7 +407,16 @@ StoreLock::~StoreLock()
 #endif
 }
 
-// N20 R2-07: never waits - with a reader active the attempt is BUSY at once and simply skipped
+std::int64_t Db::walBytes() const
+{
+    if (path_.empty()) return 0;
+    std::error_code ec;
+    const auto u8 = path_ + "-wal";
+    const auto n = std::filesystem::file_size (std::filesystem::path (std::u8string (u8.begin(), u8.end())), ec);
+    return ec ? 0 : (std::int64_t) n;
+}
+
+// N20 R2-07 / R3-12: waits at most waitMs for active readers; then the attempt is BUSY and simply skipped
 Db::Checkpoint Db::checkpointBounded (int waitMs)
 {
     // A TRUNCATE checkpoint can reset the WAL only in a moment with no reader on an old snapshot. With no wait at all

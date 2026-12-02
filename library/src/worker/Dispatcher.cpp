@@ -98,6 +98,15 @@ ItemResult Dispatcher::run (const std::string& op, const std::string& path, cons
     req.set ("op", mj::Value::string (op));
     if (std::string e; ! sourceRef (reg_, path, req, e)) { r.status = ItemResult::NotARegularFile; r.detail = e; return r; }
     r.call = w->call (req, totalTimeoutMs);
+    if (r.call.kind == CallResult::Crashed)
+    {   // N20 R3-03: a crash is charged to the file only if it happens again in a fresh worker (the worker may have died
+        // for another reason - OOM killer, external kill - between calls or just before this one)
+        pool_.retire (w);
+        w = pool_.get ("scan", err);
+        if (! w) { r.status = ItemResult::NoWorker; r.detail = err; return r; }
+        r.call = w->call (req, totalTimeoutMs);
+        r.retriedAfterCrash = true;
+    }
     if (r.call.fatal())
     {
         pool_.retire (w);
