@@ -134,10 +134,11 @@ TEST (ADV18R3, G6_UnverifiedBytesStayAtTheExportNameWhenTheMoveBackIsBlocked)
     auto d = E.w->makePrivateDir ("data", "stage");
     CHECK (E.w->createNew ("data", "stage/kit.bin", vb ("VERIFIED BYTES")).status.ok);
     const auto id = idAt (*E.w, "data", "stage/kit.bin");
+    bool appended = false;
     E.w->testHook = [&] (const std::string& at)
     {
         if (at != "published") return;
-        appendFile (adv18r3Private (E.base / "Data"), " + FOREIGN APPENDIX");           // the content check will fail
+        { std::ofstream o (adv18r3Private (E.base / "Data"), std::ios::binary | std::ios::app); o << " + FOREIGN APPENDIX"; o.flush(); appended = o.good(); }   // the content check will fail
         writeFile (E.base / "Data" / "stage" / "kit.bin", "occupies the original name");  // the move back will fail
     };
     const auto p = E.w->publishOwned ("data", "stage/kit.bin", "Export.bin", id);
@@ -145,8 +146,11 @@ TEST (ADV18R3, G6_UnverifiedBytesStayAtTheExportNameWhenTheMoveBackIsBlocked)
     sldt::note ("publish", p.ok ? "ok" : p.error + " | " + p.detail);
     const bool there = fsys::exists (E.base / "Data" / "Export.bin");
     sldt::note ("export_name_holds", there ? bytesOf (E.base / "Data" / "Export.bin") : std::string ("(nothing)"));
-    CHECK (! p.ok);
-    CHECK (! there || bytesOf (E.base / "Data" / "Export.bin") == "VERIFIED BYTES");   // fails: unverified bytes published
+    // N18 adaptation: on Windows the publication's own handle (DELETE access) makes an ordinary open for writing fail
+    // with a sharing violation, so the foreign append may not happen at all - then publication may succeed
+    sldt::note ("foreign_append", appended ? "written" : "denied (sharing violation)");
+    if (appended) CHECK (! p.ok);
+    CHECK (! there || bytesOf (E.base / "Data" / "Export.bin") == "VERIFIED BYTES");
 }
 
 // held/measurement: verification cost of a large single-file publication (the publication is visible, unverified,
