@@ -119,8 +119,9 @@ jobs:
           mkdir -p out
           T=$(find build -name sld_tests -type f | head -1); J=$(find build -name sld_juce_tests -type f | head -1)
           if SLD_CI_GATE_PROBE=1 $T --filter CIGate | tee /dev/null; then echo "::error::a failing test did not fail the pipeline"; exit 1; fi
-          $T --results out/sld_tests-linux-juce.jsonl | tee out/sld_tests-linux-juce.txt
-          $J --results out/sld_juce_tests-linux.jsonl | tee out/sld_juce_tests-linux.txt
+          rc=0; $T --results out/sld_tests-linux-juce.jsonl | tee out/sld_tests-linux-juce.txt || rc=1   # before-fix evidence: run both suites
+          $J --results out/sld_juce_tests-linux.jsonl | tee out/sld_juce_tests-linux.txt || rc=1
+          cat out/sld_tests-linux-juce.jsonl out/sld_juce_tests-linux.jsonl; exit $rc
           echo "::group::machine-readable results (JSONL)"; cat out/sld_tests-linux-juce.jsonl out/sld_juce_tests-linux.jsonl; echo "::endgroup::"
           P=$(find build -name SampleLibraryDudu -type f | head -1)
           nm -D --undefined-only "$P" > out/undefined-symbols-linux-juce.txt
@@ -186,9 +187,12 @@ jobs:
           $env:SLD_CI_GATE_PROBE = '1'; & $T --filter CIGate | Out-Null; $probe = $LASTEXITCODE; Remove-Item Env:SLD_CI_GATE_PROBE
           if ($probe -eq 0) { throw "gate probe: a failing test did not fail" }
           & $T --results out\sld_tests-windows.jsonl | Tee-Object out\sld_tests-windows.txt
-          if ($LASTEXITCODE -ne 0) { throw "sld_tests failed" }
+          $rc1 = $LASTEXITCODE   # before-fix evidence: run both suites, fail afterwards
           & $J --results out\sld_juce_tests-windows.jsonl | Tee-Object out\sld_juce_tests-windows.txt
-          if ($LASTEXITCODE -ne 0) { throw "sld_juce_tests failed" }
+          $rc2 = $LASTEXITCODE
+          Get-Content out\sld_tests-windows.jsonl, out\sld_juce_tests-windows.jsonl
+          if ($rc1 -ne 0) { throw "sld_tests failed" }
+          if ($rc2 -ne 0) { throw "sld_juce_tests failed" }
           Write-Output "::group::machine-readable results (JSONL)"; Get-Content out\sld_tests-windows.jsonl, out\sld_juce_tests-windows.jsonl; Write-Output "::endgroup::"
           # C-4: no network DLLs imported by the product exe
           $P = (Get-ChildItem build -Recurse -Filter SampleLibraryDudu.exe | Select-Object -First 1).FullName
