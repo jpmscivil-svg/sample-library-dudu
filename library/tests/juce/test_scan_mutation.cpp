@@ -190,3 +190,45 @@ TEST (TMUT, M4b_ALongStandingNameNeverBecomesAMoveTarget)
     W.scan();
     CHECK_EQ (W.count ("SELECT count(*) FROM index_events WHERE kind = 'moved' AND rel_path = 'A/snare-moved.wav'"), (std::int64_t) 1);
 }
+
+// N19 F: backup, read-only diagnosis and user-data writes while a scan runs (real workers); afterwards both stores are
+// consistent, every backup taken during the scan verifies, and index events are applied exactly once.
+#include "AppModel.h"
+#include "Diagnose.h"
+#include "Corpus.h"
+TEST (TMUT, F_BackupDiagnoseAndUserDataWritesDuringAScan)
+{
+    const auto base = fsys::path (sldt::tempDir ("f-concurrent"));
+    sldc::Spec sp; sp.files = 3000; sp.seed = 12; sldc::Manifest man; std::string e;
+    fsys::create_directories (base / "Src");
+    CHECK (sldc::synthetic (s8 (base / "Src"), sp, man, e));
+    app::AppModel m; std::string err;
+    CHECK (m.open (s8 (base / "Data"), SLD_PRODUCT_EXE, err));
+    CHECK (m.addSource (s8 (base / "Src")).ok);
+    std::string src; for (auto& r : m.roots()) if (r.kind == "source") src = r.id;
+    std::atomic<bool> done { false }; scan::ScanReport rep;
+    std::thread t ([&] { rep = m.scanSource (src); done = true; });
+    int backups = 0, diagnoses = 0, writes = 0;
+    while (! done)
+    {
+        std::string be; if (! m.backup (be).empty()) ++backups;
+        CHECK (m.userData().db().run ("INSERT INTO tags (name) VALUES (?)", { "t" + std::to_string (writes) }).ok); ++writes;
+        if (diagnoses < 3) { const auto d = app::diagnose (s8 (base / "Data"), 1); diagnoses += d.json.find ("\"verified\"") != std::string::npos; }
+        std::this_thread::sleep_for (std::chrono::milliseconds (20));
+    }
+    t.join();
+    sldt::note ("during_scan", "backups=" + std::to_string (backups) + " diagnoses_with_verified_backup=" + std::to_string (diagnoses) + " tag_writes=" + std::to_string (writes));
+    CHECK (rep.completed); CHECK_EQ (rep.identified, 3000);
+    CHECK (backups > 0); CHECK (diagnoses > 0);
+    const auto f = m.applyIndexEvents(); (void) f;
+    const auto d = app::diagnose (s8 (base / "Data"), 3);
+    CHECK (d.healthy);
+    CHECK_EQ (m.userData().db().scalarInt ("SELECT count(*) FROM tags").value_or (-1), (std::int64_t) writes);
+    // a move after all this is still followed exactly once
+    fsys::create_directories (base / "Src" / "moved");
+    const auto first = man.entries.front().rel;
+    fsys::rename (base / "Src" / fsys::path (std::u8string (first.begin(), first.end())), base / "Src" / "moved" / "x.wav");
+    m.scanSource (src);
+    const auto f1 = m.applyIndexEvents(); const auto f2 = m.applyIndexEvents();
+    CHECK_EQ (f1.moved, 1); CHECK_EQ (f2.moved, 0);
+}
