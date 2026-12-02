@@ -2,6 +2,7 @@
 // streams are never discarded; creation-time tunnelling never makes a new file look like the old one.
 #include "ScanFixtures.h"
 #include "AppModel.h"
+#include "Diagnose.h"
 #include <atomic>
 #include <cstdlib>
 #include <fstream>
@@ -115,6 +116,16 @@ TEST (N19, C_FailedPublicationIsRecordedWithItsPathAndNeverAValidExport)
     CHECK (st.invalid); CHECK_EQ (st.absPath, s8 (base / "Out" / "KitA"));
     CHECK (m.publicationStatus (rootId, "KitA/Samples/kick.wav").invalid);           // anything inside it too
     CHECK (! m.publicationStatus (rootId, "KitAB").invalid);                        // a sibling with a common prefix is not
+    // N20 R1-09: other spellings of the same location
+    CHECK (m.publicationStatus (rootId, "./KitA").invalid); CHECK (m.publicationStatus (rootId, "KitA/").invalid);
+    CHECK (m.publicationStatus (rootId, "KitA\\Samples").invalid); CHECK (m.publicationStatus (rootId, "KitA//Samples/x.wav").invalid);
+#ifdef _WIN32
+    CHECK (m.publicationStatus (rootId, "kita/samples").invalid);
+#endif
+    {   // the read-only diagnostic shows the path and that it is not a valid export
+        const auto d = app::diagnose (s8 (base / "Data"), 0);
+        CHECK (d.json.find ("\"valid_export\":false") != std::string::npos); CHECK (d.json.find ("KitA") != std::string::npos);
+    }
     CHECK (fsys::exists (base / "Out" / "KitA" / "Samples"));                        // nothing removed
     std::string json; CHECK (m.userData().exportJson (json).ok); CHECK (json.find ("invalid_publications") != std::string::npos);
     fs::Status sample = fs::Status::fail ("publish_rollback_failed", "x - VERIFICATION FAILED and it could not be moved: Out is NOT a valid export");
@@ -213,7 +224,7 @@ TEST (N19, D_CreationTimeTunnellingNeverCarriesIdentity)
 #endif
 
 // ------------------------------------------------------------------------------------------------ N19 §6 E
-#include "Diagnose.h"
+// (Diagnose.h is included at the top)
 #include "sd/Sha256.h"
 namespace
 {

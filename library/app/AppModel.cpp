@@ -3,6 +3,7 @@
 #include <algorithm>
 #include "util/Platform.h"
 #include "scan/WorkerIdentifier.h"
+#include <cctype>
 #include <ctime>
 #include <map>
 #include <filesystem>
@@ -191,6 +192,9 @@ bool AppModel::open (const std::string& dataDir, const std::string& exePath, std
         if (root.kind != fs::RootKind::Data)
             ud_.db().run ("UPDATE roots SET fs_volume=?, fs_id_hi=?, fs_id_lo=? WHERE id=? AND fs_volume IS NULL",
                           { (std::int64_t) root.identity.volume, (std::int64_t) root.identity.idHigh, (std::int64_t) root.identity.idLow, root.id });
+    for (auto& root : reg_.roots())                                                        // N20 R1-08 backfill
+        if (root.kind != fs::RootKind::Data && ! root.volumeGuid.empty())
+            ud_.db().run ("UPDATE roots SET volume_guid = ? WHERE id = ? AND volume_guid IS NULL", { root.volumeGuid, root.id });
     // T-ID-4: sources saved without a current-format signature get one (read-only, bounded listing of the source)
     for (auto& root : reg_.roots())
         if (root.kind == fs::RootKind::Source)
@@ -227,6 +231,8 @@ fs::Status AppModel::addRoot (const std::string& path, fs::RootKind kind, const 
     if (r.ok) lastCheckpoint_ = ud_.db().checkpoint();
     if (r.ok) r = ud_.db().verifyFiles();
     if (! r.ok) { reg_.remove (id); return fs::Status::fail ("root_not_saved", r.message); }
+    if (const auto* root = reg_.find (id); root && ! root->volumeGuid.empty())                 // N20 R1-08
+        ud_.db().run ("UPDATE roots SET volume_guid = ? WHERE id = ?", { root->volumeGuid, id });
     return fs::Status::good();
 }
 
@@ -236,6 +242,14 @@ namespace
 // relative path and size of up to 256 files, at most 64 folder listings, depth <= 8, sorted. Folder names alone are not
 // a signature (two different libraries often share a folder skeleton); fewer than 8 non-empty files give no signature,
 // so small or empty folders are never "the same" as another.
+// N20 R1-08: files an OS or file manager adds by itself never decide whether two folders hold the same library
+bool housekeeping (const std::string& name)
+{
+    std::string n; for (char c : name) n += (char) std::tolower ((unsigned char) c);
+    static const char* k[] = { "thumbs.db", "desktop.ini", ".ds_store", ".spotlight-v100", ".trashes", ".fseventsd", "system volume information", "$recycle.bin", ".localized", "ehthumbs.db" };
+    for (auto x : k) if (n == x) return true;
+    return n.rfind ("._", 0) == 0;
+}
 std::string rootSignature (const std::string& path, const fs::FileIdentity& id)
 {
     std::vector<std::string> files; int nonEmpty = 0, listings = 0;
@@ -248,7 +262,7 @@ std::string rootSignature (const std::string& path, const fs::FileIdentity& id)
         std::sort (l.entries.begin(), l.entries.end(), [] (const fs::DirEntry& a, const fs::DirEntry& b) { return a.name < b.name; });
         for (auto& e : l.entries)
         {
-            if (e.badName) continue;
+            if (e.badName || housekeeping (e.name)) continue;
             const auto rel = dir.empty() ? e.name : dir + "/" + e.name;
             if (e.kind == fs::DirEntry::Dir && depth < 8) queue.push_back ({ rel, depth + 1 });
             else if (e.kind == fs::DirEntry::File && files.size() < 256) { files.push_back (rel + "|" + std::to_string (e.size)); nonEmpty += e.size > 0; }
@@ -272,6 +286,14 @@ fs::Status AppModel::addSource (const std::string& path, SameAs choice)
     for (const auto& o : off)
     {
         if (o.identity != ident || o.kind != fs::RootKind::Source || (o.id.size() >= 9 && o.id.compare (o.id.size() - 9, 9, "-previous") == 0)) continue;
+        {   // N20 R1-08: a sector clone keeps the serial number and file ids but not the volume GUID - asked, never merged
+            std::vector<store::Row> g; ud_.db().query ("SELECT volume_guid FROM roots WHERE id = ?", { o.id }, g);
+            const std::string saved = ! g.empty() && std::holds_alternative<std::string> (g[0][0]) ? std::get<std::string> (g[0][0]) : std::string();
+            const std::string now = fs::volumeGuidOf (path);
+            if (! saved.empty() && ! now.empty() && saved != now && choice == SameAs::Ask)
+                return fs::Status::fail ("possible_clone_or_copy", o.id + " (" + o.path + "): same identity on another volume");
+            if (! saved.empty() && ! now.empty() && saved != now) break;                       // owner chose a new root
+        }
         if (auto s = reg_.promoteOffline (o.id, path); ! s.ok) return s;
         store::Db::Tx tx (ud_.db());
         auto r = tx.active() ? ud_.db().run ("UPDATE roots SET path = ? WHERE id = ?", { path, o.id }) : store::DbResult { false, 0, tx.beginResult().message };
@@ -454,23 +476,47 @@ bool AppModel::auditionItem (std::int64_t fileRowId, audition::Item& it, std::st
 }
 
 // ------------------------------------------------------------------------------------------------ N19 §6 C
+namespace
+{
+// N20 R1-09: one spelling per location - '/' separators, no "./", no empty components or trailing '/'; on Windows the
+// comparison is case-insensitive (NTFS default) through a lowered key
+std::string normRel (const std::string& rel)
+{
+    std::string out, comp;
+    auto flush = [&] { if (! comp.empty() && comp != ".") out += (out.empty() ? "" : "/") + comp; comp.clear(); };
+    for (char c : rel) { if (c == '/' || c == '\\') flush(); else comp += c; }
+    flush();
+    return out;
+}
+std::string relKey (const std::string& rel)
+{
+    auto k = normRel (rel);
+#ifdef _WIN32
+    for (auto& c : k) c = (char) std::tolower ((unsigned char) c);
+#endif
+    return k;
+}
+} // namespace
+
 fs::Status AppModel::recordFailedPublication (const std::string& rootId, const std::string& rel, const std::string& reason)
 {
     const auto* root = reg_.find (rootId);
     if (! root || ! fs::isWritable (root->kind)) return fs::Status::fail ("not_a_writable_root", rootId);
-    const auto abs = s8 (p8 (root->path) / p8 (rel));
+    if (normRel (rel).empty()) return fs::Status::fail ("bad_path", rel);
+    const auto abs = s8 (p8 (root->path) / p8 (normRel (rel)));
     const auto r = ud_.db().run ("INSERT INTO invalid_publications (root_id, rel, abs_path, reason, at) VALUES (?, ?, ?, ?, ?)",
-                                 { rootId, rel, abs, reason, (std::int64_t) std::time (nullptr) });
+                                 { rootId, relKey (rel), abs, reason, (std::int64_t) std::time (nullptr) });
     return r.ok ? fs::Status::good() : fs::Status::fail ("not_recorded", r.message);
 }
 
 AppModel::PublicationStatus AppModel::publicationStatus (const std::string& rootId, const std::string& rel)
 {
     PublicationStatus st;
+    const auto k = relKey (rel);
     std::vector<store::Row> rows;
-    // the path itself or anything inside a recorded folder
+    // the path itself or anything inside a recorded folder (keys are normalised the same way)
     ud_.db().query ("SELECT abs_path, reason FROM invalid_publications WHERE root_id = ? AND (rel = ? OR substr (?, 1, length (rel) + 1) = rel || '/') ORDER BY id DESC LIMIT 1",
-                    { rootId, rel, rel }, rows);
+                    { rootId, k, k }, rows);
     if (! rows.empty()) { st.invalid = true; st.absPath = std::get<std::string> (rows[0][0]); st.reason = std::get<std::string> (rows[0][1]); }
     return st;
 }

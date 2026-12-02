@@ -158,6 +158,20 @@ INSERT INTO dup_pcm SELECT pcm_id FROM files WHERE state = 'present' AND pcm_id 
 ALTER TABLE files ADD COLUMN born_gen INTEGER;
 UPDATE files SET born_gen = generation;
 UPDATE files SET new_location = 0;
+)SQL" },
+        { 8, R"SQL(
+-- N20 R1-01: the LAST VERIFIED identity of each location (content hash, PcmId, file id) survives any later state
+-- (missing, busy, unstable, failed, quarantined, unsupported). Replacement and move decisions compare against it, so
+-- an intermediate state can never make new content inherit an old item's user data. links: names of the file.
+ALTER TABLE files ADD COLUMN lv_hash TEXT;
+ALTER TABLE files ADD COLUMN lv_pcm TEXT;
+ALTER TABLE files ADD COLUMN lv_vol INTEGER;
+ALTER TABLE files ADD COLUMN lv_hi INTEGER;
+ALTER TABLE files ADD COLUMN lv_lo INTEGER;
+ALTER TABLE files ADD COLUMN links INTEGER NOT NULL DEFAULT 1;
+UPDATE files SET lv_hash = content_hash, lv_pcm = pcm_id, lv_vol = fs_volume, lv_hi = fs_id_hi, lv_lo = fs_id_lo
+  WHERE state IN ('present', 'missing', 'moved') AND content_hash IS NOT NULL;
+CREATE INDEX files_lv ON files (lv_vol, lv_hi, lv_lo);
 )SQL" } };
     return steps;
 }

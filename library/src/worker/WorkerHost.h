@@ -7,6 +7,7 @@
 #include "Ipc.h"
 #include "util/MiniJson.h"
 #include "fs/SafeWriter.h"
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -78,7 +79,7 @@ private:
     bool readerDone_ = false, queueOverflow_ = false;
     std::size_t queuedBytes_ = 0;
     ReadStatus readerStatus_ = ReadStatus::Ok;
-    bool busy_ = false;
+    std::atomic<bool> busy_ { false };   // N20 R1-17: read under the pool mutex, written by the caller thread
     bool sendTimedOut_ = false;
     int reapedCode_ = 0; bool reaped_ = false, reapedSignalled_ = false;
 };
@@ -139,7 +140,8 @@ private:
     std::string dataRoot_;
     WorkerLimits lim_;
     int max_;
-    int priorityWaiting_ = 0;   // L0b WP5: waiting "audition" leases go before any other role
+    int priorityWaiting_ = 0;
+    std::int64_t auditionUsedAt_ = -1;   // N20 R1-17: ms; while recent, other roles leave one slot for audition   // L0b WP5: waiting "audition" leases go before any other role
     int counter_ = 0;
     std::vector<Slot> workers_;
 };

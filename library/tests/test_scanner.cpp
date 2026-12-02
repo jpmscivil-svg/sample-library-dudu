@@ -148,11 +148,12 @@ TEST (Scan, MutationBetweenListingAndReadIsNeverVerified)
 {
     World W ("scan-mutation");
     makeCorpus (W.base / "Src", 2);
-    FakeIdentifier id;
+    FakeIdentifier id; int replacedNames = 0;
     id.beforeRead = [&] (const scan::IdentifyRequest& q)
     {
         if (q.rel == "Vox/s0.flac" || q.rel == "Vox/s0.wav")
         {   // replacement: a new file (new identity) under the same name
+            ++replacedNames;
             const auto p = W.base / "Src" / fsys::path (q.rel);
             writeFile (W.base / "tmp.bin", "REPLACED");
             fsys::rename (W.base / "tmp.bin", p);
@@ -166,13 +167,21 @@ TEST (Scan, MutationBetweenListingAndReadIsNeverVerified)
     const auto r = sc.scanRoot ("src");
     sldt::note ("scan", "unstable=" + std::to_string (r.unstable) + " identified=" + std::to_string (r.identified));
     CHECK (r.completed);
-    CHECK (r.unstable >= 3);
+    // N20 R1-07 (disclosed change of expectation): a REPLACEMENT (another file id under the listed name) is unstable; an
+    // in-place growth that was read consistently is verified with the size and LastWrite the read itself saw (the
+    // listing comes from the directory index, which NTFS updates lazily) - the row's content always matches its metadata
+    CHECK (replacedNames >= 1); CHECK_EQ (r.unstable, (std::int64_t) replacedNames);
     CHECK_EQ (W.idx.db().scalarInt ("SELECT count(*) FROM files WHERE state='unstable' AND (content_hash IS NOT NULL OR pcm_id IS NOT NULL)").value_or (-1), 0);
+    {
+        std::vector<store::Row> rows; W.idx.db().query ("SELECT rel_path, size FROM files WHERE rel_path LIKE 'Loops/%' AND state = 'present'", {}, rows);
+        CHECK (! rows.empty());
+        for (auto& x : rows) CHECK_EQ (std::get<std::int64_t> (x[1]), (std::int64_t) fsys::file_size (W.base / "Src" / fsys::path (std::get<std::string> (x[0]))));
+    }
     // next scan (no mutation): verified
     id.beforeRead = nullptr;
     const auto r2 = sc.scanRoot ("src");
     CHECK_EQ (countState (W.idx, "unstable"), 0);
-    CHECK_EQ (r2.identified, r.unstable);
+    CHECK_EQ (r2.identified, r.unstable);                                            // the replacements, now verified
 }
 
 // T-L02 (scanner part): sources are byte-identical (content, size, mtime, identity) after any number of scans

@@ -277,6 +277,14 @@ std::vector<FileIdentity> ancestorIdentities (const std::string& path)
 }
 } // namespace
 
+std::string volumeGuidOf (const std::string& path)
+{
+    wchar_t mount[MAX_PATH + 1] {}, guid[64] {};
+    if (! GetVolumePathNameW (widen (path).c_str(), mount, MAX_PATH + 1)) return {};
+    if (! GetVolumeNameForVolumeMountPointW (mount, guid, 64)) return {};
+    return narrowW (guid);
+}
+
 Status checkWritableVolume (const std::string& path)
 {
     Handle h = openRootDir (path);
@@ -323,7 +331,7 @@ Status RootRegistry::add (const std::string& id, const std::string& path, RootKi
     if (! (attrs & FILE_ATTRIBUTE_DIRECTORY)) return Status::fail ("not_directory", path);
     if (isWritable (kind) && kind != RootKind::Data)                 // N19 §6 D (registration modifies nothing)
         if (auto v = checkWritableVolume (path); ! v.ok) return v;
-    Root r { id, path, kind, ident };
+    Root r { id, path, kind, ident, volumeGuidOf (path) };
     // disjointness: compare by identity along the ancestor chains (catches junction/symlink/subst aliases) and by
     // final normalised path (catches different spellings of the same location)
     const auto mine = ancestorIdentities (path);
@@ -1177,6 +1185,8 @@ bool renameNoReplace (int dirfd, const char* from, const char* to)
     return true;
 }
 } // namespace
+
+std::string volumeGuidOf (const std::string&) { return {}; }   // POSIX (CI only): st_dev is the volume identity
 
 Status checkWritableVolume (const std::string& path)
 {

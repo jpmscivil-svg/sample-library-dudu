@@ -36,7 +36,7 @@ struct IdentifyResult
     std::string contentHash, pcmId, format, factsJson, detail;
     fs::FileIdentity id;            // as read through the handle that produced the hashes
     std::uint64_t size = 0;
-    std::int64_t mtimeNs = 0;
+    std::int64_t mtimeNs = 0, ctimeNs = 0;   // ctimeNs: 0 when the identifier does not report it
     std::uint64_t links = 1;        // hard links (names) of the file; > 1: another name of a file, never a move target
     bool stable = false;
 };

@@ -22,6 +22,8 @@ namespace
 fsys::path p8 (const std::string& s) { return fsys::path (std::u8string (s.begin(), s.end())); }
 std::string s8 (const fsys::path& p) { const auto u = p.u8string(); return std::string (u.begin(), u.end()); }
 mj::Value str (const std::string& s) { return mj::Value::string (s); }
+std::vector<std::string> savedRootPaths (const std::string& json);
+std::string verifyBackup (const std::string& json, const std::vector<std::string>& roots);
 std::int64_t sizeOr (const fsys::path& p, std::int64_t none = -1) { std::error_code ec; const auto n = fsys::file_size (p, ec); return ec ? none : (std::int64_t) n; }
 bool readSmall (const fsys::path& p, std::string& out, std::uint64_t cap)
 {
@@ -85,7 +87,12 @@ mj::Value store (fs::RootRegistry& reg, const fsys::path& dir, const std::string
             ra.a.push_back (o);
         }
         s.set ("roots", ra);
-        s.set ("invalid_publications", mj::Value::integer (db.scalarInt ("SELECT count(*) FROM invalid_publications").value_or (-1)));
+        {   // N19 C / N20 R1-09: failed publications retained at export names, with their paths (never valid exports)
+            std::vector<store::Row> ip; mj::Value ia = mj::Value::array();
+            db.query ("SELECT abs_path, reason FROM invalid_publications ORDER BY id DESC LIMIT 50", {}, ip);
+            for (auto& x : ip) { mj::Value o = mj::Value::object(); o.set ("path", str (std::get<std::string> (x[0]))); o.set ("reason", str (std::get<std::string> (x[1]))); o.set ("valid_export", mj::Value::boolean (false)); ia.a.push_back (o); }
+            s.set ("invalid_publications", ia);
+        }
         s.set ("reattach_offers", mj::Value::integer (db.scalarInt ("SELECT count(*) FROM reattach_offers").value_or (-1)));
     }
     else s.set ("indexed_files", mj::Value::integer (db.scalarInt ("SELECT count(*) FROM files WHERE state = 'present'").value_or (-1)));
@@ -152,20 +159,7 @@ Diagnosis diagnose (const std::string& dataDir, int verifyBackups)
         if ((int) i < verifyBackups)
         {
             std::string json, verdict = "unreadable";
-            if (readSmall (backups[i], json, 64ull << 20))
-            {
-                const auto tmp = fsys::temp_directory_path (ec) / ("sld-verify-" + std::to_string (std::chrono::steady_clock::now().time_since_epoch().count()) + "-" + std::to_string (i));
-                fsys::create_directories (tmp, ec);
-                {
-                    fs::RootRegistry vr; store::UserData u;
-                    if (vr.add ("data", s8 (tmp), fs::RootKind::Data).ok && u.open (vr, "data").ok)
-                    {
-                        const auto r = u.importJson (json);
-                        verdict = r.ok ? "verified" : "rejected: " + r.message;
-                    }
-                }
-                fsys::remove_all (tmp, ec);
-            }
+            if (readSmall (backups[i], json, 64ull << 20)) verdict = verifyBackup (json, savedRootPaths (json));
             o.set ("restore_check", str (verdict));
             if (verdict == "verified" && goodBackup.empty()) goodBackup = s8 (backups[i]);
         }
@@ -191,25 +185,75 @@ Diagnosis diagnose (const std::string& dataDir, int verifyBackups)
     return d;
 }
 
+namespace
+{
+// the root paths a backup records (every kind)
+std::vector<std::string> savedRootPaths (const std::string& json)
+{
+    std::vector<std::string> out; mj::Value v; std::string e;
+    if (! mj::parse (json, v, e, 64)) return out;
+    const auto& t = v.get ("tables").get ("roots");
+    int col = -1;
+    for (size_t i = 0; i < t.get ("columns").a.size(); ++i) if (t.get ("columns").a[i].s == "path") col = (int) i;
+    if (col < 0) return out;
+    for (auto& r : t.get ("rows").a) if ((size_t) col < r.a.size() && r.a[(size_t) col].type == mj::Type::String) out.push_back (r.a[(size_t) col].s);
+    return out;
+}
+// a backup is verified by a restore into a throw-away folder that is NOT inside any root it records
+std::string verifyBackup (const std::string& json, const std::vector<std::string>& roots)
+{
+    std::error_code ec;
+    const auto tmp = fsys::temp_directory_path (ec) / ("sld-verify-" + std::to_string (std::chrono::steady_clock::now().time_since_epoch().count()));
+    for (auto& r : roots) if (fs::insideByIdentity (s8 (tmp.parent_path()), r)) return "verification folder would be inside saved root " + r;
+    fsys::create_directories (tmp, ec);
+    std::string verdict = "unverified";
+    {
+        fs::RootRegistry vr; store::UserData u;
+        if (vr.add ("data", s8 (tmp), fs::RootKind::Data).ok && u.open (vr, "data").ok)
+        {
+            const auto r = u.importJson (json);
+            verdict = r.ok ? "verified" : "rejected: " + r.message;
+        }
+    }
+    fsys::remove_all (tmp, ec);
+    return verdict;
+}
+} // namespace
+
 RecoverResult recoverInto (const std::string& backupFile, const std::string& newDataDir)
 {
+    // N20 R1-05: nothing is created until the backup is verified and the target is proven to lie outside every root the
+    // backup records (a data folder inside a source would write into it); on a later failure only what this call
+    // created is removed.
     RecoverResult r;
     const auto dst = p8 (newDataDir);
     std::error_code ec;
-    if (fsys::exists (dst, ec) && ! fsys::is_empty (dst, ec)) { r.error = "target_not_empty"; r.detail = newDataDir; return r; }
-    if (auto v = fs::checkWritableVolume (fsys::exists (dst, ec) ? newDataDir : s8 (dst.parent_path())); ! v.ok) { r.error = v.error; r.detail = v.detail; return r; }
+    const bool existed = fsys::exists (dst, ec);
+    if (existed && ! fsys::is_empty (dst, ec)) { r.error = "target_not_empty"; r.detail = newDataDir; return r; }
+    const auto where = existed ? newDataDir : s8 (dst.parent_path());
+    if (auto v = fs::checkWritableVolume (where); ! v.ok) { r.error = v.error; r.detail = v.detail; return r; }
     std::string json;
     if (! readSmall (p8 (backupFile), json, 64ull << 20)) { r.error = "backup_unreadable"; r.detail = backupFile; return r; }
-    fsys::create_directory (dst, ec);
-    if (ec) { r.error = "create_failed"; r.detail = ec.message(); return r; }
-    fs::RootRegistry reg;
-    if (auto a = reg.add ("data", newDataDir, fs::RootKind::Data); ! a.ok) { r.error = a.error; r.detail = a.detail; return r; }
-    store::UserData u;
-    if (auto o = u.open (reg, "data"); ! o.ok) { r.error = "store_create_failed"; r.detail = o.message; return r; }
-    if (auto i = u.importJson (json); ! i.ok) { r.error = "backup_rejected"; r.detail = i.message; return r; }
-    r.rows = u.db().scalarInt ("SELECT count(*) FROM roots").value_or (0);
-    u.db().checkpoint();
-    r.ok = true;
+    const auto roots = savedRootPaths (json);
+    for (auto& root : roots)
+        if (fs::insideByIdentity (where, root))                        // the target (or, before it exists, its parent) lies in a saved root
+        { r.error = "target_inside_saved_root"; r.detail = newDataDir + " / " + root; return r; }
+    if (const auto v = verifyBackup (json, roots); v != "verified") { r.error = "backup_rejected"; r.detail = v; return r; }
+    if (! existed) { fsys::create_directory (dst, ec); if (ec) { r.error = "create_failed"; r.detail = ec.message(); return r; } }
+    auto undo = [&]
+    {
+        for (auto n : { "userdata.sqlite", "userdata.sqlite-wal", "userdata.sqlite-shm", "userdata.sqlite-journal" }) fsys::remove (dst / n, ec);
+        if (! existed) fsys::remove (dst, ec);                       // only if empty again (remove() refuses otherwise)
+    };
+    {
+        fs::RootRegistry reg;
+        if (auto a = reg.add ("data", newDataDir, fs::RootKind::Data); ! a.ok) { r.error = a.error; r.detail = a.detail; undo(); return r; }
+        store::UserData u;
+        if (auto o = u.open (reg, "data"); ! o.ok) { r.error = "store_create_failed"; r.detail = o.message; }
+        else if (auto i = u.importJson (json); ! i.ok) { r.error = "backup_rejected"; r.detail = i.message; }
+        else { r.rows = u.db().scalarInt ("SELECT count(*) FROM roots").value_or (0); u.db().checkpoint(); r.ok = true; }
+    }
+    if (! r.ok) undo();
     return r;
 }
 } // namespace sld::app

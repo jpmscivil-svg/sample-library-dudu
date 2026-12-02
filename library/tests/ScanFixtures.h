@@ -16,6 +16,7 @@
 #include <windows.h>
 #else
 #include <unistd.h>
+#include <sys/stat.h>
 #endif
 
 namespace scanfx
@@ -55,6 +56,11 @@ struct FakeIdentifier : scan::Identifier
         const auto after = plat::statNoFollow (path);
         r.id = h.identity; r.size = off;
         r.mtimeNs = before.mtimeNs;
+#ifdef _WIN32
+        { FILE_BASIC_INFO b {}; if (GetFileInformationByHandleEx ((HANDLE) h.native, FileBasicInfo, &b, sizeof b)) r.ctimeNs = (b.ChangeTime.QuadPart - 116444736000000000LL) * 100; }
+#else
+        { struct stat st {}; if (::fstat ((int) h.native, &st) == 0) r.ctimeNs = (std::int64_t) st.st_ctim.tv_sec * 1000000000LL + st.st_ctim.tv_nsec; }
+#endif
         r.stable = before.ok && after.ok && before.size == after.size && before.mtimeNs == after.mtimeNs && off == before.size
                    && fs::FileIdentity { before.volume, before.idHigh, before.idLow } == h.identity;
         fs::closeReadHandle (h);

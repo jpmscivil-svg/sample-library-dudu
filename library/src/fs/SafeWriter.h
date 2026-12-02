@@ -36,7 +36,11 @@ struct Root
     std::string path;          // as registered (UTF-8)
     RootKind kind = RootKind::Source;
     FileIdentity identity;     // captured at registration; a swapped root (different identity) is refused
+    std::string volumeGuid;    // N20 R1-08 (Windows): \\?\Volume{...}\ of the volume holding the root; "" elsewhere/unknown
 };
+// N20 R1-08: the volume GUID path of the volume holding `path` (Windows); "" when unknown or on POSIX. A sector clone
+// keeps the volume serial number and file ids but is mounted under another volume GUID.
+std::string volumeGuidOf (const std::string& path);
 
 struct Status
 {

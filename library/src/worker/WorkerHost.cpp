@@ -336,7 +336,7 @@ CallResult Worker::call (mj::Value request, int totalTimeoutMs)
 // counts only when it increases, the host-side queue is bounded in bytes, and the frame schema is strict.
 CallResult Worker::wait (std::int64_t id, int totalTimeoutMs, bool returnOnFirstNonProgress)
 {
-    struct Idle { bool& b; ~Idle() { b = false; } } idle { busy_ };
+    struct Idle { std::atomic<bool>& b; ~Idle() { b = false; } } idle { busy_ };
     CallResult res;
     const auto start = plat::nowMs();
     auto lastProgress = start; std::int64_t lastBytes = -1;
@@ -459,7 +459,7 @@ Worker* WorkerPool::get (const std::string& role, std::string& error)
     std::lock_guard<std::mutex> g (mu_);
     reapLocked();
     for (auto& s : workers_)
-        if (s.w->role() == role && ! s.leased)
+        if (s.w->role() == role && ! s.leased && ! s.viaLease)                  // N20 R1-04: the two populations never mix
         {
             if (s.w->busy()) { error = "worker_busy"; return nullptr; }
             return s.w.get();
@@ -501,21 +501,27 @@ WorkerPool::Lease WorkerPool::lease (const std::string& role, std::string& error
     {
         reapLocked();
         const bool yield = ! priority && priorityWaiting_ > 0;
+        // N20 R1-17: shortly after an audition, other roles never take (or evict for) the last free slot, so the next
+        // audition is not stuck behind a long hash; the total cap never grows
+        const bool reserve = ! priority && auditionUsedAt_ >= 0 && plat::nowMs() - auditionUsedAt_ < 30000;
+        int othersInUse = 0; for (auto& s : workers_) othersInUse += s.w->role() != "audition" && (s.leased || ! s.viaLease);
+        const bool capForOthers = reserve && othersInUse >= max_ - 1;
+        if (priority) auditionUsedAt_ = plat::nowMs();
         if (! yield)
             for (auto& s : workers_)
-                if (s.w->role() == role && ! s.leased && ! s.w->busy() && s.w->alive())
+                if (s.w->role() == role && s.viaLease && ! s.leased && ! s.w->busy() && s.w->alive() && ! (capForOthers && role != "audition"))
                 {
                     s.leased = true;
                     Lease l; l.pool_ = this; l.w_ = s.w.get(); l.serial_ = s.serial; return l;
                 }
-        if (! yield && (int) workers_.size() >= max_)
+        if (! yield && ! capForOthers && (int) workers_.size() >= max_)
             for (auto it = workers_.begin(); it != workers_.end(); ++it)
-                if (it->viaLease && ! it->leased && it->w->role() != role && ! it->w->busy())
+                if (it->viaLease && ! it->leased && it->w->role() != role && ! it->w->busy() && ! (reserve && it->w->role() == "audition"))
                 {
                     it->w->kill(); it->w.reset(); cleanup (*it); workers_.erase (it);
                     break;
                 }
-        if (! yield && (int) workers_.size() < max_)
+        if (! yield && ! capForOthers && (int) workers_.size() < max_)
         {
             Slot slot;
             std::string scratchAbs;
