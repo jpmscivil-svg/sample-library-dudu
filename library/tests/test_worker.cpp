@@ -450,3 +450,29 @@ TEST (Worker, N09_008_WorkerOpensBeneathTheRootByHandles)
         CHECK (w->call (r, 10000).kind == CallResult::Error);
     }
 }
+
+// L0b WP6 finding (synthetic corpus through real workers: valid files quarantined, "crashed signal 9", ~1 run in 2).
+// Linux PR_SET_PDEATHSIG fires when the THREAD that forked the worker exits, not the process. The scanner leases
+// workers from short-lived per-chunk threads; a worker forked by one chunk thread was SIGKILLed when that thread ended,
+// while the next chunk's thread was already using it. A leased worker must outlive the thread that spawned it.
+TEST (Worker, L0b_WorkerOutlivesTheThreadThatSpawnedIt)
+{
+    Env e ("w-thread");
+    fs::SafeWriter sw (e.reg);
+    WorkerPool pool (kTestWorker, &sw, "data");
+    std::uint64_t serial = 0; bool spawned = false;
+    std::thread t ([&] { std::string err; auto l = pool.lease ("scan", err, 5000); spawned = (bool) l; if (l) serial = l.serial(); });
+    t.join();                                                                     // the spawning thread has ended
+    CHECK (spawned);
+    std::this_thread::sleep_for (std::chrono::milliseconds (300));
+    std::string err; auto l = pool.lease ("scan", err, 5000);
+    CHECK ((bool) l);
+    if (l)
+    {
+        CHECK_EQ (l.serial(), serial);                                            // the same worker, still alive
+        mj::Value q = mj::Value::object(); q.set ("op", mj::Value::string ("test_slow_ok")); q.set ("ms", mj::Value::integer (50));
+        const auto r = l.get()->call (q, 10000);
+        sldt::note ("call", std::string (r.kind == CallResult::Ok ? "ok" : "not ok: ") + r.detail);
+        CHECK (r.kind == CallResult::Ok);
+    }
+}

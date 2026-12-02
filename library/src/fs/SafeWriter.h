@@ -48,6 +48,8 @@ struct Status
 };
 
 // Validates a relative path ("a/b/c.wav"); returns the components or an error. Pure function, no I/O.
+// Strict UTF-8: no overlongs, no surrogates, nothing above U+10FFFF.
+bool validUtf8 (const std::string& s);
 Status splitRelativePath (const std::string& rel, std::vector<std::string>& outComponents);
 
 struct Root;
@@ -219,6 +221,8 @@ struct DirEntry
 {
     enum Kind { File, Dir, Link, Other } kind = Other;
     std::string name;
+    bool badName = false;          // the on-disk name has no exact UTF-8 form (Windows: unpaired surrogate; POSIX: invalid
+                                   // UTF-8). Such an entry is never addressed by a substituted name: callers skip it.
     FileIdentity id;               // Windows: volume serial + 128-bit file id (weakId: 64-bit fallback); POSIX: dev + ino
     bool weakId = false;
     std::uint64_t size = 0;

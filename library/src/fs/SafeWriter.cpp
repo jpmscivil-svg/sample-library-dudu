@@ -87,10 +87,31 @@ static bool looksLike83Alias (const std::string& n)
     return digit && (i == n.size() || n[i] == '.');
 }
 
+bool validUtf8 (const std::string& s)
+{
+    const auto* p = reinterpret_cast<const unsigned char*> (s.data()); const size_t n = s.size();
+    for (size_t i = 0; i < n;)
+    {
+        const unsigned c = p[i];
+        if (c < 0x80) { ++i; continue; }
+        int len; unsigned cp;
+        if (c >= 0xC2 && c <= 0xDF) { len = 2; cp = c & 0x1F; }
+        else if (c >= 0xE0 && c <= 0xEF) { len = 3; cp = c & 0x0F; }
+        else if (c >= 0xF0 && c <= 0xF4) { len = 4; cp = c & 0x07; }
+        else return false;
+        if (i + (size_t) len > n) return false;
+        for (int k = 1; k < len; ++k) { if ((p[i + (size_t) k] & 0xC0) != 0x80) return false; cp = (cp << 6) | (p[i + (size_t) k] & 0x3F); }
+        if ((len == 3 && cp < 0x800) || (len == 4 && cp < 0x10000) || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+        i += (size_t) len;
+    }
+    return true;
+}
+
 Status splitRelativePath (const std::string& rel, std::vector<std::string>& out)
 {
     out.clear();
     if (rel.empty()) return Status::fail ("bad_path", "empty");
+    if (! validUtf8 (rel)) return Status::fail ("bad_path", "not UTF-8");
     if (rel[0] == '/' || rel[0] == '\\' || (rel.size() > 1 && rel[1] == ':')) return Status::fail ("bad_path", "absolute: " + rel);
     std::string cur;
     auto flush = [&] () -> Status {
@@ -705,6 +726,8 @@ DirListing listBeneath (const std::string& rootPath, const FileIdentity& rootId,
             if (name != L"." && name != L"..")
             {
                 e.name = narrowW (name);
+                if (! name.empty() && WideCharToMultiByte (CP_UTF8, WC_ERR_INVALID_CHARS, name.data(), (int) name.size(), nullptr, 0, nullptr, nullptr) <= 0)
+                    e.badName = true;                                              // unpaired surrogate: no exact UTF-8 name
                 e.kind = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) ? DirEntry::Link : (attrs & FILE_ATTRIBUTE_DIRECTORY) ? DirEntry::Dir
                        : (attrs & FILE_ATTRIBUTE_DEVICE) ? DirEntry::Other : DirEntry::File;
                 e.size = (std::uint64_t) eof.QuadPart; e.mtimeNs = toNs (lw); e.ctimeNs = toNs (ch);
@@ -1451,7 +1474,7 @@ DirListing listBeneath (const std::string& rootPath, const FileIdentity& rootId,
     {
         const std::string n = de->d_name;
         if (n == "." || n == "..") continue;
-        DirEntry e; e.name = n;
+        DirEntry e; e.name = n; e.badName = ! validUtf8 (n);
         struct stat es {};
         if (::fstatat (cur.fd, n.c_str(), &es, AT_SYMLINK_NOFOLLOW) != 0) { if (errno == ENOENT) { errno = 0; continue; } ::closedir (d); r.status = Status::fail ("list_failed", relDir + "/" + n); return r; }
         e.kind = S_ISLNK (es.st_mode) ? DirEntry::Link : S_ISDIR (es.st_mode) ? DirEntry::Dir : S_ISREG (es.st_mode) ? DirEntry::File : DirEntry::Other;

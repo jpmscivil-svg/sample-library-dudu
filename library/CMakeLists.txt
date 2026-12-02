@@ -107,7 +107,7 @@ if(SLD_WITH_JUCE)
 
   # JUCE-side tests: assets, validator, exports, T-ASSET-1; interop T-L04a/b with the pinned VST3 binary (Windows).
   juce_add_console_app(sld_juce_tests PRODUCT_NAME "sld_juce_tests")
-  target_sources(sld_juce_tests PRIVATE tests/TMain.cpp tests/juce/JuceUtil.cpp tests/juce/test_export.cpp tests/juce/test_interop.cpp tests/juce/test_scan_worker.cpp tests/juce/test_scan_facts.cpp
+  target_sources(sld_juce_tests PRIVATE tests/TMain.cpp tests/juce/JuceUtil.cpp tests/juce/test_export.cpp tests/juce/test_interop.cpp tests/juce/test_scan_worker.cpp tests/juce/test_scan_facts.cpp tests/juce/test_scan_corpus.cpp tests/Corpus.cpp
     tests/juce/test_facts_worker.cpp src/kit/Export.cpp)
   target_include_directories(sld_juce_tests PRIVATE tests tests/juce)
   add_dependencies(sld_juce_tests SampleLibraryDudu)
@@ -135,7 +135,7 @@ target_compile_definitions(sld_testworker PRIVATE SLD_WORKER_TEST_OPS=1)
 target_link_libraries(sld_testworker PRIVATE sld_safety)
 
 enable_testing()
-add_executable(sld_tests tests/TMain.cpp tests/test_safewriter.cpp tests/test_stores.cpp tests/test_preflight.cpp tests/test_worker.cpp tests/test_facts.cpp tests/test_appmodel.cpp tests/test_n11.cpp tests/test_n13.cpp tests/test_n15.cpp tests/test_n17.cpp tests/test_adversarial_n16.cpp tests/test_adversarial_n18.cpp tests/test_adversarial_n18r3.cpp tests/test_adversarial_n18r4.cpp tests/test_scanner.cpp tests/test_identity.cpp)
+add_executable(sld_tests tests/TMain.cpp tests/test_safewriter.cpp tests/test_stores.cpp tests/test_preflight.cpp tests/test_worker.cpp tests/test_facts.cpp tests/test_appmodel.cpp tests/test_n11.cpp tests/test_n13.cpp tests/test_n15.cpp tests/test_n17.cpp tests/test_adversarial_n16.cpp tests/test_adversarial_n18.cpp tests/test_adversarial_n18r3.cpp tests/test_adversarial_n18r4.cpp tests/test_scanner.cpp tests/test_identity.cpp tests/test_corpus.cpp tests/Corpus.cpp)
 add_dependencies(sld_tests SampleLibraryDudu sld_testworker)
 target_compile_definitions(sld_tests PRIVATE SLD_PRODUCT_EXE="$<TARGET_FILE:SampleLibraryDudu>" SLD_TEST_WORKER_EXE="$<TARGET_FILE:sld_testworker>")
 target_include_directories(sld_tests PRIVATE tests)

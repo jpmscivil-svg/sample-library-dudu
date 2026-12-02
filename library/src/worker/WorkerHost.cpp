@@ -5,6 +5,10 @@
 #include <chrono>
 #include <filesystem>
 #include <future>
+#include <mutex>
+#include <functional>
+#include <deque>
+#include <condition_variable>
 #include <thread>
 #include <vector>
 
@@ -153,6 +157,37 @@ Worker::~Worker()
     if (job_) CloseHandle ((HANDLE) job_);
 }
 #else
+namespace
+{
+// L0b WP6 finding W1: Linux PR_SET_PDEATHSIG fires when the THREAD that forked the child exits, not the process. Workers
+// are leased from short-lived threads (the scanner's per-chunk threads), so every fork happens on ONE process-lifetime
+// spawner thread: workers still die with the process, never with the thread that happened to need them first.
+class Spawner
+{
+public:
+    static Spawner& get() { static Spawner* s = new Spawner(); return *s; }   // never destroyed: lives as long as the process
+    void run (const std::function<void()>& f)
+    {
+        std::promise<void> done; auto fut = done.get_future();
+        { std::lock_guard<std::mutex> g (m_); q_.push_back ([&] { f(); done.set_value(); }); }
+        cv_.notify_one();
+        fut.wait();
+    }
+private:
+    Spawner() { std::thread ([this] { loop(); }).detach(); }
+    void loop()
+    {
+        for (;;)
+        {
+            std::function<void()> f;
+            { std::unique_lock<std::mutex> l (m_); cv_.wait (l, [&] { return ! q_.empty(); }); f = std::move (q_.front()); q_.pop_front(); }
+            f();
+        }
+    }
+    std::mutex m_; std::condition_variable cv_; std::deque<std::function<void()>> q_;
+};
+} // namespace
+
 std::unique_ptr<Worker> Worker::spawn (const std::string& exe, const std::string& role, const WorkerLimits& lim, const std::string& scratch, std::string& error)
 {
     static const bool ignoredSigpipe = [] { ::signal (SIGPIPE, SIG_IGN); return true; }();   // a dead worker = write error, not a signal
@@ -167,8 +202,9 @@ std::unique_ptr<Worker> Worker::spawn (const std::string& exe, const std::string
     std::vector<char*> argv; for (auto& a : args) argv.push_back (a.data()); argv.push_back (nullptr);
     const pid_t parent = getpid();
     const bool lowerPriority = role == "scan";
-    const pid_t pid = fork();
-    if (pid < 0) { error = "fork_failed"; return nullptr; }
+    pid_t pid = -1;
+    Spawner::get().run ([&] {
+    pid = fork();
     if (pid == 0)
     {
         // child: async-signal-safe calls only
@@ -181,6 +217,8 @@ std::unique_ptr<Worker> Worker::spawn (const std::string& exe, const std::string
         execv (exe.c_str(), argv.data());
         _exit (72);
     }
+    });
+    if (pid < 0) { ::close (toChild[0]); ::close (toChild[1]); ::close (fromChild[0]); ::close (fromChild[1]); error = "fork_failed"; return nullptr; }
     ::close (toChild[0]); ::close (fromChild[1]);
     w->pid_ = pid; w->toChild_ = toChild[1]; w->fromChild_ = fromChild[0];
     w->reader_ = std::thread ([p = w.get()] { p->readerLoop(); });

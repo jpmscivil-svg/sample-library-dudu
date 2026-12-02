@@ -158,7 +158,7 @@ ScanReport Scanner::scanRoot (const std::string& rootId, const ScanOptions& opt)
             const std::string rel = join (D, e.name);
             if (e.kind == fs::DirEntry::Link) { ++rep.links; continue; }
             if (e.kind == fs::DirEntry::Other) { ++rep.others; continue; }
-            if (! addressable (rel)) { ++rep.skippedNames; continue; }
+            if (e.badName || ! addressable (rel)) { ++rep.skippedNames; continue; }
             if (e.kind == fs::DirEntry::Dir) subdirs.push_back (e.name);
             else if (opt.extensions.count (lowerExt (e.name))) files.push_back (&e);
         }
