@@ -102,9 +102,37 @@ public:
     int maxWorkers() const { return max_; }
     std::string scratchOf (const Worker* w) const;
 
+    // L0b (N11/N12 G1b entry constraint): an EXCLUSIVE lease of one worker for concurrent callers (the scanner's
+    // identification threads). Thread-safe; at most maxWorkers() workers in total; a leased worker is never handed to
+    // another caller, never reaped and never retired by anyone but its holder. serial() names the worker instance the
+    // lease was granted on (a respawned worker gets a new serial).
+    class Lease
+    {
+    public:
+        Lease() = default;
+        Lease (Lease&& o) noexcept { *this = std::move (o); }
+        Lease& operator= (Lease&& o) noexcept;
+        Lease (const Lease&) = delete;
+        Lease& operator= (const Lease&) = delete;
+        ~Lease();
+        Worker* get() const { return w_; }
+        explicit operator bool() const { return w_ != nullptr; }
+        std::uint64_t serial() const { return serial_; }
+        void retire();                 // after a fatal result: kill and remove; the lease becomes empty
+    private:
+        friend class WorkerPool;
+        WorkerPool* pool_ = nullptr; Worker* w_ = nullptr; std::uint64_t serial_ = 0;
+    };
+    Lease lease (const std::string& role, std::string& error, int waitMs = 0);
+
 private:
-    struct Slot { std::unique_ptr<Worker> w; std::string scratchRel, scratchAbs, scratchToken; fs::FileIdentity scratchId; };
+    struct Slot { std::unique_ptr<Worker> w; std::string scratchRel, scratchAbs, scratchToken; fs::FileIdentity scratchId; bool leased = false; std::uint64_t serial = 0; };
     void cleanup (Slot& s);
+    void release (Worker* w, bool retire);
+    void reapLocked();
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::uint64_t serials_ = 0;
     std::string exe_;
     const fs::SafeWriter* writer_;
     std::string dataRoot_;

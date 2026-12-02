@@ -269,11 +269,9 @@ std::string fileSha (const SourceFile& f, std::int64_t id, std::uint64_t& bytes)
 
 void writeLe (sd::Sha256& h, std::uint64_t v, int bytes) { std::uint8_t b[8]; for (int i = 0; i < bytes; ++i) b[i] = (std::uint8_t) (v >> (8 * i)); h.update (b, (size_t) bytes); }
 
-void opFingerprint (std::int64_t id, const mj::Value& req)
+// N01 §5.3 / L0b: every pass of one request uses the SAME deny-write handle (identify = fingerprint + facts)
+mj::Value fingerprintOn (std::int64_t id, const SourceFile& f, const SourceFile::Meta& before, std::string* formatOut = nullptr)
 {
-    SourceFile f;
-    if (! f.open (req)) { sendError (id, f.error); return; }
-    const auto before = f.meta();
     mj::Value r = mj::Value::object();
     std::uint64_t fileBytes = 0;
     const auto contentHash = fileSha (f, id, fileBytes);
@@ -381,21 +379,28 @@ void opFingerprint (std::int64_t id, const mj::Value& req)
     r.set ("admission", mj::Value::string (a.pf.supported ? "admitted" : a.pf.reason));
     r.set ("stable", mj::Value::boolean (sameMeta (before, after) && fileBytes == before.size));
     r.set ("fs", metaJson (before));
-    sendResult (id, r);
+    r.set ("bytes", mj::Value::integer ((std::int64_t) fileBytes));
+    if (formatOut) *formatOut = a.pf.format;
+    return r;
 }
 
-// Exact facts: the whole file, streamed in blocks from the same admitted handle.
-void opFacts (std::int64_t id, const mj::Value& req)
+void opFingerprint (std::int64_t id, const mj::Value& req)
 {
     SourceFile f;
     if (! f.open (req)) { sendError (id, f.error); return; }
     const auto before = f.meta();
+    sendResult (id, fingerprintOn (id, f, before));
+}
+
+// Exact facts: the whole file, streamed in blocks from the same admitted handle. Returns false with an error code.
+bool factsOn (std::int64_t id, const SourceFile& f, const SourceFile::Meta& before, mj::Value& o, std::string& err)
+{
     auto a = admit (f, before.size);
-    if (! a.reader) { sendError (id, "not_admitted: " + a.status + " " + a.pf.reason); return; }
+    if (! a.reader) { err = "not_admitted: " + a.status + " " + a.pf.reason; return false; }
     auto& rd = *a.reader;
     const int nch = (int) rd.numChannels, bits = (int) rd.bitsPerSample;
     const bool isFloat = rd.usesFloatingPointData;
-    if ((! isFloat && (bits < 1 || bits > 32)) || (isFloat && bits != 32)) { sendError (id, "unsupported"); return; }
+    if ((! isFloat && (bits < 1 || bits > 32)) || (isFloat && bits != 32)) { err = "unsupported"; return false; }
     facts::Accumulator acc (nch, bits, isFloat, rd.sampleRate);
     constexpr int kBlock = 65536;
     std::vector<std::vector<int>> buf ((size_t) nch, std::vector<int> (kBlock));
@@ -406,7 +411,7 @@ void opFacts (std::int64_t id, const mj::Value& req)
     for (juce::int64 pos = 0; pos < rd.lengthInSamples; pos += kBlock)
     {
         const int n = (int) std::min<juce::int64> (kBlock, rd.lengthInSamples - pos);
-        if (! rd.read (ptr.data(), nch, pos, n, false)) { sendError (id, "truncated"); return; }
+        if (! rd.read (ptr.data(), nch, pos, n, false)) { err = "truncated"; return false; }
         if (isFloat) acc.addFloat (fp.data(), n);
         else
         {
@@ -417,7 +422,7 @@ void opFacts (std::int64_t id, const mj::Value& req)
     }
     const auto r = acc.finish();
     const auto after = f.meta();
-    mj::Value o = mj::Value::object();
+    o = mj::Value::object();
     o.set ("grid", mj::Value::string (r.grid)); o.set ("grid_bits_used", mj::Value::integer (r.gridBitsUsed));
     o.set ("container_bits", mj::Value::integer (r.containerBits)); o.set ("float", mj::Value::boolean (r.isFloat));
     o.set ("channels", mj::Value::integer (r.channels)); o.set ("frames", mj::Value::integer ((std::int64_t) r.frames)); o.set ("rate", mj::Value::real (r.rate));
@@ -436,7 +441,57 @@ void opFacts (std::int64_t id, const mj::Value& req)
     o.set ("flat_top_runs", ft); o.set ("at_full_scale", fs); o.set ("peak", pk);
     o.set ("leading_silence_frames", mj::Value::integer ((std::int64_t) r.leadingSilenceFrames));
     o.set ("stable", mj::Value::boolean (sameMeta (before, after)));
+    return true;
+}
+
+void opFacts (std::int64_t id, const mj::Value& req)
+{
+    SourceFile f;
+    if (! f.open (req)) { sendError (id, f.error); return; }
+    const auto before = f.meta();
+    mj::Value o; std::string err;
+    if (! factsOn (id, f, before, o, err)) { sendError (id, err); return; }
     sendResult (id, o);
+}
+
+// L0b (N01 §5.3, N11/N12 G1b entry constraint): ONE open with deny-write (Windows) serves the content hash, the PcmId
+// and the exact facts; identity, size, LastWrite and ChangeTime are compared before and after every pass. The result
+// echoes the request (root id, rel) so the host can bind it to its own record; times are reported in ns since the Unix
+// epoch on every platform.
+void opIdentify (std::int64_t id, const mj::Value& req)
+{
+    SourceFile f;
+    if (! f.open (req)) { sendError (id, f.error); return; }
+    const auto before = f.meta();
+    if (! before.ok) { sendError (id, "stat_failed"); return; }
+    std::string format;
+    auto r = fingerprintOn (id, f, before, &format);
+    r.set ("format", mj::Value::string (format));
+    if (r.get ("status").s == "ok")
+    {
+        mj::Value facts; std::string err;
+        if (factsOn (id, f, before, facts, err)) r.set ("facts", facts);
+        else r.set ("facts_error", mj::Value::string (err));
+    }
+    const auto after = f.meta();
+    r.set ("stable", mj::Value::boolean (sameMeta (before, after) && r.get ("bytes").i == (std::int64_t) before.size));
+    r.set ("rel", req.get ("rel"));
+    r.set ("root_id", req.get ("root_id"));
+    mj::Value fs = metaJson (before);
+#ifdef _WIN32
+    fs.set ("mtime_ns", mj::Value::integer ((before.mtime - 116444736000000000LL) * 100));
+    fs.set ("ctime_ns", mj::Value::integer ((before.ctime - 116444736000000000LL) * 100));
+#else
+    fs.set ("mtime_ns", mj::Value::integer (before.mtime));
+    fs.set ("ctime_ns", mj::Value::integer (before.ctime));
+#endif
+    r.set ("fs", fs);
+#ifdef _WIN32
+    r.set ("write_denied_during_read", mj::Value::boolean (true));
+#else
+    r.set ("write_denied_during_read", mj::Value::boolean (false));   // Linux CI: detected, not prevented
+#endif
+    sendResult (id, r);
 }
 #endif
 
@@ -577,6 +632,7 @@ int loop()
 #ifdef SLD_WORKER_JUCE
         else if (op == "fingerprint" && gRole == "scan") opFingerprint (id, req);
         else if (op == "facts" && gRole == "scan") opFacts (id, req);
+        else if (op == "identify" && gRole == "scan") opIdentify (id, req);
 #endif
         else if (op == "shutdown") return 0;
 #ifdef SLD_WORKER_TEST_OPS

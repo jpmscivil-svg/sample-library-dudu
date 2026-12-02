@@ -704,7 +704,7 @@ DirListing listBeneath (const std::string& rootPath, const FileIdentity& rootId,
             }
             if (name != L"." && name != L"..")
             {
-                e.name = narrow (name);
+                e.name = narrowW (name);
                 e.kind = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) ? DirEntry::Link : (attrs & FILE_ATTRIBUTE_DIRECTORY) ? DirEntry::Dir
                        : (attrs & FILE_ATTRIBUTE_DEVICE) ? DirEntry::Other : DirEntry::File;
                 e.size = (std::uint64_t) eof.QuadPart; e.mtimeNs = toNs (lw); e.ctimeNs = toNs (ch);

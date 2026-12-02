@@ -9,7 +9,12 @@
 #include <fstream>
 #include <map>
 #include <mutex>
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <unistd.h>
 #endif
 

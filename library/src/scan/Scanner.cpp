@@ -2,6 +2,7 @@
 #include "Scanner.h"
 #include "util/Platform.h"
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <map>
 #include <thread>
@@ -154,13 +155,17 @@ ScanReport Scanner::scanRoot (const std::string& rootId, const ScanOptions& opt)
             }
         }
         std::vector<std::int64_t> unchanged;
-        std::vector<const fs::DirEntry*> todo;
+        std::vector<const fs::DirEntry*> todo, stillQuarantined;
         for (auto* e : files)
         {
             const auto it = known.find (join (D, e->name));
             const bool sameMeta = it != known.end() && it->second.id == e->id && it->second.size == e->size && it->second.mtime == e->mtimeNs && it->second.ctime == e->ctimeNs;
             if (sameMeta && it->second.generation == G) continue;                                   // committed in this generation (resume)
             if (sameMeta && ! opt.verify && it->second.state == "present" && ! it->second.contentHash.empty()) { unchanged.push_back (it->second.rowId); continue; }
+            // N01 §3: a quarantined item is skipped while its key (FsInstanceId + size + LastWrite) is unchanged
+            if (db.scalarInt ("SELECT count(*) FROM quarantine WHERE fs_volume = ? AND fs_id_hi = ? AND fs_id_lo = ? AND size = ? AND mtime_ns = ?",
+                              { i64 (e->id.volume), i64 (e->id.idHigh), i64 (e->id.idLow), i64 (e->size), e->mtimeNs }).value_or (0) > 0)
+            { stillQuarantined.push_back (e); continue; }
             todo.push_back (e);
         }
 
@@ -209,6 +214,9 @@ ScanReport Scanner::scanRoot (const std::string& rootId, const ScanOptions& opt)
                                      " fs_id_lo = excluded.fs_id_lo, size = excluded.size, mtime_ns = excluded.mtime_ns, ctime_ns = excluded.ctime_ns, weak_id = excluded.weak_id,"
                                      " content_hash = excluded.content_hash, pcm_id = excluded.pcm_id, format = excluded.format, generation = excluded.generation,"
                                      " state = excluded.state, detail = excluded.detail", row); ! r.ok) return storeFail (r, "file");
+                if (res[k].status == IdentifyResult::Quarantined)
+                    if (auto r = db.run ("INSERT OR REPLACE INTO quarantine (fs_volume, fs_id_hi, fs_id_lo, size, mtime_ns, location, op, reason, detail, at) VALUES (?, ?, ?, ?, ?, ?, 'identify', ?, NULL, ?)",
+                                         { i64 (e.id.volume), i64 (e.id.idHigh), i64 (e.id.idLow), i64 (e.size), e.mtimeNs, rootId + ":" + join (D, e.name), res[k].detail, wallMs() }); ! r.ok) return storeFail (r, "quarantine");
                 if (v.verified && ! res[k].factsJson.empty())
                     if (auto r = db.run ("INSERT OR IGNORE INTO container_facts (content_hash, format, json, facts_version) VALUES (?, ?, ?, 1)", { res[k].contentHash, res[k].format, res[k].factsJson }); ! r.ok) return storeFail (r, "facts");
             }
@@ -228,6 +236,16 @@ ScanReport Scanner::scanRoot (const std::string& rootId, const ScanOptions& opt)
                 if (auto r = db.run ("INSERT OR IGNORE INTO scan_dirs (root_id, generation, rel_dir, state) VALUES (?, ?, ?, 'pending')", { rootId, G, join (D, s) }); ! r.ok) return storeFail (r, "subdir");
             for (auto rowId : unchanged)
                 if (auto r = db.run ("UPDATE files SET generation = ? WHERE id = ?", { G, rowId }); ! r.ok) return storeFail (r, "unchanged");
+            for (auto* e : stillQuarantined)
+            {
+                ++rep.quarantined;
+                if (auto r = db.run ("INSERT INTO files (root_id, rel_path, dir_rel, fs_volume, fs_id_hi, fs_id_lo, size, mtime_ns, ctime_ns, weak_id, generation, state, detail)"
+                                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'quarantined', 'unchanged since it was quarantined')"
+                                     " ON CONFLICT (root_id, rel_path) DO UPDATE SET fs_volume = excluded.fs_volume, fs_id_hi = excluded.fs_id_hi, fs_id_lo = excluded.fs_id_lo,"
+                                     " size = excluded.size, mtime_ns = excluded.mtime_ns, ctime_ns = excluded.ctime_ns, content_hash = NULL, pcm_id = NULL, format = NULL,"
+                                     " generation = excluded.generation, state = excluded.state, detail = excluded.detail",
+                                     { rootId, join (D, e->name), D, i64 (e->id.volume), i64 (e->id.idHigh), i64 (e->id.idLow), i64 (e->size), e->mtimeNs, e->ctimeNs, (std::int64_t) (e->weakId ? 1 : 0), G }); ! r.ok) return storeFail (r, "quarantined");
+            }
             rep.unchanged += (std::int64_t) unchanged.size();
             const auto before = db.scalarInt ("SELECT count(*) FROM files WHERE root_id = ? AND state = 'missing'", { rootId }).value_or (0);
             if (auto r = db.run ("UPDATE files SET state = 'missing', detail = NULL WHERE root_id = ? AND dir_rel = ? AND generation < ? AND state <> 'missing'", { rootId, D, G }); ! r.ok) return storeFail (r, "missing");

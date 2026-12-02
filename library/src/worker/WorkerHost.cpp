@@ -383,6 +383,7 @@ WorkerPool::WorkerPool (std::string exe, const fs::SafeWriter* writer, std::stri
 
 WorkerPool::~WorkerPool()
 {
+    std::lock_guard<std::mutex> g (mu_);
     for (auto& s : workers_) { s.w.reset(); cleanup (s); }
 }
 
@@ -392,27 +393,35 @@ void WorkerPool::cleanup (Slot& s)
     s.scratchRel.clear();
 }
 
-int WorkerPool::liveCount()
+void WorkerPool::reapLocked()
 {
     for (auto it = workers_.begin(); it != workers_.end();)
     {
-        if (! it->w->alive()) { it->w.reset(); cleanup (*it); it = workers_.erase (it); }
+        if (! it->leased && ! it->w->alive()) { it->w.reset(); cleanup (*it); it = workers_.erase (it); }
         else ++it;
     }
+}
+
+int WorkerPool::liveCount()
+{
+    std::lock_guard<std::mutex> g (mu_);
+    reapLocked();
     return (int) workers_.size();
 }
 
 std::string WorkerPool::scratchOf (const Worker* w) const
 {
+    std::lock_guard<std::mutex> g (mu_);
     for (auto& s : workers_) if (s.w.get() == w) return s.scratchAbs;
     return {};
 }
 
 Worker* WorkerPool::get (const std::string& role, std::string& error)
 {
-    liveCount();
+    std::lock_guard<std::mutex> g (mu_);
+    reapLocked();
     for (auto& s : workers_)
-        if (s.w->role() == role)
+        if (s.w->role() == role && ! s.leased)
         {
             if (s.w->busy()) { error = "worker_busy"; return nullptr; }
             return s.w.get();
@@ -429,13 +438,76 @@ Worker* WorkerPool::get (const std::string& role, std::string& error)
     }
     slot.w = Worker::spawn (exe_, role, lim_, scratchAbs, error);
     if (! slot.w) { cleanup (slot); return nullptr; }
+    slot.serial = ++serials_;
     workers_.push_back (std::move (slot));
     return workers_.back().w.get();
 }
 
 void WorkerPool::retire (Worker* w)
 {
+    std::lock_guard<std::mutex> g (mu_);
     for (auto it = workers_.begin(); it != workers_.end(); ++it)
-        if (it->w.get() == w) { it->w->kill(); it->w.reset(); cleanup (*it); workers_.erase (it); return; }
+        if (it->w.get() == w) { it->w->kill(); it->w.reset(); cleanup (*it); workers_.erase (it); break; }
+    cv_.notify_all();
 }
+
+WorkerPool::Lease WorkerPool::lease (const std::string& role, std::string& error, int waitMs)
+{
+    std::unique_lock<std::mutex> g (mu_);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds (std::max (0, waitMs));
+    for (;;)
+    {
+        reapLocked();
+        for (auto& s : workers_)
+            if (s.w->role() == role && ! s.leased && ! s.w->busy() && s.w->alive())
+            {
+                s.leased = true;
+                Lease l; l.pool_ = this; l.w_ = s.w.get(); l.serial_ = s.serial; return l;
+            }
+        if ((int) workers_.size() < max_)
+        {
+            Slot slot;
+            std::string scratchAbs;
+            if (writer_)
+            {
+                slot.scratchRel = "scratch/" + role + "-" + std::to_string (plat::nowMs()) + "-" + std::to_string (++counter_);
+                const auto d = writer_->makePrivateDir (dataRoot_, slot.scratchRel, true);
+                if (! d.status.ok) { error = "scratch_refused: " + d.status.error + " " + d.status.detail; return {}; }
+                slot.scratchId = d.identity; scratchAbs = d.absPath; slot.scratchAbs = d.absPath; slot.scratchToken = d.token;
+            }
+            slot.w = Worker::spawn (exe_, role, lim_, scratchAbs, error);
+            if (! slot.w) { cleanup (slot); return {}; }
+            slot.serial = ++serials_; slot.leased = true;
+            workers_.push_back (std::move (slot));
+            Lease l; l.pool_ = this; l.w_ = workers_.back().w.get(); l.serial_ = workers_.back().serial; return l;
+        }
+        if (waitMs <= 0 || cv_.wait_until (g, deadline) == std::cv_status::timeout) { error = "worker_cap_reached"; return {}; }
+    }
+}
+
+void WorkerPool::release (Worker* w, bool retireIt)
+{
+    std::lock_guard<std::mutex> g (mu_);
+    for (auto it = workers_.begin(); it != workers_.end(); ++it)
+        if (it->w.get() == w)
+        {
+            if (retireIt) { it->w->kill(); it->w.reset(); cleanup (*it); workers_.erase (it); }
+            else it->leased = false;
+            break;
+        }
+    cv_.notify_all();
+}
+
+WorkerPool::Lease& WorkerPool::Lease::operator= (Lease&& o) noexcept
+{
+    if (this != &o)
+    {
+        if (pool_ && w_) pool_->release (w_, false);
+        pool_ = o.pool_; w_ = o.w_; serial_ = o.serial_;
+        o.pool_ = nullptr; o.w_ = nullptr; o.serial_ = 0;
+    }
+    return *this;
+}
+WorkerPool::Lease::~Lease() { if (pool_ && w_) pool_->release (w_, false); }
+void WorkerPool::Lease::retire() { if (pool_ && w_) pool_->release (w_, true); w_ = nullptr; pool_ = nullptr; serial_ = 0; }
 } // namespace sld::worker
