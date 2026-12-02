@@ -365,6 +365,7 @@ ExportResult Exporter::monolith (const sd::Kit& kit, const std::string& exportRo
     if (! sd::validateMonolith (staged, entries, problems)) { res.issues.push_back ({ "monolith", "archive_invalid", u (problems.joinIntoString ("; ")) }); return res; }
     Staging verify (w_, data_);
     if (! verify.d.status.ok) { res.issues.push_back ({ "scratch", verify.d.status.error, verify.d.status.detail }); return res; }
+    if (testHook) testHook ("scratch", verify.d.absPath);   // N18 before-fix: test-enabling hook only
     {
         sd::Kit reopened; sd::LoadReport lr; juce::File cacheDir;
         const bool opened = sd::openMonolith (staged, juce::File (j (verify.d.absPath)), reopened, lr, {}, &cacheDir);

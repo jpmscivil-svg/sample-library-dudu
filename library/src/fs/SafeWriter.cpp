@@ -786,6 +786,7 @@ Status SafeWriter::publishOwned (const std::string& rootId, const std::string& f
     if (! containedWin (to.dir.h, root->identity)) return Status::fail ("containment_changed", toRel);
     const LONG rs = renameRelative (h.h, to.dir.h, to.leaf, false);
     if (rs < 0) return Status::fail (rs == kSTATUS_OBJECT_NAME_COLLISION ? "exists" : "publish_failed", toRel);
+    if (testHook) testHook ("published");   // N18 before-fix: test-enabling hook only
     // re-validated at the destination through the same handle: anything inserted after the first validation moves
     // the publication back (a move, never a deletion) and fails it
     auto back = [&] (const Status& why) { renameRelative (h.h, from.dir.h, from.leaf, false); return why; };
@@ -1357,6 +1358,7 @@ Status SafeWriter::publishOwned (const std::string& rootId, const std::string& f
 #else
     return Status::fail ("publish_unsupported", toRel);
 #endif
+    if (testHook) testHook ("published");   // N18 before-fix: test-enabling hook only
     auto back = [&] (const Status& why)
     {
         struct stat now {};
