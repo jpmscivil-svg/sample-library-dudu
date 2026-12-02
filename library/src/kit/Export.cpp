@@ -350,6 +350,9 @@ ExportResult Exporter::monolith (const sd::Kit& kit, const std::string& exportRo
     juce::String err; sd::CollectReport crep;
     const bool built = sd::writeMonolith (kit, staged, err, &crep);
     if (! lock->stillValid()) { res.issues.push_back ({ "staging", "containment_changed", st.rel }); return res; }
+    // N15 SLD-G1a-021: the core writer's one named output becomes ledger-owned right after it returned (adapter);
+    // anything else it may have left (e.g. a temporary file after a failure) stays unknown and is retained
+    if (staged.existsAsFile()) w_.claimCreated (exportRootId, st.rel, st.d.identity, "kit.dudukitz", false);
     if (! built || ! crep.changed.isEmpty() || ! crep.missing.isEmpty() || ! crep.errors.isEmpty())
     {
         res.issues.push_back ({ "monolith", "core_writer_failed", u (err) + " " + u (crep.changed.joinIntoString ("; ")) + u (crep.missing.joinIntoString ("; ")) });
@@ -363,8 +366,25 @@ ExportResult Exporter::monolith (const sd::Kit& kit, const std::string& exportRo
     Staging verify (w_, data_);
     if (! verify.d.status.ok) { res.issues.push_back ({ "scratch", verify.d.status.error, verify.d.status.detail }); return res; }
     {
-        sd::Kit reopened; sd::LoadReport lr;
-        if (! sd::openMonolith (staged, juce::File (j (verify.d.absPath)), reopened, lr) || ! lr.ok || ! lr.padErrors.isEmpty())
+        sd::Kit reopened; sd::LoadReport lr; juce::File cacheDir;
+        const bool opened = sd::openMonolith (staged, juce::File (j (verify.d.absPath)), reopened, lr, {}, &cacheDir);
+        // N15 SLD-G1a-021: claim exactly what the core extractor reports - its cache folder, the stamp it writes and
+        // every layer file it resolved inside that folder; anything else stays unknown and is retained
+        const juce::File verifyRoot (j (verify.d.absPath));
+        if (cacheDir.isDirectory() && cacheDir.getParentDirectory() == verifyRoot)
+        {
+            const auto dirName = u (cacheDir.getFileName());
+            w_.claimCreated (data_, verify.rel, verify.d.identity, dirName, true);
+            if (cacheDir.getChildFile ("complete").existsAsFile()) w_.claimCreated (data_, verify.rel, verify.d.identity, dirName + "/complete", false);
+            for (auto& pad : reopened.pads)
+                for (auto& layer : pad.layers)
+                {
+                    const juce::File f (layer.sample.absPath);
+                    if (f.existsAsFile() && f.getParentDirectory() == cacheDir)
+                        w_.claimCreated (data_, verify.rel, verify.d.identity, dirName + "/" + u (f.getFileName()), false);
+                }
+        }
+        if (! opened || ! lr.ok || ! lr.padErrors.isEmpty())
         { res.issues.push_back ({ "monolith", "reopen_failed", u (lr.fatal) + u (lr.padErrors.joinIntoString ("; ")) }); return res; }
         verifyStaged (kit, reopened, juce::File(), verify.d.absPath, pool_, reg_, res.issues);
         if (! res.issues.empty()) return res;

@@ -269,11 +269,11 @@ TEST (N11, R018_TornAndForeignWalNeverYieldsAPartialRootSet)
         sldt::note (tag, out);
         return out;
     };
-    // garbage appended after the last commit: ignored, the committed root is kept
-    CHECK (variant ("garbage_tail", [] (const fsys::path& p) { std::ofstream f (p, std::ios::binary | std::ios::app); f << std::string (5000, '\x5a'); }).find ("sources=1") != std::string::npos);
-    // the commit frame torn (last frame cut): the transaction never committed; no root, but no partial state either
+    // N15 SLD-G1a-022 (tightened, disclosed): bytes after the last verified commit cannot be proven obsolete -
+    // garbage appended after the last commit, or the commit frame torn - so startup is refused (never a partial set)
+    CHECK (variant ("garbage_tail", [] (const fsys::path& p) { std::ofstream f (p, std::ios::binary | std::ios::app); f << std::string (5000, '\x5a'); }).find ("refused") == 0);
     const auto torn = variant ("torn_commit_frame", [n] (const fsys::path& p) { fsys::resize_file (p, n - 100); });
-    CHECK (torn.find ("opened sources=0") == 0);
+    CHECK (torn.find ("refused") == 0);
     // WAL header damaged: SQLite would ignore the whole WAL, but it may have held an acknowledged root -> N13
     // SLD-G1a-020: the bootstrap refuses to start rather than run with possibly incomplete protection
     CHECK (variant ("bad_header", [] (const fsys::path& p) { std::fstream f (p, std::ios::binary | std::ios::in | std::ios::out); f.seekp (0); f.write ("XXXX", 4); }).find ("refused") == 0);

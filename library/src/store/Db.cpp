@@ -123,7 +123,9 @@ DbResult Db::open (const fs::RootRegistry& reg, const std::string& rootId, const
     sqlite3_busy_timeout (db_, 5000);
     int persist = 1; sqlite3_file_control (db_, "main", SQLITE_FCNTL_PERSIST_WAL, &persist);
     // temp files in memory only; WAL for crash safety; full sync; foreign keys on; no extensions
-    auto r = exec ("PRAGMA temp_store=MEMORY; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;");
+    // journal_size_limit=0 (N15 SLD-G1a-022): when SQLite restarts the WAL it truncates it, so a healthy WAL never
+    // carries an old-generation tail that the bootstrap would have to classify
+    auto r = exec ("PRAGMA temp_store=MEMORY; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA journal_size_limit=0; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;");
     if (! r.ok) { close(); return r; }
     if (auto v = verifyFiles(); ! v.ok) { close(); return v; }
     return {};
@@ -301,7 +303,7 @@ DbResult Db::openSnapshot (const fs::RootRegistry& reg, const std::string& rootI
             auto* page = (std::uint8_t*) budgetedAlloc (frameSize);
             if (! page) return refuse (SQLITE_NOMEM, "bootstrap_out_of_memory");
             struct Free { void* p; ~Free() { sqlite3_free (p); } } freePage { page };
-            std::uint64_t off = 32;
+            std::uint64_t off = 32, lastCommitEnd = 32;
             for (; off + frameSize <= before.walSize; off += frameSize)
             {
                 if (! wal.readAt (off, page, (size_t) frameSize)) return refuse (SQLITE_IOERR, "short_read");
@@ -318,21 +320,19 @@ DbResult Db::openSnapshot (const fs::RootRegistry& reg, const std::string& rootI
                 {
                     if (truncate > maxPages) return refuse (SQLITE_TOOBIG, "wal_exceeds_bootstrap_budget: commit declares " + std::to_string (truncate) + " pages");
                     for (auto& [k, v] : pending) committed[k] = v;
-                    pending.clear(); dbPages = truncate; ++commits;
+                    pending.clear(); dbPages = truncate; ++commits; lastCommitEnd = off + frameSize;
                 }
                 if ((committed.size() + pending.size()) * 64 > budget / 4) return refuse (SQLITE_TOOBIG, "wal_exceeds_bootstrap_budget: frame index");
             }
-            // anything after the last valid frame: a COMPLETE commit frame of this generation there means an
-            // acknowledged transaction may be lost -> refuse; otherwise it is an interrupted, never-acknowledged tail
-            for (std::uint64_t at = off; at + frameSize <= before.walSize; at += frameSize)
-            {
-                std::uint8_t fh[24];
-                if (! wal.readAt (at, fh, sizeof fh)) return refuse (SQLITE_IOERR, "short_read");
-                if (be32 (fh + 8) == salt1 && be32 (fh + 12) == salt2 && be32 (fh + 4) != 0)
-                    return refuse (SQLITE_CORRUPT, "wal_unverifiable: damaged frame before a complete commit (committed data could be missing)");
-            }
-            info = "wal: " + std::to_string (frames) + " valid frames, " + std::to_string (commits) + " commits applied, "
-                 + std::to_string (pending.size()) + " uncommitted ignored, tail " + std::to_string (before.walSize - off) + " B ignored";
+            // N15 SLD-G1a-022: the WAL must end EXACTLY with a verified commit frame. Anything after it - a frame
+            // whose salt, commit field or checksum does not verify, an old-generation frame, a partial frame, or
+            // verified frames without their commit - cannot be proven to hold no acknowledged root (its own fields are
+            // what would have to be trusted), so the snapshot is refused. Our stores truncate the WAL when SQLite
+            // restarts it (journal_size_limit=0), so a healthy WAL never carries an old-generation tail.
+            if (lastCommitEnd != before.walSize)
+                return refuse (SQLITE_CORRUPT, "wal_unverifiable: " + std::to_string (before.walSize - lastCommitEnd)
+                                               + " bytes after the last verified commit cannot be proven obsolete (saved roots may be incomplete)");
+            info = "wal: " + std::to_string (frames) + " verified frames, " + std::to_string (commits) + " commits applied, ends with a verified commit";
         }
     }
     catch (const std::bad_alloc&) { return refuse (SQLITE_NOMEM, "bootstrap_out_of_memory"); }

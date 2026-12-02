@@ -11,6 +11,8 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -102,6 +104,7 @@ struct WriteResult
     FileIdentity identity;
     std::uint64_t bytes = 0;
     std::string sha256Hex;      // hash of the bytes read back from disk after fsync
+    std::int64_t born = 0;      // creation instant read from the created file's own handle (0 = unavailable)
 };
 
 // Holds a directory under a writable root for as long as it lives (N09 SLD-G1a-003, used for the stores).
@@ -148,8 +151,8 @@ public:
     // after deletion on POSIX file systems (same inode number), so removal requires identity AND token.
     struct DirResult { Status status; std::string absPath; FileIdentity identity; std::string token; };
     DirResult makePrivateDir (const std::string& rootId, const std::string& relPath, bool lowIntegrityLabel = false) const;
-    // Deletes a directory tree that WE created: the directory must still have `expected` identity; entries are removed
-    // handle-relative without following links (a link inside is removed as a link, its target is never touched).
+    // Deletes what WE created in an owned directory (identity `expected` + marker token): only ledger entries whose
+    // identity still matches are removed; unknown content is retained and reported (foreign_residue_retained).
     Status removeOwnedTree (const std::string& rootId, const std::string& relPath, const FileIdentity& expected, const std::string& token) const;
     // Renames an owned file or directory inside one writable root, never replacing: used to publish a fully verified
     // staging folder or file in one step. `expected` must be the identity of `fromRel`.
@@ -159,11 +162,38 @@ public:
     // Identity of an existing entry under a root (no links followed).
     Status identityOf (const std::string& rootId, const std::string& relPath, FileIdentity& out) const;
 
-    // Test hook: called between temp creation and publish, to inject races (e.g. a concurrent creator). Not for production use.
+    // N15 SLD-G1a-021: positive ownership. Cleanup and publication act ONLY on objects in the ownership ledger of the
+    // owned directory: objects this SafeWriter created exclusively inside it (files, and directories this very call
+    // created), recorded with their verified identity and exact relative name - or explicitly claimed outputs of the
+    // app's own core calls (see claimCreated). Anything else - whatever its timestamps - is unknown: retained, never
+    // descended into, and reported. The ledger lives in memory for the session; an owned directory without a ledger
+    // (e.g. after a crash) is never cleaned automatically.
+    // claimCreated: records `relInside` (inside the owned directory `ownedRel`, which must still have `owned` identity)
+    // as created by the app. For the named outputs of the app's own core calls only (the archive writer's output file,
+    // the archive extractor's cache folder and the files it reports), called right after that call returned.
+    Status claimCreated (const std::string& rootId, const std::string& ownedRel, const FileIdentity& owned, const std::string& relInside, bool isDir) const;
+
+    // Test hook: called between temp creation and publish, to inject races (e.g. a concurrent creator); also
+    // "publish_validated" after a publication was validated and before it is renamed. Not for production use.
     std::function<void (const std::string& stage)> testHook;
+
+    // an ownership record is the object's identity PLUS its creation instant, both read through the handle of the object
+    // the app created: a later object that reuses the same identity number (POSIX inode reuse) never matches it
+    struct OwnedEntry { FileIdentity id; bool dir = false; std::int64_t born = 0; };
+    struct Ledger { std::string rootId, rel; FileIdentity owned; std::map<std::string, OwnedEntry> entries; };
+    struct CreatedDir { std::string rel; FileIdentity id; std::int64_t born = 0; };
 
 private:
     const RootRegistry& reg_;
+    mutable std::mutex ledgerMu_;
+    mutable std::vector<Ledger> ledgers_;
+    void openLedger (const std::string& rootId, const std::string& rel, const FileIdentity& owned) const;
+    void recordCreated (const std::string& rootId, const std::string& rel, const FileIdentity& id, bool dir, std::int64_t born) const;
+    void recordWrite (const std::string& rootId, const WriteResult& r, const std::vector<CreatedDir>& dirs) const;
+    // copy of the ledger of `rel` (whole owned dir) or of the ledger containing it; prefix = rel inside the owned dir
+    bool findLedger (const std::string& rootId, const std::string& rel, Ledger& out, std::string& inside) const;
+    void ledgerMoved (const std::string& rootId, const std::string& fromRel, const std::string& toRel, const Ledger& l, const std::string& inside) const;
+    void dropLedger (const std::string& rootId, const FileIdentity& owned) const;
 };
 
 std::string sha256Hex (const std::vector<std::uint8_t>& data);

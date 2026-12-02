@@ -155,9 +155,9 @@ TEST (N13, R019_ForeignResidueIsRetainedAndReportedOwnedCleanupStillWorks)
     const auto r = w.removeOwnedTree ("data", "scratch", d.identity, d.token);
     sldt::note ("foreign_cleanup", r.ok ? "ok" : r.error + " | " + r.detail);
     CHECK (! r.ok); CHECK_EQ (r.error, std::string ("foreign_residue_retained"));
-    CHECK (r.detail.find ("folder (not created by the app)") != std::string::npos);
-    CHECK (r.detail.find ("loose.txt (not created by the app)") != std::string::npos);
-    if (! ec) CHECK (r.detail.find ("linked.txt (multiple links)") != std::string::npos);
+    CHECK (r.detail.find ("folder (unknown: no ownership record)") != std::string::npos);
+    CHECK (r.detail.find ("loose.txt (unknown: no ownership record)") != std::string::npos);
+    if (! ec) CHECK (r.detail.find ("linked.txt (unknown: no ownership record)") != std::string::npos);
     CHECK (beforeFolder == tree (base / "Data" / "scratch" / "folder"));
     CHECK_EQ (bytesOf (base / "Data" / "scratch" / "loose.txt"), looseBytes);
     CHECK_EQ (bytesOf (base / "Elsewhere" / "linked.txt"), std::string ("linked user file"));
@@ -297,6 +297,8 @@ TEST (N13, R020_SnapshotAndHandoffAreCoherent)
 {
     const auto base = freshStore ("n13-020c");
     CHECK_EQ (runChild ({ "n11-commit-then-exit", s8 (base / "Data"), s8 (base / "Samples") }), 0);
+    const auto copy = base / "handoff"; fsys::create_directories (copy);
+    fsys::copy (base / "Data", copy / "Data", fsys::copy_options::recursive);   // a pristine copy for (2)
     // (1) the files change between reading the main file and the WAL: either the change is impossible (Windows
     //     holds both deny-write) or the snapshot is refused - a mixed snapshot is never accepted
     {
@@ -314,8 +316,6 @@ TEST (N13, R020_SnapshotAndHandoffAreCoherent)
     }
     // (2) a root record changed (same id, other path) after the snapshot and before the writable open: refused
     {
-        const auto copy = base / "handoff"; fsys::create_directories (copy);
-        fsys::copy (base / "Data", copy / "Data", fsys::copy_options::recursive);
         app::AppModel m; std::string err;
         m.testAfterSnapshot = [&]
         {

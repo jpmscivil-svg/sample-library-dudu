@@ -396,11 +396,12 @@ TEST (Worker, N09_002_ScratchNeverFollowsALinkIntoASource)
     CHECK (d.status.ok);
     fsys::create_directory_symlink (e.src, fsys::path (d.absPath) / "evil", ec);
     std::ofstream (fsys::path (d.absPath) / "f.tmp") << "x";
-    {   // N13 SLD-G1a-019: a planted link is foreign content - retained and reported, never followed; app files go
+    {   // N13/N15 SLD-G1a-019/021: a planted link and a file the app did not create (written here with ofstream) are
+        // foreign content - retained and reported, never followed
         const auto r = sw.removeOwnedTree ("data", "scratch/mine", d.identity, d.token);
         sldt::note ("planted_link_cleanup", r.ok ? "ok" : r.error + " | " + r.detail);
         CHECK (! r.ok); CHECK_EQ (r.error, std::string ("foreign_residue_retained"));
-        CHECK (! fsys::exists (fsys::path (d.absPath) / "f.tmp"));
+        CHECK (fsys::exists (fsys::path (d.absPath) / "f.tmp"));
         CHECK (fsys::is_symlink (fsys::path (d.absPath) / "evil") == ! ec);
     }
     CHECK_EQ (snapshot (e.src), before);
