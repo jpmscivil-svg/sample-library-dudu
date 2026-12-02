@@ -115,7 +115,6 @@ int selftest (const juce::StringArray& args)
     std::string srcResult = "none";
     if (args.size() > 1) { const auto s = m.addSource (args[1].toStdString()); srcResult = s.ok ? "added" : s.error; }
     const auto assetsInData = m.setAssets (args[0].toStdString() + "/assets-inside-data");
-    juce::File (args[0]).getChildFile ("assets-inside-data").deleteRecursively();
     MainView v (m);
     const auto img = v.createComponentSnapshot (v.getLocalBounds());
     juce::MemoryOutputStream png; juce::PNGImageFormat().writeImageToStream (img, png);

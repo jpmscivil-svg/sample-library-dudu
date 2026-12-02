@@ -275,6 +275,14 @@ DbResult Db::openSnapshot (const fs::RootRegistry& reg, const std::string& rootI
     if (std::memcmp (hdr, "SQLite format 3", 16) != 0) return refuse (SQLITE_NOTADB, "store_not_a_database");
     std::uint32_t pageSize = (std::uint32_t) hdr[16] << 8 | hdr[17]; if (pageSize == 1) pageSize = 65536;
     if (pageSize < 512 || pageSize > 65536 || (pageSize & (pageSize - 1)) || before.mainSize % pageSize) return refuse (SQLITE_CORRUPT, "store_inconsistent");
+    // N17 (ADV-4): our stores are always in WAL mode. A store in rollback-journal mode (header bytes 18/19 != 2, set by
+    // an external tool) or with a non-empty "-journal" beside it may hold a hot rollback journal whose recovery would
+    // change the committed state; this snapshot does not interpret journals, so the store is refused.
+    if (hdr[18] != 2 || hdr[19] != 2) return refuse (SQLITE_CANTOPEN, "store_not_in_wal_mode (a rollback journal cannot be interpreted)");
+    { const std::string jn = p + "-journal"; const fsys::path jp (std::u8string (jn.begin(), jn.end()));
+      std::error_code jec; const auto js = fsys::file_size (jp, jec);
+      if (! jec && js > 0) return refuse (SQLITE_CANTOPEN, "rollback_journal_present (a hot journal cannot be interpreted)");
+      std::error_code xec; if (jec && fsys::exists (jp, xec)) return refuse (SQLITE_IOERR, "rollback_journal_unreadable"); }
     if (before.mainSize > budget) return refuse (SQLITE_TOOBIG, "store_exceeds_bootstrap_budget");
     if (before.walSize > budget) return refuse (SQLITE_TOOBIG, "wal_exceeds_bootstrap_budget");
     if (testBetweenSnapshotReads) testBetweenSnapshotReads();

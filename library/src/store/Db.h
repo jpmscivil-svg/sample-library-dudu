@@ -52,6 +52,8 @@ public:
         bool operator== (const Fingerprint& o) const;
         std::string text() const;
     };
+    // bounds the snapshot IMAGE (+ WAL frame index); it is not the startup peak: the saved root records are bounded
+    // separately (AppModel: <= 4 MiB of text, read only after that check) and copied a few times. N17 (ADV-8).
     static constexpr std::uint64_t kBootstrapBudget = 256ull << 20;   // within the owner-approved 800 MB UI budget
     DbResult openSnapshot (const fs::RootRegistry& reg, const std::string& rootId, const std::string& relPath, std::string* walInfo = nullptr,
                            std::uint64_t budgetBytes = kBootstrapBudget, Fingerprint* fingerprintOut = nullptr);

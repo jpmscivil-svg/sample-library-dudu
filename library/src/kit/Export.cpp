@@ -1,9 +1,12 @@
 #include "Export.h"
 #include "sd/Sha256.h"
+#include "sd/Kit.h"
 #include "store/Db.h"
 #include "worker/Dispatcher.h"
 #include "util/Platform.h"
 #include <cstdio>
+#include <cstring>
+#include <algorithm>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -199,15 +202,22 @@ ValidationReport Validator::validatePad (const sd::Pad& pad, int padIndex)
 // no-replace rename. A failure at any point leaves no partial export; staging is removed by identity + marker.
 namespace
 {
+// a private staging / scratch folder; on destruction everything the app created in it (ownership ledger) is removed,
+// and anything retained (unknown content) is REPORTED into `sink` - never silently discarded (N17, 023)
 struct Staging
 {
-    const fs::SafeWriter& w; std::string rootId, rel; fs::SafeWriter::DirResult d;
-    Staging (const fs::SafeWriter& wr, std::string root) : w (wr), rootId (std::move (root))
+    const fs::SafeWriter& w; std::string rootId, rel; fs::SafeWriter::DirResult d; std::vector<Issue>* sink;
+    Staging (const fs::SafeWriter& wr, std::string root, std::vector<Issue>* out) : w (wr), rootId (std::move (root)), sink (out)
     {
         std::random_device rd; rel = ".sld-staging-" + std::to_string (plat::nowMs()) + "-" + std::to_string (((std::uint64_t) rd() << 32) | rd());
         d = w.makePrivateDir (rootId, rel);
     }
-    ~Staging() { if (d.status.ok) w.removeOwnedTree (rootId, rel, d.identity, d.token); }
+    ~Staging()
+    {
+        if (! d.status.ok) return;
+        const auto s = w.removeOwnedTree (rootId, rel, d.identity, d.token);
+        if (! s.ok && sink) sink->push_back ({ "cleanup " + rootId + ":" + rel, s.error, s.detail });
+    }
 };
 
 fs::Producer beneathProducer (const fs::RootRegistry& reg, const std::string& path, std::shared_ptr<std::string> err)
@@ -263,15 +273,21 @@ void verifyStaged (const sd::Kit& original, sd::Kit& reopened, const juce::File&
 ExportResult Exporter::collected (const sd::Kit& kit, const std::string& exportRootId, const std::string& folderRel)
 {
     ExportResult res; res.selfContained = true;
+    collectedImpl (kit, exportRootId, folderRel, res);   // the staging folder is cleaned (and residue reported) on return
+    return res;
+}
+
+void Exporter::collectedImpl (const sd::Kit& kit, const std::string& exportRootId, const std::string& folderRel, ExportResult& res)
+{
     const auto* er = reg_.find (exportRootId);
-    if (! er || er->kind != fs::RootKind::Export) { res.issues.push_back ({ "export", "not_an_export_root", exportRootId }); return res; }
-    { std::vector<std::string> c; if (auto st = fs::splitRelativePath (folderRel, c); ! st.ok) { res.issues.push_back ({ "export", st.error, folderRel }); return res; } }
-    { fs::FileIdentity x; if (w_.identityOf (exportRootId, folderRel, x).ok) { res.issues.push_back ({ "export", "exists", folderRel }); return res; } }
+    if (! er || er->kind != fs::RootKind::Export) { res.issues.push_back ({ "export", "not_an_export_root", exportRootId }); return; }
+    { std::vector<std::string> c; if (auto st = fs::splitRelativePath (folderRel, c); ! st.ok) { res.issues.push_back ({ "export", st.error, folderRel }); return; } }
+    { fs::FileIdentity x; if (w_.identityOf (exportRootId, folderRel, x).ok) { res.issues.push_back ({ "export", "exists", folderRel }); return; } }
     Validator v (reg_, pool_);
     const auto rep = v.validateKit (kit);                                   // every layer, before anything is written
-    if (! rep.ok) { res.issues = rep.issues; return res; }
-    Staging st (w_, exportRootId);
-    if (! st.d.status.ok) { res.issues.push_back ({ "staging", st.d.status.error, st.d.status.detail }); return res; }
+    if (! rep.ok) { res.issues = rep.issues; return; }
+    Staging st (w_, exportRootId, &res.retained);
+    if (! st.d.status.ok) { res.issues.push_back ({ "staging", st.d.status.error, st.d.status.detail }); return; }
     if (testHook) testHook ("validated", st.d.absPath);
     const std::string stageRel = st.rel + "/kit";
     const std::string stageAbs = absPathIn (reg_, exportRootId, stageRel);
@@ -300,7 +316,7 @@ ExportResult Exporter::collected (const sd::Kit& kit, const std::string& exportR
                 }
                 auto err = std::make_shared<std::string>();
                 const auto wr = w_.createNewStream (exportRootId, stageRel + "/" + rel, beneathProducer (reg_, u (s.absPath), err), hash);
-                if (! wr.status.ok) { res.issues.push_back ({ where (p, l), wr.status.error, *err + wr.status.detail }); return res; }
+                if (! wr.status.ok) { res.issues.push_back ({ where (p, l), wr.status.error, *err + wr.status.detail }); return; }
                 byHash[hash] = rel; ++res.copied;
             }
             s.absPath = j (stageAbs + "/" + rel); s.relPath = j (rel);
@@ -312,92 +328,335 @@ ExportResult Exporter::collected (const sd::Kit& kit, const std::string& exportR
     for (auto& pad : out.pads) for (auto& l : pad.layers) l.sample.absPath = {};
     const auto json = u (sd::kitToJson (out, juce::File (j (stageAbs))));
     if (auto wr = w_.createNew (exportRootId, stageRel + "/" + name, std::vector<std::uint8_t> (json.begin(), json.end())); ! wr.status.ok)
-    { res.issues.push_back ({ "kit", wr.status.error, wr.status.detail }); return res; }
+    { res.issues.push_back ({ "kit", wr.status.error, wr.status.detail }); return; }
     if (testHook) testHook ("staged", stageAbs);
     // complete verification of the staged folder before anything becomes visible
     {
         sd::LoadReport lr; auto back = sd::kitFromJson (juce::File (j (stageAbs + "/" + name)).loadFileAsString(), lr);
-        if (! lr.ok || ! lr.padErrors.isEmpty()) { res.issues.push_back ({ "kit", "staged_kit_unreadable", u (lr.fatal) }); return res; }
+        if (! lr.ok || ! lr.padErrors.isEmpty()) { res.issues.push_back ({ "kit", "staged_kit_unreadable", u (lr.fatal) }); return; }
         verifyStaged (kit, back, juce::File (j (stageAbs)), stageAbs, pool_, reg_, res.issues);
-        if (! res.issues.empty()) return res;
+        if (! res.issues.empty()) return;
     }
     fs::FileIdentity stagedId;
-    if (auto s2 = w_.identityOf (exportRootId, stageRel, stagedId); ! s2.ok) { res.issues.push_back ({ "publish", s2.error, s2.detail }); return res; }
-    if (auto s2 = w_.publishOwned (exportRootId, stageRel, folderRel, stagedId); ! s2.ok) { res.issues.push_back ({ "publish", s2.error, s2.detail }); return res; }
+    if (auto s2 = w_.identityOf (exportRootId, stageRel, stagedId); ! s2.ok) { res.issues.push_back ({ "publish", s2.error, s2.detail }); return; }
+    if (auto s2 = w_.publishOwned (exportRootId, stageRel, folderRel, stagedId); ! s2.ok) { res.issues.push_back ({ "publish", s2.error, s2.detail }); return; }
     res.mainRel = folderRel + "/" + name; res.mainAbs = absPathIn (reg_, exportRootId, res.mainRel);
     res.ok = true;
-    return res;
 }
+
+// ================================================================================================= portable archive
+// N17 SLD-G1a-023: the portable archive is written and re-opened BY THE LIBRARY, every object exclusively through
+// SafeWriter, so every object that cleanup or publication may touch entered the ownership ledger at its creation.
+// The format is exactly that of the pinned core writer (stored ZIP: kit.json + samples/...; same names, same headers -
+// a regression test compares the bytes with the core writer's output), and the archive is accepted only if the pinned
+// core validator (read-only) accepts it.
+namespace
+{
+juce::uint32 crcTable32[256];
+const bool crcReady = [] { for (juce::uint32 i = 0; i < 256; ++i) { juce::uint32 c = i; for (int k = 0; k < 8; ++k) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1; crcTable32[i] = c; } return true; }();
+juce::uint32 crc32Update (juce::uint32 c, const void* data, size_t n)
+{
+    auto* p = static_cast<const std::uint8_t*> (data); c = ~c;
+    for (size_t i = 0; i < n; ++i) c = crcTable32[(c ^ p[i]) & 0xff] ^ (c >> 8);
+    return ~c;
+}
+void put16 (std::vector<std::uint8_t>& o, std::uint32_t v) { o.push_back ((std::uint8_t) (v & 0xff)); o.push_back ((std::uint8_t) ((v >> 8) & 0xff)); }
+void put32 (std::vector<std::uint8_t>& o, std::uint32_t v) { for (int i = 0; i < 4; ++i) o.push_back ((std::uint8_t) ((v >> (8 * i)) & 0xff)); }
+std::uint32_t get32 (const std::uint8_t* p) { return (std::uint32_t) p[0] | ((std::uint32_t) p[1] << 8) | ((std::uint32_t) p[2] << 16) | ((std::uint32_t) p[3] << 24); }
+std::uint32_t get16 (const std::uint8_t* p) { return (std::uint32_t) p[0] | ((std::uint32_t) p[1] << 8); }
+
+// the pinned core's archive naming rules (Presets.cpp safeFileName / nameProblem), reproduced exactly
+bool reservedWinName (const juce::String& component)
+{
+    auto base = component.upToFirstOccurrenceOf (".", false, false).trimEnd().toUpperCase();
+    static const char* fixed[] = { "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$" };
+    for (auto* f : fixed) if (base == f) return true;
+    return base.length() == 4 && (base.startsWith ("COM") || base.startsWith ("LPT")) && (juce::CharacterFunctions::isDigit (base[3]) || base[3] == 0xb9 || base[3] == 0xb2 || base[3] == 0xb3);
+}
+bool entryNameProblem (const juce::String& n)
+{
+    if (n.isEmpty() || n.containsChar ('\\') || n.startsWithChar ('/') || (n.length() >= 2 && n[1] == ':')) return true;
+    for (auto c : n) if (c < 32 || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') return true;
+    juce::StringArray parts; parts.addTokens (n.trimCharactersAtEnd ("/"), "/", "");
+    for (auto& c : parts)
+        if (c.isEmpty() || c == "." || c == ".." || c.endsWithChar ('.') || c.endsWithChar (' ') || reservedWinName (c)) return true;
+    return false;
+}
+juce::String coreSafeFileName (juce::String s)
+{
+    s = juce::File::createLegalFileName (s.trim());
+    if (s.isEmpty() || s == "." || s == "..") s = "sample";
+    return s;
+}
+
+long long readAt (const fs::ReadHandle& h, std::uint64_t off, std::uint8_t* buf, size_t cap)
+{
+#ifdef _WIN32
+    OVERLAPPED ov {}; ov.Offset = (DWORD) off; ov.OffsetHigh = (DWORD) (off >> 32);
+    DWORD got = 0;
+    if (! ReadFile ((HANDLE) h.native, buf, (DWORD) std::min<size_t> (cap, 1u << 30), &got, &ov)) return GetLastError() == ERROR_HANDLE_EOF ? 0 : -1;
+    return (long long) got;
+#else
+    for (;;) { const ssize_t n = ::pread ((int) h.native, buf, cap, (off_t) off); if (n < 0 && errno == EINTR) continue; return (long long) n; }
+#endif
+}
+
+// a source layer, opened beneath its root by handles (deny-write on Windows)
+struct OpenSource { std::shared_ptr<fs::ReadHandle> h; std::string error; };
+OpenSource openSource (const fs::RootRegistry& reg, const std::string& path)
+{
+    OpenSource o; mj::Value ref = mj::Value::object();
+    if (! worker::sourceRef (reg, path, ref, o.error)) return o;
+    const auto& rid = ref.get ("root_id");
+    o.h = std::shared_ptr<fs::ReadHandle> (new fs::ReadHandle (fs::openReadBeneath (ref.get ("root").s, { (std::uint64_t) rid.get ("volume").i, (std::uint64_t) rid.get ("id_hi").i, (std::uint64_t) rid.get ("id_lo").i }, ref.get ("rel").s)),
+                                           [] (fs::ReadHandle* p) { if (p->status.ok) fs::closeReadHandle (*p); delete p; });
+    if (! o.h->status.ok) o.error = o.h->status.error;
+    return o;
+}
+
+struct ArchiveItem { std::string name, srcPath, hash; std::vector<std::uint8_t> inline_; fs::FileIdentity id; std::uint32_t crc = 0; std::uint64_t size = 0; };
+struct ArchivePlan { sd::Kit out; std::vector<ArchiveItem> items; int copied = 0, shared = 0; };
+
+// mirrors the pinned core writer: names, order, kit.json; then a first pass over every source (through its handle)
+// records size, CRC-32 and identity and re-checks the ContentHash
+bool planArchive (const sd::Kit& kit, const fs::RootRegistry& reg, ArchivePlan& plan, std::vector<Issue>& issues)
+{
+    const sd::MonolithLimits lim;
+    plan.out = kit;
+    std::map<std::string, std::string> byHash; std::set<std::string> lowerNames;
+    for (int pi = 0; pi < sd::kMaxPads; ++pi)
+    {
+        auto& pad = plan.out.pads[(size_t) pi];
+        if (! pad.used) continue;
+        for (size_t li = 0; li < pad.layers.size(); ++li)
+        {
+            auto& s = pad.layers[li].sample;
+            const juce::File src (s.absPath);
+            const auto h = u (s.fileHash);                                  // verified equal to the file by the validator
+            const auto ext = src.getFileExtension().toLowerCase();
+            if (ext != ".wav" && ext != ".wave" && ext != ".aif" && ext != ".aiff" && ext != ".flac") { issues.push_back ({ where (pi, li), "type_not_allowed_in_archive", u (ext) }); return false; }
+            juce::String name;
+            if (auto f = byHash.find (h); f != byHash.end()) { name = j (f->second); ++plan.shared; }
+            else
+            {
+                const auto stem = coreSafeFileName (src.getFileNameWithoutExtension());
+                name = "samples/" + stem + ext;
+                for (int k = 2; (lowerNames.count (u (name.toLowerCase())) || entryNameProblem (name)) && k < 100000; ++k) name = "samples/" + stem + "-" + juce::String (k) + ext;
+                if (entryNameProblem (name)) name = "samples/sample-" + juce::String ((int) plan.items.size() + 1) + ext;   // as the core: sources so far + 1
+                lowerNames.insert (u (name.toLowerCase())); byHash[h] = u (name);
+                ArchiveItem it; it.name = u (name); it.srcPath = u (s.absPath); it.hash = h;
+                plan.items.push_back (std::move (it)); ++plan.copied;
+            }
+            s.absPath = {}; s.relPath = name;
+        }
+    }
+    if ((int) plan.items.size() + 1 > lim.maxEntries) { issues.push_back ({ "monolith", "too_many_samples", "" }); return false; }
+    const auto json = juce::JSON::toString (sd::kitToVar (plan.out, juce::File()), false).toStdString();
+    ArchiveItem kj; kj.name = "kit.json"; kj.inline_.assign (json.begin(), json.end()); kj.size = json.size(); kj.crc = crc32Update (0, json.data(), json.size());
+    plan.items.insert (plan.items.begin(), std::move (kj));
+    std::uint64_t total = 0; std::vector<std::uint8_t> buf (1 << 20);
+    for (auto& it : plan.items)
+    {
+        if (it.srcPath.empty()) { total += it.size; continue; }
+        auto o = openSource (reg, it.srcPath);
+        if (! o.error.empty()) { issues.push_back ({ "monolith", "source_" + o.error, it.srcPath }); return false; }
+        it.id = o.h->identity;
+        sd::Sha256 sha; std::uint64_t off = 0; std::uint32_t crc = 0;
+        for (;;)
+        {
+            const auto n = readAt (*o.h, off, buf.data(), buf.size());
+            if (n < 0) { issues.push_back ({ "monolith", "source_read_failed", it.srcPath }); return false; }
+            if (n == 0) break;
+            sha.update (buf.data(), (size_t) n); crc = crc32Update (crc, buf.data(), (size_t) n); off += (std::uint64_t) n;
+        }
+        if (sha.finishHex() != it.hash) { issues.push_back ({ "monolith", "source_changed", it.srcPath }); return false; }
+        if ((long long) off > lim.maxEntryBytes) { issues.push_back ({ "monolith", "entry_too_large", it.srcPath }); return false; }
+        it.size = off; it.crc = crc; total += off;
+    }
+    if ((long long) total > lim.maxTotalBytes) { issues.push_back ({ "monolith", "archive_too_large", "" }); return false; }
+    return true;
+}
+
+// the archive as a byte stream for SafeWriter::createNewStream; the second read of every source must give exactly the
+// first pass's identity, size and CRC or the stream fails (and nothing is published)
+fs::Producer archiveProducer (std::shared_ptr<ArchivePlan> plan, const fs::RootRegistry& reg, std::shared_ptr<std::string> err)
+{
+    struct Cd { std::string name; std::uint32_t crc, size, offset; };
+    struct St { size_t idx = 0; int phase = 0; std::vector<std::uint8_t> pend; size_t pos = 0; std::shared_ptr<fs::ReadHandle> h;
+                std::uint64_t dataOff = 0; std::uint32_t crc = 0; std::uint64_t emitted = 0; std::vector<Cd> cd; };
+    auto st = std::make_shared<St>();
+    const fs::RootRegistry* r = &reg;
+    return [plan, st, r, err] (std::uint8_t* buf, size_t cap) -> long long
+    {
+        auto fail = [&] (const std::string& e) -> long long { if (err) *err = e; return -1; };
+        for (;;)
+        {
+            if (st->pos < st->pend.size())
+            {
+                const size_t n = std::min (cap, st->pend.size() - st->pos);
+                std::memcpy (buf, st->pend.data() + st->pos, n); st->pos += n; st->emitted += n;
+                return (long long) n;
+            }
+            st->pend.clear(); st->pos = 0;
+            if (st->phase == 0 && st->idx < plan->items.size())        // local header (+ inline data)
+            {
+                auto& it = plan->items[st->idx];
+                if (st->emitted > 0xFFFFFFF0ull) return fail ("archive_too_large");
+                st->cd.push_back ({ it.name, it.crc, (std::uint32_t) it.size, (std::uint32_t) st->emitted });
+                auto& o = st->pend;
+                put32 (o, 0x04034b50); put16 (o, 20); put16 (o, 0x0800); put16 (o, 0); put16 (o, 0); put16 (o, 0x21);
+                put32 (o, it.crc); put32 (o, (std::uint32_t) it.size); put32 (o, (std::uint32_t) it.size); put16 (o, (std::uint32_t) it.name.size()); put16 (o, 0);
+                o.insert (o.end(), it.name.begin(), it.name.end());
+                if (it.srcPath.empty()) { o.insert (o.end(), it.inline_.begin(), it.inline_.end()); ++st->idx; }
+                else
+                {
+                    auto src = openSource (*r, it.srcPath);
+                    if (! src.error.empty()) return fail ("source_" + src.error);
+                    if (src.h->identity != it.id) return fail ("source_replaced");
+                    st->h = src.h; st->dataOff = 0; st->crc = 0; st->phase = 1;
+                }
+                continue;
+            }
+            if (st->phase == 1)                                         // streamed source data
+            {
+                auto& it = plan->items[st->idx];
+                const size_t want = (size_t) std::min<std::uint64_t> (cap, it.size - st->dataOff + 1);   // +1: see growth
+                const auto n = want == 0 ? 0 : readAt (*st->h, st->dataOff, buf, want);
+                if (n < 0) return fail ("source_read_failed");
+                if (st->dataOff + (std::uint64_t) n > it.size) return fail ("source_changed");
+                if (n > 0) { st->crc = crc32Update (st->crc, buf, (size_t) n); st->dataOff += (std::uint64_t) n; st->emitted += (std::uint64_t) n; return n; }
+                if (st->dataOff != it.size || st->crc != it.crc) return fail ("source_changed");
+                st->h.reset(); st->phase = 0; ++st->idx;
+                continue;
+            }
+            if (st->phase == 0)                                         // central directory + end record
+            {
+                const auto cdStart = st->emitted; auto& o = st->pend;
+                for (auto& e : st->cd)
+                {
+                    put32 (o, 0x02014b50); put16 (o, 20); put16 (o, 20); put16 (o, 0x0800); put16 (o, 0); put16 (o, 0); put16 (o, 0x21);
+                    put32 (o, e.crc); put32 (o, e.size); put32 (o, e.size); put16 (o, (std::uint32_t) e.name.size()); put16 (o, 0); put16 (o, 0); put16 (o, 0); put16 (o, 0); put32 (o, 0); put32 (o, e.offset);
+                    o.insert (o.end(), e.name.begin(), e.name.end());
+                }
+                const auto cdLen = (std::uint32_t) o.size();
+                if (cdStart + cdLen > 0xFFFFFFF0ull) return fail ("archive_too_large");
+                put32 (o, 0x06054b50); put16 (o, 0); put16 (o, 0); put16 (o, (std::uint32_t) st->cd.size()); put16 (o, (std::uint32_t) st->cd.size());
+                put32 (o, cdLen); put32 (o, (std::uint32_t) cdStart); put16 (o, 0);
+                st->phase = 2;
+                continue;
+            }
+            return 0;                                                    // done
+        }
+    };
+}
+} // namespace
 
 ExportResult Exporter::monolith (const sd::Kit& kit, const std::string& exportRootId, const std::string& fileRel)
 {
     ExportResult res; res.selfContained = true;
+    monolithImpl (kit, exportRootId, fileRel, res);   // staging and scratch are cleaned (and residue reported) on return
+    return res;
+}
+
+void Exporter::monolithImpl (const sd::Kit& kit, const std::string& exportRootId, const std::string& fileRel, ExportResult& res)
+{
     const auto* er = reg_.find (exportRootId);
-    if (! er || er->kind != fs::RootKind::Export) { res.issues.push_back ({ "export", "not_an_export_root", exportRootId }); return res; }
-    { std::vector<std::string> c; if (auto st = fs::splitRelativePath (fileRel, c); ! st.ok) { res.issues.push_back ({ "export", st.error, fileRel }); return res; } }
-    { fs::FileIdentity x; if (w_.identityOf (exportRootId, fileRel, x).ok) { res.issues.push_back ({ "export", "exists", fileRel }); return res; } }
+    if (! er || er->kind != fs::RootKind::Export) { res.issues.push_back ({ "export", "not_an_export_root", exportRootId }); return; }
+    { std::vector<std::string> c; if (auto st = fs::splitRelativePath (fileRel, c); ! st.ok) { res.issues.push_back ({ "export", st.error, fileRel }); return; } }
+    { fs::FileIdentity x; if (w_.identityOf (exportRootId, fileRel, x).ok) { res.issues.push_back ({ "export", "exists", fileRel }); return; } }
     Validator v (reg_, pool_);
     const auto rep = v.validateKit (kit);
-    if (! rep.ok) { res.issues = rep.issues; return res; }
-    // 1. the pinned core writer builds the archive inside a private, locked staging folder of the export root
-    Staging st (w_, exportRootId);
-    if (! st.d.status.ok) { res.issues.push_back ({ "staging", st.d.status.error, st.d.status.detail }); return res; }
+    if (! rep.ok) { res.issues = rep.issues; return; }
+    // 1. the archive is written by the library, exclusively (no-replace), into a private locked staging folder
+    Staging st (w_, exportRootId, &res.retained);
+    if (! st.d.status.ok) { res.issues.push_back ({ "staging", st.d.status.error, st.d.status.detail }); return; }
     auto lock = w_.lockDirectory (exportRootId, st.rel);
-    if (! lock->status.ok) { res.issues.push_back ({ "staging", lock->status.error, lock->status.detail }); return res; }
+    if (! lock->status.ok) { res.issues.push_back ({ "staging", lock->status.error, lock->status.detail }); return; }
     if (testHook) testHook ("validated", st.d.absPath);
+    auto plan = std::make_shared<ArchivePlan>();
+    if (! planArchive (kit, reg_, *plan, res.issues)) return;
     const std::string stagedRel = st.rel + "/kit.dudukitz";
-    const juce::File staged (j (absPathIn (reg_, exportRootId, stagedRel)));
-    juce::String err; sd::CollectReport crep;
-    const bool built = sd::writeMonolith (kit, staged, err, &crep);
-    if (! lock->stillValid()) { res.issues.push_back ({ "staging", "containment_changed", st.rel }); return res; }
-    // N15 SLD-G1a-021: the core writer's one named output becomes ledger-owned right after it returned (adapter);
-    // anything else it may have left (e.g. a temporary file after a failure) stays unknown and is retained
-    if (staged.existsAsFile()) w_.claimCreated (exportRootId, st.rel, st.d.identity, "kit.dudukitz", false);
-    if (! built || ! crep.changed.isEmpty() || ! crep.missing.isEmpty() || ! crep.errors.isEmpty())
-    {
-        res.issues.push_back ({ "monolith", "core_writer_failed", u (err) + " " + u (crep.changed.joinIntoString ("; ")) + u (crep.missing.joinIntoString ("; ")) });
-        return res;
-    }
+    auto perr = std::make_shared<std::string>();
+    const auto wr = w_.createNewStream (exportRootId, stagedRel, archiveProducer (plan, reg_, perr));
+    if (! wr.status.ok) { res.issues.push_back ({ "monolith", wr.status.error, *perr + " " + wr.status.detail }); return; }
+    if (! lock->stillValid()) { res.issues.push_back ({ "staging", "containment_changed", st.rel }); return; }
     if (testHook) testHook ("staged", st.d.absPath);
-    // 2. validate the archive and re-open it into a private scratch folder of the data root; every layer must come
-    //    back with the recorded ContentHash and PcmId and no pad errors
+    // 2. the very object we created (held open by handle, deny-write on Windows) is validated by the pinned core
+    //    validator (read-only) and re-read: its bytes must be those written, every entry is extracted exclusively into
+    //    a private scratch folder of the data root and re-verified (ContentHash + PcmId) layer by layer
+    fs::ReadHandle ah = fs::openReadBeneath (er->path, er->identity, stagedRel);
+    struct Closer { fs::ReadHandle& h; ~Closer() { if (h.status.ok) fs::closeReadHandle (h); } } closer { ah };
+    if (! ah.status.ok || ah.identity != wr.identity) { res.issues.push_back ({ "monolith", "staged_archive_replaced", ah.status.error }); return; }
+    const juce::File staged (j (absPathIn (reg_, exportRootId, stagedRel)));
     std::vector<sd::MonolithEntry> entries; juce::StringArray problems;
-    if (! sd::validateMonolith (staged, entries, problems)) { res.issues.push_back ({ "monolith", "archive_invalid", u (problems.joinIntoString ("; ")) }); return res; }
-    Staging verify (w_, data_);
-    if (! verify.d.status.ok) { res.issues.push_back ({ "scratch", verify.d.status.error, verify.d.status.detail }); return res; }
+    if (! sd::validateMonolith (staged, entries, problems)) { res.issues.push_back ({ "monolith", "archive_invalid", u (problems.joinIntoString ("; ")) }); return; }
+    { fs::FileIdentity now; if (! w_.identityOf (exportRootId, stagedRel, now).ok || now != wr.identity) { res.issues.push_back ({ "monolith", "staged_archive_replaced", stagedRel }); return; } }
     {
-        sd::Kit reopened; sd::LoadReport lr; juce::File cacheDir;
-        const bool opened = sd::openMonolith (staged, juce::File (j (verify.d.absPath)), reopened, lr, {}, &cacheDir);
-        // N15 SLD-G1a-021: claim exactly what the core extractor reports - its cache folder, the stamp it writes and
-        // every layer file it resolved inside that folder; anything else stays unknown and is retained
-        const juce::File verifyRoot (j (verify.d.absPath));
-        if (cacheDir.isDirectory() && cacheDir.getParentDirectory() == verifyRoot)
-        {
-            const auto dirName = u (cacheDir.getFileName());
-            w_.claimCreated (data_, verify.rel, verify.d.identity, dirName, true);
-            if (cacheDir.getChildFile ("complete").existsAsFile()) w_.claimCreated (data_, verify.rel, verify.d.identity, dirName + "/complete", false);
-            for (auto& pad : reopened.pads)
-                for (auto& layer : pad.layers)
-                {
-                    const juce::File f (layer.sample.absPath);
-                    if (f.existsAsFile() && f.getParentDirectory() == cacheDir)
-                        w_.claimCreated (data_, verify.rel, verify.d.identity, dirName + "/" + u (f.getFileName()), false);
-                }
-        }
-        if (! opened || ! lr.ok || ! lr.padErrors.isEmpty())
-        { res.issues.push_back ({ "monolith", "reopen_failed", u (lr.fatal) + u (lr.padErrors.joinIntoString ("; ")) }); return res; }
-        verifyStaged (kit, reopened, juce::File(), verify.d.absPath, pool_, reg_, res.issues);
-        if (! res.issues.empty()) return res;
+        sd::Sha256 sha; std::vector<std::uint8_t> buf (1 << 20); std::uint64_t off = 0;
+        for (;;) { const auto n = readAt (ah, off, buf.data(), buf.size()); if (n < 0) { res.issues.push_back ({ "monolith", "staged_read_failed", "" }); return; } if (n == 0) break; sha.update (buf.data(), (size_t) n); off += (std::uint64_t) n; }
+        if (sha.finishHex() != wr.sha256Hex) { res.issues.push_back ({ "monolith", "staged_archive_changed", "" }); return; }
     }
-    // 3. publish with one no-replace rename
-    fs::FileIdentity stagedId;
-    if (auto s2 = w_.identityOf (exportRootId, stagedRel, stagedId); ! s2.ok) { res.issues.push_back ({ "publish", s2.error, s2.detail }); return res; }
+    Staging verify (w_, data_, &res.retained);
+    if (! verify.d.status.ok) { res.issues.push_back ({ "scratch", verify.d.status.error, verify.d.status.detail }); return; }
+    if (testHook) testHook ("scratch", verify.d.absPath);
+    sd::Kit reopened;
+    {
+        auto dataStart = [&] (const sd::MonolithEntry& e, std::uint64_t& out) -> bool
+        {
+            std::uint8_t lh[30];
+            if (readAt (ah, e.localOffset, lh, 30) != 30 || get32 (lh) != 0x04034b50) return false;
+            out = e.localOffset + 30 + get16 (lh + 26) + get16 (lh + 28); return true;
+        };
+        const sd::MonolithEntry* kj = nullptr;
+        for (auto& e : entries) { if (e.method != 0 || e.directory) { res.issues.push_back ({ "monolith", "unexpected_entry", u (e.name) }); return; } if (e.name == "kit.json") kj = &e; }
+        if (! kj) { res.issues.push_back ({ "monolith", "archive_invalid", "no kit.json" }); return; }
+        std::uint64_t ds = 0; std::vector<std::uint8_t> kjson ((size_t) kj->size);
+        if (! dataStart (*kj, ds) || (kj->size > 0 && readAt (ah, ds, kjson.data(), kjson.size()) != (long long) kjson.size()) || crc32Update (0, kjson.data(), kjson.size()) != kj->crc)
+        { res.issues.push_back ({ "monolith", "reopen_failed", "kit.json" }); return; }
+        sd::LoadReport lr;
+        reopened = sd::kitFromJson (juce::String::fromUTF8 ((const char*) kjson.data(), (int) kjson.size()), lr);
+        if (! lr.ok || ! lr.padErrors.isEmpty()) { res.issues.push_back ({ "monolith", "reopen_failed", u (lr.fatal) + u (lr.padErrors.joinIntoString ("; ")) }); return; }
+        std::map<juce::String, std::string> extracted;
+        int n = 0;
+        for (auto& e : entries)
+        {
+            if (e.name == "kit.json" || e.name.endsWithIgnoreCase (".json")) continue;
+            const auto nm = std::to_string (++n) + u (e.name.fromLastOccurrenceOf (".", true, false).toLowerCase());
+            std::uint64_t from = 0;
+            if (! dataStart (e, from)) { res.issues.push_back ({ "monolith", "reopen_failed", u (e.name) }); return; }
+            auto off = std::make_shared<std::uint64_t> (0); auto crc = std::make_shared<std::uint32_t> (0);
+            const auto size = e.size; const auto want = e.crc;
+            auto xerr = std::make_shared<std::string>();
+            fs::ReadHandle* hp = &ah;
+            const auto xr = w_.createNewStream (data_, verify.rel + "/" + nm, [hp, from, size, want, off, crc, xerr] (std::uint8_t* b, size_t cap) -> long long
+            {
+                if (*off >= size) { if (*crc != want) { *xerr = "crc_mismatch"; return -1; } return 0; }
+                const auto got = readAt (*hp, from + *off, b, (size_t) std::min<std::uint64_t> (cap, size - *off));
+                if (got <= 0) { *xerr = "read_failed"; return -1; }
+                *crc = crc32Update (*crc, b, (size_t) got); *off += (std::uint64_t) got; return got;
+            });
+            if (! xr.status.ok) { res.issues.push_back ({ "monolith", "reopen_failed", u (e.name) + " " + *xerr + " " + xr.status.error }); return; }
+            extracted[e.name] = absPathIn (reg_, data_, verify.rel + "/" + nm);
+        }
+        for (int pi = 0; pi < sd::kMaxPads; ++pi)
+            for (size_t li = 0; li < reopened.pads[(size_t) pi].layers.size(); ++li)
+            {
+                auto& s = reopened.pads[(size_t) pi].layers[li].sample;
+                if (! reopened.pads[(size_t) pi].used) continue;
+                auto it = extracted.find (s.relPath);
+                if (it == extracted.end()) { res.issues.push_back ({ where (pi, li), "staged_unresolved", u (s.relPath) }); return; }
+                s.absPath = j (it->second); s.relPath = {};
+            }
+        verifyStaged (kit, reopened, juce::File(), verify.d.absPath, pool_, reg_, res.issues);
+        if (! res.issues.empty()) return;
+    }
+    // 3. publish exactly the object we created, with one no-replace rename
+    if (ah.status.ok) { fs::closeReadHandle (ah); ah.status.ok = false; }   // publication needs the file un-held
     lock.reset();
-    if (auto s2 = w_.publishOwned (exportRootId, stagedRel, fileRel, stagedId); ! s2.ok) { res.issues.push_back ({ "publish", s2.error, s2.detail }); return res; }
+    if (auto s2 = w_.publishOwned (exportRootId, stagedRel, fileRel, wr.identity); ! s2.ok) { res.issues.push_back ({ "publish", s2.error, s2.detail }); return; }
     res.mainRel = fileRel; res.mainAbs = absPathIn (reg_, exportRootId, fileRel);
-    res.copied = crep.copied; res.shared = crep.shared;
+    res.copied = plan->copied; res.shared = plan->shared;
     res.ok = true;
-    return res;
 }
 
 ExportResult Exporter::referencedKit (const sd::Kit& kit, const std::string& exportRootId, const std::string& fileRel)

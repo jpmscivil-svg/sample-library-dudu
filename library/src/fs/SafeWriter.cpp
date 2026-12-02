@@ -590,7 +590,7 @@ bool walkOwnedWin (OwnedWalk& w, HANDLE dir, const std::string& key, const std::
         if (isDir && w.reg.isProtected (id)) { keepForeign (w, rel, "protected identity"); clean = false; continue; }
         const auto it = w.ledger.find (k);
         if (it == w.ledger.end()) { keepForeign (w, rel, "unknown: no ownership record"); clean = false; continue; }
-        if (it->second.id != id || it->second.dir != isDir || (it->second.born != 0 && it->second.born != bornOf (h.h)))
+        if (it->second.id != id || it->second.dir != isDir || (it->second.born == 0 || it->second.born != bornOf (h.h)))
         { keepForeign (w, rel, "identity differs from the ownership record"); clean = false; continue; }
         if (! isDir && links != 1) { keepForeign (w, rel, "multiple links"); clean = false; continue; }
         if (isDir && ! walkOwnedWin (w, h.h, k + "/", rel + "/", depth + 1)) { clean = false; continue; }
@@ -743,9 +743,20 @@ Status SafeWriter::removeOwnedTree (const std::string& rootId, const std::string
     OwnedWalk w { reg_, l.entries, true, {} };
     if (! walkOwnedWin (w, h.h, "", rel + "/", 0, widen (".sld-owned")))
         return Status::fail ("foreign_residue_retained", residueText (w.foreign));   // marker kept: ownership stays provable
-    {   // the marker's handle is CLOSED before the folder is deleted (a delete-pending entry stays until its last handle closes)
-        Handle m = openRel (h.h, widen (".sld-owned"), DELETE | FILE_READ_ATTRIBUTES, kFILE_OPEN, kFILE_NON_DIRECTORY_FILE, 0);
-        if (m.valid() && ! deleteByHandle (m.h)) return Status::fail ("delete_failed", rel + "/.sld-owned");
+    {   // N17 (ADV-2): the marker is deleted only if the object under that name IS the marker we created (ownership
+        // record: identity + creation instant, one link), through the very handle that was checked (opened without
+        // sharing, so it cannot be swapped). Its handle is CLOSED before the folder is deleted.
+        LONG ms = 0;
+        Handle m = openRel (h.h, widen (".sld-owned"), DELETE | FILE_READ_ATTRIBUTES, kFILE_OPEN, kFILE_NON_DIRECTORY_FILE, 0, &ms);
+        if (m.valid())
+        {
+            DWORD ma = 0, ml = 0; FileIdentity mid; const auto it = l.entries.find (".sld-owned");
+            if (! sld::fs::identityOf (m.h, mid, &ma, &ml) || (ma & FILE_ATTRIBUTE_REPARSE_POINT) || ml != 1 || it == l.entries.end() || it->second.dir
+                || it->second.id != mid || it->second.born == 0 || it->second.born != bornOf (m.h))
+                return Status::fail ("foreign_residue_retained", rel + "/.sld-owned: identity differs from the ownership record");
+            if (! deleteByHandle (m.h)) return Status::fail ("delete_failed", rel + "/.sld-owned");
+        }
+        else if (ms != (LONG) 0xC0000034 /* STATUS_OBJECT_NAME_NOT_FOUND */) return Status::fail ("foreign_residue_retained", rel + "/.sld-owned: busy or unreadable");
     }
     if (! deleteByHandle (h.h)) return Status::fail ("foreign_residue_retained", rel + " (not empty)");
     dropLedger (rootId, expected);
@@ -771,12 +782,15 @@ Status SafeWriter::publishOwned (const std::string& rootId, const std::string& f
     if (! sld::fs::identityOf (h.h, id, &a, &links) || id != expected || (a & FILE_ATTRIBUTE_REPARSE_POINT)) return Status::fail ("not_owned", fromRel);
     if (reg_.isProtected (id)) return Status::fail ("protected_identity", fromRel);
     const bool isDir = (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
-    if (! inside.empty() && (l.entries.at (inside).dir != isDir || (l.entries.at (inside).born != 0 && l.entries.at (inside).born != bornOf (h.h))))
+    if (! inside.empty() && (l.entries.at (inside).dir != isDir || (l.entries.at (inside).born == 0 || l.entries.at (inside).born != bornOf (h.h))))
         return Status::fail ("not_owned", fromRel + " (identity differs from the ownership record)");
     const std::string key = inside.empty() ? std::string() : inside + "/";
     auto validate = [&]() -> Status
-    {
-        if (! isDir) return links == 1 ? Status::good() : Status::fail ("multiple_links", fromRel);
+    {   // N18 self-review: identity and link count are RE-READ through the handle each time (a link added after the
+        // first validation must be seen at the destination)
+        DWORD a2 = 0, l2 = 0; FileIdentity i2;
+        if (! sld::fs::identityOf (h.h, i2, &a2, &l2) || i2 != expected || (a2 & FILE_ATTRIBUTE_REPARSE_POINT)) return Status::fail ("not_owned", fromRel);
+        if (! isDir) return l2 == 1 ? Status::good() : Status::fail ("multiple_links", fromRel);
         OwnedWalk w { reg_, l.entries, false, {} };
         if (! walkOwnedWin (w, h.h, key, fromRel + "/", 0)) return Status::fail ("foreign_content", residueText (w.foreign));
         return Status::good();
@@ -786,30 +800,21 @@ Status SafeWriter::publishOwned (const std::string& rootId, const std::string& f
     if (! containedWin (to.dir.h, root->identity)) return Status::fail ("containment_changed", toRel);
     const LONG rs = renameRelative (h.h, to.dir.h, to.leaf, false);
     if (rs < 0) return Status::fail (rs == kSTATUS_OBJECT_NAME_COLLISION ? "exists" : "publish_failed", toRel);
+    if (testHook) testHook ("published");
     // re-validated at the destination through the same handle: anything inserted after the first validation moves
-    // the publication back (a move, never a deletion) and fails it
-    auto back = [&] (const Status& why) { renameRelative (h.h, from.dir.h, from.leaf, false); return why; };
-    if (! containedWin (to.dir.h, root->identity)) return back (Status::fail ("containment_changed", toRel + " (after publish; moved back)"));
-    if (auto s = validate(); ! s.ok) return back (Status::fail ("foreign_content", s.detail + " (inserted during publication; moved back)"));
+    // the publication back - a NO-REPLACE move of exactly this object, never a deletion. N17 (023): the outcome is
+    // verified; if the original name is taken meanwhile (or the move fails) nothing is replaced and the report says
+    // where the publication actually is.
+    auto back = [&] (const std::string& code, const std::string& why) -> Status
+    {
+        const LONG rb = renameRelative (h.h, from.dir.h, from.leaf, false);
+        if (rb >= 0) return Status::fail (code, why + " (moved back to " + fromRel + ")");
+        return Status::fail ("publish_rollback_failed", code + ": " + why + "; NOT moved back (" + (rb == kSTATUS_OBJECT_NAME_COLLISION ? std::string ("the original name is now taken") : std::string ("move failed"))
+                                                         + ") - the publication is retained at " + toRel + ", nothing was replaced or deleted");
+    };
+    if (! containedWin (to.dir.h, root->identity)) return back ("containment_changed", toRel + " (after publish)");
+    if (auto s = validate(); ! s.ok) return back ("foreign_content", s.detail + " (inserted during publication)");
     ledgerMoved (rootId, fromRel, toRel, l, inside);
-    return Status::good();
-}
-
-Status SafeWriter::claimCreated (const std::string& rootId, const std::string& ownedRel, const FileIdentity& owned, const std::string& relInside, bool isDir) const
-{
-    Ledger l; std::string inside;
-    if (! findLedger (rootId, ownedRel, l, inside) || ! inside.empty() || l.owned != owned) return Status::fail ("not_owned", ownedRel + " (no ownership record)");
-    Status st; const Root* root = writableRoot (reg_, rootId, st); if (! root) return st;
-    std::vector<std::string> comps;
-    if (auto s = splitRelativePath (ownedRel + "/" + relInside, comps); ! s.ok) return s;
-    OpenedParent parent;
-    if (auto s = openParentChain (reg_, *root, comps, false, parent); ! s.ok) return s;
-    Handle h = openRel (parent.dir.h, parent.leaf, FILE_READ_ATTRIBUTES, kFILE_OPEN, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
-    if (! h.valid()) return Status::fail ("missing", relInside);
-    DWORD a = 0, links = 0; FileIdentity id;
-    if (! sld::fs::identityOf (h.h, id, &a, &links) || (a & FILE_ATTRIBUTE_REPARSE_POINT)) return Status::fail ("not_claimable", relInside);
-    if (((a & FILE_ATTRIBUTE_DIRECTORY) != 0) != isDir || (! isDir && links != 1) || reg_.isProtected (id)) return Status::fail ("not_claimable", relInside);
-    recordCreated (rootId, ownedRel + "/" + relInside, id, isDir, bornOf (h.h));
     return Status::good();
 }
 
@@ -1143,6 +1148,29 @@ Status openParentP (const RootRegistry& reg, const Root& root, const std::vector
 // FILE name could be replaced between its identity check and its unlink.
 struct OwnedWalkP { const RootRegistry& reg; const std::map<std::string, SafeWriter::OwnedEntry>& ledger; bool remove; std::vector<std::string> foreign; };
 void keepForeignP (OwnedWalkP& w, const std::string& rel, const char* why) { w.foreign.push_back (rel + " (" + why + ")"); }
+void keepForeignP (OwnedWalkP& w, const std::string& rel, const std::string& why) { w.foreign.push_back (rel + " (" + why + ")"); }
+// N18 self-review (ADV-2 class): POSIX cannot delete through a handle. An entry is first MOVED to a fresh random name in
+// the same folder (no-replace), the moved object is proved to be the recorded one (identity + creation instant, one link
+// for files), and only then unlinked under that private name; anything else is moved back without replacing (or, if
+// its name was taken meanwhile, kept under the private name) and reported. An exchange of the ORIGINAL name during the
+// check therefore can no longer point the unlink at foreign content; the residual window is an exchange of the
+// unpredictable private name between the check and the unlink (disclosed; Linux is CI-only).
+bool unlinkVerifiedP (int dirfd, const std::string& n, const SafeWriter::OwnedEntry& e, std::string& why)
+{
+#if defined(__linux__) && defined(SYS_renameat2)
+    const std::string q = ".sld-del-" + randomToken();
+    if (::syscall (SYS_renameat2, dirfd, n.c_str(), dirfd, q.c_str(), 1u /* RENAME_NOREPLACE */) != 0) { why = "delete failed"; return false; }
+    struct stat qs {};
+    const bool ours = ::fstatat (dirfd, q.c_str(), &qs, AT_SYMLINK_NOFOLLOW) == 0 && identityOf (qs) == e.id && S_ISDIR (qs.st_mode) == e.dir
+                      && (e.dir || (S_ISREG (qs.st_mode) && qs.st_nlink == 1)) && e.born != 0 && e.born == bornAt (dirfd, q.c_str(), 0);
+    if (ours && ::unlinkat (dirfd, q.c_str(), e.dir ? AT_REMOVEDIR : 0) == 0) return true;
+    const bool back = ::syscall (SYS_renameat2, dirfd, q.c_str(), dirfd, n.c_str(), 1u /* RENAME_NOREPLACE */) == 0;
+    why = std::string (ours ? "not removed" : "changed during cleanup") + (back ? "" : " - kept as " + q);
+    return false;
+#else
+    (void) dirfd; (void) n; (void) e; why = "delete unsupported on this platform"; return false;
+#endif
+}
 bool walkOwnedP (OwnedWalkP& w, int dirfd, const std::string& key, const std::string& shown, int depth, const std::string& skip = {})
 {
     if (depth > 64) { keepForeignP (w, shown, "too deep"); return false; }
@@ -1165,7 +1193,7 @@ bool walkOwnedP (OwnedWalkP& w, int dirfd, const std::string& key, const std::st
         if (isDir && w.reg.isProtected (identityOf (st))) { keepForeignP (w, rel, "protected identity"); clean = false; continue; }
         const auto it = w.ledger.find (k);
         if (it == w.ledger.end()) { keepForeignP (w, rel, "unknown: no ownership record"); clean = false; continue; }
-        if (it->second.id != identityOf (st) || it->second.dir != isDir || (it->second.born != 0 && it->second.born != bornAt (dirfd, n.c_str(), 0)))
+        if (it->second.id != identityOf (st) || it->second.dir != isDir || (it->second.born == 0 || it->second.born != bornAt (dirfd, n.c_str(), 0)))
         { keepForeignP (w, rel, "identity differs from the ownership record"); clean = false; continue; }
         if (isDir)
         {
@@ -1173,12 +1201,14 @@ bool walkOwnedP (OwnedWalkP& w, int dirfd, const std::string& key, const std::st
             struct stat ss {};
             if (! sub.valid() || ::fstat (sub.fd, &ss) != 0 || identityOf (ss) != it->second.id) { keepForeignP (w, rel, "changed"); clean = false; continue; }
             if (! walkOwnedP (w, sub.fd, k + "/", rel + "/", depth + 1)) { clean = false; continue; }
-            if (w.remove && ::unlinkat (dirfd, n.c_str(), AT_REMOVEDIR) != 0) { keepForeignP (w, rel, "not removed (changed)"); clean = false; }
+            std::string why;
+            if (w.remove && ! unlinkVerifiedP (dirfd, n, it->second, why)) { keepForeignP (w, rel, why); clean = false; }
         }
         else
         {
             if (st.st_nlink != 1) { keepForeignP (w, rel, "multiple links"); clean = false; continue; }
-            if (w.remove && ::unlinkat (dirfd, n.c_str(), 0) != 0) { keepForeignP (w, rel, "delete failed"); clean = false; }
+            std::string why;
+            if (w.remove && ! unlinkVerifiedP (dirfd, n, it->second, why)) { keepForeignP (w, rel, why); clean = false; }
         }
     }
     return clean;
@@ -1307,7 +1337,18 @@ Status SafeWriter::removeOwnedTree (const std::string& rootId, const std::string
     OwnedWalkP w { reg_, l.entries, true, {} };
     if (! walkOwnedP (w, h.fd, "", rel + "/", 0, ".sld-owned"))
         return Status::fail ("foreign_residue_retained", residueTextP (w.foreign));   // marker kept: ownership stays provable
-    ::unlinkat (h.fd, ".sld-owned", 0);
+    {   // N17 (ADV-2): the marker is removed only if the object under that name IS the marker we created (ownership
+        // record), proved after moving it to a private name (unlinkVerifiedP)
+        struct stat ms {};
+        if (::fstatat (h.fd, ".sld-owned", &ms, AT_SYMLINK_NOFOLLOW) == 0)
+        {
+            const auto it = l.entries.find (".sld-owned"); std::string why;
+            if (it == l.entries.end() || it->second.dir || it->second.id != sld::fs::identityOf (ms))
+                return Status::fail ("foreign_residue_retained", rel + "/.sld-owned: identity differs from the ownership record");
+            if (! unlinkVerifiedP (h.fd, ".sld-owned", it->second, why))
+                return Status::fail ("foreign_residue_retained", rel + "/.sld-owned: " + why);
+        }
+    }
     struct stat again {};
     if (::fstatat (parent.fd, comps.back().c_str(), &again, AT_SYMLINK_NOFOLLOW) != 0 || sld::fs::identityOf (again) != expected) return Status::fail ("not_owned", rel);
     if (::unlinkat (parent.fd, comps.back().c_str(), AT_REMOVEDIR) != 0) return Status::fail ("foreign_residue_retained", rel + " (not empty)");
@@ -1333,7 +1374,7 @@ Status SafeWriter::publishOwned (const std::string& rootId, const std::string& f
     if (S_ISLNK (e.st_mode) || sld::fs::identityOf (e) != expected) return Status::fail ("not_owned", fromRel);
     if (reg_.isProtected (sld::fs::identityOf (e))) return Status::fail ("protected_identity", fromRel);
     const bool isDir = S_ISDIR (e.st_mode);
-    if (! inside.empty() && (l.entries.at (inside).dir != isDir || (l.entries.at (inside).born != 0 && l.entries.at (inside).born != bornAt (from.fd, fc.back().c_str(), 0))))
+    if (! inside.empty() && (l.entries.at (inside).dir != isDir || (l.entries.at (inside).born == 0 || l.entries.at (inside).born != bornAt (from.fd, fc.back().c_str(), 0))))
         return Status::fail ("not_owned", fromRel + " (identity differs from the ownership record)");
     const std::string key = inside.empty() ? std::string() : inside + "/";
     auto validate = [&] (int parentFd, const std::string& leaf, const std::string& shown) -> Status
@@ -1357,33 +1398,34 @@ Status SafeWriter::publishOwned (const std::string& rootId, const std::string& f
 #else
     return Status::fail ("publish_unsupported", toRel);
 #endif
-    auto back = [&] (const Status& why)
+    if (testHook) testHook ("published");
+    // N17 (023): the move back is NO-REPLACE and its outcome is verified; a taken original name, a failed move or an
+    // object at the destination that is no longer the publication is reported with the actual location - nothing is
+    // ever replaced or deleted
+    auto back = [&] (const std::string& code, const std::string& why) -> Status
     {
         struct stat now {};
-        if (::fstatat (to.fd, tc.back().c_str(), &now, AT_SYMLINK_NOFOLLOW) == 0 && sld::fs::identityOf (now) == expected)
-            ::renameat (to.fd, tc.back().c_str(), from.fd, fc.back().c_str());   // a move back, never a deletion
-        return why;
+        if (::fstatat (to.fd, tc.back().c_str(), &now, AT_SYMLINK_NOFOLLOW) != 0 || sld::fs::identityOf (now) != expected)
+            return Status::fail ("publish_rollback_failed", code + ": " + why + "; NOT moved back (" + toRel + " no longer names the publication) - nothing was replaced or deleted");
+#if defined(__linux__) && defined(SYS_renameat2)
+        const bool movedBack = ::syscall (SYS_renameat2, to.fd, tc.back().c_str(), from.fd, fc.back().c_str(), 1u /* RENAME_NOREPLACE */) == 0;
+#else
+        errno = ENOSYS; const bool movedBack = false;
+#endif
+        if (movedBack)
+        {
+            struct stat moved {};
+            if (::fstatat (from.fd, fc.back().c_str(), &moved, AT_SYMLINK_NOFOLLOW) == 0 && sld::fs::identityOf (moved) == expected)
+                return Status::fail (code, why + " (moved back to " + fromRel + ")");
+            return Status::fail ("publish_rollback_failed", code + ": " + why + "; moved, but " + fromRel + " no longer names the publication - nothing was replaced or deleted");
+        }
+        const int e2 = errno;
+        return Status::fail ("publish_rollback_failed", code + ": " + why + "; NOT moved back (" + (e2 == EEXIST ? std::string ("the original name is now taken") : std::string ("move failed: ") + std::strerror (e2))
+                                                         + ") - the publication is retained at " + toRel + ", nothing was replaced or deleted");
     };
-    if (! containedPosix (to.fd, root->identity)) return back (Status::fail ("containment_changed", toRel + " (after publish; moved back)"));
-    if (auto s = validate (to.fd, tc.back(), toRel); ! s.ok) return back (Status::fail ("foreign_content", s.detail + " (inserted during publication; moved back)"));
+    if (! containedPosix (to.fd, root->identity)) return back ("containment_changed", toRel + " (after publish)");
+    if (auto s = validate (to.fd, tc.back(), toRel); ! s.ok) return back ("foreign_content", s.detail + " (inserted during publication)");
     ledgerMoved (rootId, fromRel, toRel, l, inside);
-    return Status::good();
-}
-
-Status SafeWriter::claimCreated (const std::string& rootId, const std::string& ownedRel, const FileIdentity& owned, const std::string& relInside, bool isDir) const
-{
-    Ledger l; std::string inside;
-    if (! findLedger (rootId, ownedRel, l, inside) || ! inside.empty() || l.owned != owned) return Status::fail ("not_owned", ownedRel + " (no ownership record)");
-    Status st; const Root* root = writableRootP (reg_, rootId, st); if (! root) return st;
-    std::vector<std::string> comps;
-    if (auto s = splitRelativePath (ownedRel + "/" + relInside, comps); ! s.ok) return s;
-    Fd parent;
-    if (auto s = openParentP (reg_, *root, comps, false, parent); ! s.ok) return s;
-    struct stat e {};
-    if (::fstatat (parent.fd, comps.back().c_str(), &e, AT_SYMLINK_NOFOLLOW) != 0) return Status::fail ("missing", relInside);
-    if (S_ISLNK (e.st_mode) || S_ISDIR (e.st_mode) != isDir || (! isDir && (! S_ISREG (e.st_mode) || e.st_nlink != 1)) || reg_.isProtected (sld::fs::identityOf (e)))
-        return Status::fail ("not_claimable", relInside);
-    recordCreated (rootId, ownedRel + "/" + relInside, sld::fs::identityOf (e), isDir, bornAt (parent.fd, comps.back().c_str(), 0));
     return Status::good();
 }
 

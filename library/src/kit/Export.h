@@ -67,7 +67,11 @@ struct ExportResult
     int copied = 0, shared = 0;
     bool selfContained = false;
     int dependsOn = 0;             // referenced exports: number of library/assets files the export depends on
+    // N17 (023): cleanup outcome of the private staging / scratch folders. Unknown content is never deleted; anything
+    // retained is reported here (it does not by itself invalidate an export that was already published).
+    std::vector<Issue> retained;
 };
+#define SLD_EXPORT_RETAINED 1
 class Exporter
 {
 public:
@@ -75,8 +79,12 @@ public:
         : reg_ (reg), w_ (w), pool_ (pool), data_ (std::move (dataRootId)) {}
     // Self-contained collected folder: <folderRel>/<kit>.dudukit + <folderRel>/Samples/...
     ExportResult collected (const sd::Kit& kit, const std::string& exportRootId, const std::string& folderRel);
-    // Self-contained portable kit archive (.dudukitz), built by the pinned core writer in the data root's scratch area,
-    // then published into the export root through SafeWriter and re-validated with the core archive validator.
+    // Self-contained portable kit archive (.dudukitz). N17 (023): the archive is written BY THE LIBRARY, exclusively
+    // through SafeWriter (stored ZIP in the exact format of the pinned core writer), into a private staging folder of
+    // the export root; it is validated with the pinned core archive validator (read-only), every entry is extracted
+    // exclusively through SafeWriter into a private scratch folder of the data root and re-verified (ContentHash +
+    // PcmId per layer), and only then published with one no-replace rename. The pinned core's file-writing functions
+    // (writeMonolith / openMonolith) are not used: they would write, overwrite or delete in a shared namespace.
     ExportResult monolith (const sd::Kit& kit, const std::string& exportRootId, const std::string& fileRel);
     // Referenced kit (.dudukit) / pad preset (.dudupad): only after the Validator passes.
     ExportResult referencedKit (const sd::Kit& kit, const std::string& exportRootId, const std::string& fileRel);
@@ -84,10 +92,13 @@ public:
     // Asset-independent formats: processing presets (.dudufx) and MIDI maps (.dudumap). No samples, nothing to validate.
     ExportResult fxPreset (const sd::FxPreset& p, const std::string& exportRootId, const std::string& fileRel);
     ExportResult midiMap (const sd::MidiMap& m, const std::string& exportRootId, const std::string& fileRel);
-    // Test hook: "validated" (all layers checked, nothing written yet) and "staged" (everything written to staging,
-    // before verification). Not for production use.
+    // Test hook: "validated" (all layers checked, nothing written yet), "staged" (everything written to staging,
+    // before verification) and "scratch" (monolith: the private verification folder exists, nothing extracted yet).
+    // Not for production use.
     std::function<void (const std::string& stage, const std::string& stagingAbs)> testHook;
 private:
+    void collectedImpl (const sd::Kit& kit, const std::string& exportRootId, const std::string& folderRel, ExportResult& res);
+    void monolithImpl (const sd::Kit& kit, const std::string& exportRootId, const std::string& fileRel, ExportResult& res);
     ExportResult writeText (const std::string& text, const std::string& exportRootId, const std::string& fileRel);
     const fs::RootRegistry& reg_; const fs::SafeWriter& w_; worker::WorkerPool& pool_; std::string data_;
 };

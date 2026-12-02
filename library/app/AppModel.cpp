@@ -54,6 +54,17 @@ bool AppModel::open (const std::string& dataDir, const std::string& exePath, std
     const bool haveStore = fsys::exists (p8 (dataDir_) / "userdata.sqlite", ec);
     if (! haveStore && fsys::file_size (p8 (dataDir_) / "userdata.sqlite-wal", ec) > 0 && ! ec)
     { error = "user data unreadable: wal_without_database (refusing to start without the saved roots)"; return false; }
+    // N17 (ADV-3): a missing userdata.sqlite is a FIRST start only if the data folder is empty. Anything else in it
+    // (sidecars of a lost store, the index, backups, scratch) means saved roots may have existed: refuse rather than
+    // start without their protection.
+    if (! haveStore)
+    {
+        std::error_code ie; fsys::directory_iterator it (p8 (dataDir_), ie);
+        if (ie) { error = "user data unreadable: data folder cannot be listed (" + ie.message() + ")"; return false; }
+        if (it != fsys::directory_iterator())
+        { error = "user data unreadable: database_missing (userdata.sqlite is missing but the data folder is not empty, e.g. "
+                  + s8 (it->path().filename()) + "; refusing to start without the saved roots)"; return false; }
+    }
     store::Db::Fingerprint bootFp;
     if (haveStore)
     {
@@ -65,16 +76,37 @@ bool AppModel::open (const std::string& dataDir, const std::string& exePath, std
         if (auto r = ro.openSnapshot (reg_, "data", "userdata.sqlite", &bootWal_, snapshotBudget, &bootFp); ! r.ok) { error = "user data unreadable: " + r.message; return false; }
         std::vector<store::Row> cols;
         ro.query ("SELECT name FROM pragma_table_info('roots')", {}, cols);
-        bool hasId = false; for (auto& c : cols) hasId |= std::get<std::string> (c[0]) == "fs_volume";
+        bool hasId = false; for (auto& c : cols) hasId |= ! c.empty() && std::holds_alternative<std::string> (c[0]) && std::get<std::string> (c[0]) == "fs_volume";
+        // N17 (ADV-8): the saved root records are bounded BEFORE they are read (the snapshot budget bounds only the
+        // image; every record is copied a few times during startup): at most 100000 roots, 4 MiB of text, 128 KiB per path
+        {
+            std::vector<store::Row> sz;
+            auto qs = ro.query ("SELECT count(*), coalesce(sum(length(CAST(id AS BLOB)) + length(CAST(path AS BLOB)) + length(CAST(kind AS BLOB))), 0),"
+                                " coalesce(max(length(CAST(path AS BLOB))), 0) FROM roots", {}, sz);
+            auto num = [&] (size_t i) { return sz.size() == 1 && sz[0].size() == 3 && std::holds_alternative<std::int64_t> (sz[0][i]) ? std::get<std::int64_t> (sz[0][i]) : -1; };
+            if (! qs.ok || num (0) < 0 || num (1) < 0 || num (2) < 0) { error = "saved roots unreadable: " + qs.message; return false; }
+            if (num (0) > 100000 || num (1) > (4ll << 20) || num (2) > (128ll << 10))
+            { error = "saved roots unreadable: saved_roots_exceed_bootstrap_limit (" + std::to_string (num (0)) + " roots, " + std::to_string (num (1)) + " bytes; refusing to start without their protection)"; return false; }
+        }
         std::vector<store::Row> rows;
         auto q = ro.query (hasId ? "SELECT id, path, kind, fs_volume, fs_id_hi, fs_id_lo FROM roots ORDER BY added_at"
                                  : "SELECT id, path, kind, NULL, NULL, NULL FROM roots ORDER BY added_at", {}, rows);
         if (! q.ok) { error = "saved roots unreadable: " + q.message; return false; }
+        // N17 (ADV-5): a malformed saved root row is a controlled refusal, never an exception
+        for (auto& r : rows)
+        {
+            auto isS = [&] (size_t i) { return std::holds_alternative<std::string> (r[i]); };
+            auto isI = [&] (size_t i) { return std::holds_alternative<std::int64_t> (r[i]); };
+            auto isN = [&] (size_t i) { return std::holds_alternative<std::monostate> (r[i]); };
+            const bool rowOk = r.size() == 6 && isS (0) && isS (1) && isS (2) && ((isI (3) && isI (4) && isI (5)) || (isN (3) && isN (4) && isN (5)));
+            if (! rowOk) { error = "saved roots unreadable: a saved root record is malformed (refusing to start without its protection)"; return false; }
+        }
         for (auto& r : rows) bootRoots_.push_back (rootRecord (r));
         for (auto& r : rows)
         {
             const auto id = std::get<std::string> (r[0]); const auto path = std::get<std::string> (r[1]); const auto kind = std::get<std::string> (r[2]);
-            const bool protectedKind = kind == "source" || kind == "protected";
+            // N17: anything that is not explicitly a writable kind is protected (an unknown kind string never loses protection)
+            const bool protectedKind = kind != "assets" && kind != "export";
             fs::FileIdentity saved; const bool haveSaved = std::holds_alternative<std::int64_t> (r[3]);
             if (haveSaved) { saved.volume = (std::uint64_t) std::get<std::int64_t> (r[3]); saved.idHigh = (std::uint64_t) std::get<std::int64_t> (r[4]); saved.idLow = (std::uint64_t) std::get<std::int64_t> (r[5]); }
             auto s = reg_.add (id, path, kindFrom (kind));
@@ -131,7 +163,7 @@ bool AppModel::open (const std::string& dataDir, const std::string& exePath, std
         // snapshot protected (id, path, kind and saved identity) - otherwise the session fails closed
         std::vector<store::Row> cols, live;
         ud_.db().query ("SELECT name FROM pragma_table_info('roots')", {}, cols);
-        bool hasId = false; for (auto& c : cols) hasId |= std::get<std::string> (c[0]) == "fs_volume";
+        bool hasId = false; for (auto& c : cols) hasId |= ! c.empty() && std::holds_alternative<std::string> (c[0]) && std::get<std::string> (c[0]) == "fs_volume";
         if (auto q = ud_.db().query (hasId ? "SELECT id, path, kind, fs_volume, fs_id_hi, fs_id_lo FROM roots ORDER BY added_at"
                                            : "SELECT id, path, kind, NULL, NULL, NULL FROM roots ORDER BY added_at", {}, live); ! q.ok)
         { ud_.db().close(); error = "saved roots unreadable: " + q.message; return false; }

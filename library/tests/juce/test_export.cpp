@@ -427,3 +427,179 @@ TEST (Export, N09_011_NoPartialExportOnAnyFailure)
     // no staging folders or scratch remain anywhere
     for (auto& e : fsys::recursive_directory_iterator (W.base)) CHECK (e.path().filename().string().rfind (".sld-staging", 0) != 0);
 }
+
+// ================================================================================================= N17 SLD-G1a-023
+// Integrated: the real exporter, foreign content at every name the export may use. Nothing foreign is overwritten,
+// renamed or deleted; no export is published unless it is exactly what the app wrote and verified; residue is reported.
+namespace
+{
+std::string n17bytes (const fsys::path& p) { std::ifstream f (p, std::ios::binary); return std::string ((std::istreambuf_iterator<char> (f)), {}); }
+struct Planted { fsys::path path; std::string bytes; fs::FileIdentity id; bool isDir = false; };
+fs::FileIdentity n17id (const fsys::path& p)
+{
+    fs::RootRegistry r; fs::FileIdentity id;
+    if (r.add ("x", s8 (p.parent_path()), fs::RootKind::Data).ok) { fs::SafeWriter w (r); w.identityOf ("x", s8 (p.filename()), id); }
+    return id;
+}
+Planted plant (const fsys::path& p, const std::string& bytes)
+{
+    fsys::create_directories (p.parent_path()); { std::ofstream (p, std::ios::binary) << bytes; }
+    return { p, bytes, n17id (p) };
+}
+void expectIntact (const Planted& x, const std::string& label)
+{
+    const bool ok = fsys::exists (x.path) && (x.isDir || n17bytes (x.path) == x.bytes) && n17id (x.path) == x.id;
+    sldt::note (label, ok ? "intact (same identity and bytes)" : "CHANGED OR GONE");
+    CHECK (ok);
+}
+void noteRetained (const kit::ExportResult& r)
+{
+#ifdef SLD_EXPORT_RETAINED
+    for (auto& i : r.retained) sldt::note ("retained", i.where + " " + i.code + " " + i.detail.substr (0, 160));
+#else
+    (void) r;
+#endif
+}
+std::string cacheNameOf (const fsys::path& archive)   // the pinned core extractor's deterministic cache folder name
+{
+    std::vector<sd::MonolithEntry> es; juce::StringArray pr;
+    if (! sd::validateMonolith (jf (archive), es, pr)) return {};
+    sd::Sha256 key;
+    for (auto& e : es) { const auto n = e.name.toStdString(); key.update (n.data(), n.size()); const juce::uint64 v[3] = { e.crc, e.size, e.compressedSize }; key.update (v, sizeof (v)); }
+    return key.finishHex().substr (0, 32);
+}
+} // namespace
+
+// a foreign kit.dudukitz in the staging folder AND an archive build that fails (a source changes after validation)
+TEST (Export, N17_023_ForeignOutputSurvivesAFailedArchiveBuild)
+{
+    World W ("x-n17-fail");
+    auto B = buildKit (W);
+    kit::Exporter x (W.reg, *W.w, *W.pool, "data");
+    Planted foreign;
+    x.testHook = [&] (const std::string& stage, const std::string& abs)
+    {
+        if (stage != "validated") return;
+        foreign = plant (fsys::path (abs) / "kit.dudukitz", "FOREIGN portable kit, not created by the app");
+        std::ofstream o (W.src / "Hats" / "hat.aif", std::ios::app); o << "late";
+    };
+    auto r = x.monolith (B.kit, "exp1", "Failed.dudukitz");
+    for (auto& i : r.issues) sldt::note ("issue", i.where + " " + i.code + " " + i.detail.substr (0, 120));
+    noteRetained (r);
+    CHECK (! r.ok);
+    CHECK (! fsys::exists (W.exp1 / "Failed.dudukitz"));
+    expectIntact (foreign, "foreign_kit");
+#ifdef SLD_EXPORT_RETAINED
+    CHECK (! r.retained.empty());
+#endif
+}
+
+// an occupied staging target with otherwise valid sources: never overwritten
+TEST (Export, N17_023_OccupiedStagedTargetIsNeverOverwritten)
+{
+    World W ("x-n17-occupied");
+    auto B = buildKit (W);
+    kit::Exporter x (W.reg, *W.w, *W.pool, "data");
+    Planted foreign;
+    x.testHook = [&] (const std::string& stage, const std::string& abs) { if (stage == "validated") foreign = plant (fsys::path (abs) / "kit.dudukitz", "FOREIGN kit at the staging name"); };
+    auto r = x.monolith (B.kit, "exp1", "Occupied.dudukitz");
+    for (auto& i : r.issues) sldt::note ("issue", i.where + " " + i.code + " " + i.detail.substr (0, 120));
+    noteRetained (r);
+    expectIntact (foreign, "foreign_kit");
+    if (r.ok) { std::vector<sd::MonolithEntry> es; juce::StringArray pr; CHECK (sd::validateMonolith (jf (W.exp1 / "Occupied.dudukitz"), es, pr)); }
+}
+
+// the app's archive is replaced by a foreign file after it was written: never published, the foreign file never deleted
+TEST (Export, N17_023_ReplacementAfterTheWriteIsNeitherPublishedNorDeleted)
+{
+    World W ("x-n17-replaced");
+    auto B = buildKit (W);
+    kit::Exporter x (W.reg, *W.w, *W.pool, "data");
+    Planted foreign;
+    x.testHook = [&] (const std::string& stage, const std::string& abs)
+    {
+        if (stage != "staged") return;
+        auto tmp = plant (W.base / "elsewhere.tmp", "FOREIGN replacement");
+        fsys::rename (tmp.path, fsys::path (abs) / "kit.dudukitz");                    // atomic replace of the app's file
+        foreign = { fsys::path (abs) / "kit.dudukitz", tmp.bytes, tmp.id };
+    };
+    auto r = x.monolith (B.kit, "exp1", "Replaced.dudukitz");
+    for (auto& i : r.issues) sldt::note ("issue", i.where + " " + i.code + " " + i.detail.substr (0, 120));
+    noteRetained (r);
+    CHECK (! r.ok);
+    CHECK (! fsys::exists (W.exp1 / "Replaced.dudukitz"));
+    expectIntact (foreign, "foreign_replacement");
+}
+
+// the app's archive is damaged in place after it was written: verification refuses it, nothing is published
+TEST (Export, N17_023_DamagedStagedArchiveIsNotPublished)
+{
+    World W ("x-n17-damaged");
+    auto B = buildKit (W);
+    kit::Exporter x (W.reg, *W.w, *W.pool, "data");
+    x.testHook = [&] (const std::string& stage, const std::string& abs)
+    {
+        if (stage != "staged") return;
+        std::fstream f (fsys::path (abs) / "kit.dudukitz", std::ios::in | std::ios::out | std::ios::binary);
+        f.seekp (200); f.put ('\x5a'); f.put ('\x5a');
+    };
+    auto r = x.monolith (B.kit, "exp1", "Damaged.dudukitz");
+    for (auto& i : r.issues) sldt::note ("issue", i.where + " " + i.code + " " + i.detail.substr (0, 120));
+    noteRetained (r);
+    CHECK (! r.ok);
+    CHECK (! fsys::exists (W.exp1 / "Damaged.dudukitz"));
+}
+
+// a pre-existing folder at the core extractor's deterministic cache name (with a stamp and a "sample"), a foreign
+// file at the name the library's own extraction would use, and an unknown temp file in the staging folder
+TEST (Export, N17_023_PreexistingScratchContentIsRetainedAndReported)
+{
+    World W ("x-n17-scratch");
+    auto B = buildKit (W);
+    kit::Exporter x (W.reg, *W.w, *W.pool, "data");
+    fsys::path stagedDir; Planted stamp, sample, tempFile, ownName;
+    x.testHook = [&] (const std::string& stage, const std::string& abs)
+    {
+        if (stage == "validated") tempFile = plant (fsys::path (abs) / "kit_temp1a2b3c4d.dudukitz", "FOREIGN temporary file");
+        if (stage == "staged") stagedDir = fsys::path (abs);
+        if (stage == "scratch")
+        {
+            const auto cache = cacheNameOf (stagedDir / "kit.dudukitz");
+            CHECK (! cache.empty());
+            stamp = plant (fsys::path (abs) / cache / "complete", "FOREIGN cache stamp");
+            sample = plant (fsys::path (abs) / cache / "1.wav", "FOREIGN cached sample");
+        }
+    };
+    auto r = x.monolith (B.kit, "exp1", "Scratch.dudukitz");
+    for (auto& i : r.issues) sldt::note ("issue", i.where + " " + i.code + " " + i.detail.substr (0, 120));
+    noteRetained (r);
+    expectIntact (stamp, "foreign_cache_stamp"); expectIntact (sample, "foreign_cache_sample"); expectIntact (tempFile, "foreign_temp_file");
+    CHECK (r.ok);                                     // unknown residue does not stop a verified export
+#ifdef SLD_EXPORT_RETAINED
+    CHECK (r.retained.size() == 2);                   // both private folders keep foreign content, both reported
+#endif
+    if (r.ok) { sd::Kit k2; sd::LoadReport lr; CHECK (sd::openMonolith (jf (W.exp1 / "Scratch.dudukitz"), jf (W.vstCache), k2, lr)); CHECK (lr.ok && lr.padErrors.isEmpty()); }
+    // a foreign file at the library's own extraction name: never overwritten
+    x.testHook = [&] (const std::string& stage, const std::string& abs) { if (stage == "scratch") ownName = plant (fsys::path (abs) / "1.wav", "FOREIGN file at an extraction name"); };
+    auto r2 = x.monolith (B.kit, "exp1", "Scratch2.dudukitz");
+    for (auto& i : r2.issues) sldt::note ("issue2", i.where + " " + i.code + " " + i.detail.substr (0, 120));
+    noteRetained (r2);
+    expectIntact (ownName, "foreign_at_extraction_name");
+}
+
+// the library's archive is byte-for-byte what the pinned core writer produces for the same kit, and the core opens it
+TEST (Export, N17_023_ArchiveBytesEqualThePinnedCoreWriter)
+{
+    World W ("x-n17-bytes");
+    auto B = buildKit (W);
+    kit::Exporter x (W.reg, *W.w, *W.pool, "data");
+    auto r = x.monolith (B.kit, "exp1", "Library.dudukitz");
+    for (auto& i : r.issues) sldt::note ("issue", i.where + " " + i.code + " " + i.detail.substr (0, 120));
+    CHECK (r.ok);
+    fsys::create_directories (W.base / "CoreOut");
+    juce::String err; CHECK (sd::writeMonolith (B.kit, jf (W.base / "CoreOut" / "Core.dudukitz"), err));
+    const auto a = n17bytes (W.exp1 / "Library.dudukitz"), b = n17bytes (W.base / "CoreOut" / "Core.dudukitz");
+    sldt::note ("sizes", std::to_string (a.size()) + " / " + std::to_string (b.size()));
+    CHECK (! a.empty()); CHECK (a == b);
+    sldt::note ("copied_shared", std::to_string (r.copied) + " / " + std::to_string (r.shared));
+}

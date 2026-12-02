@@ -162,19 +162,18 @@ public:
     // Identity of an existing entry under a root (no links followed).
     Status identityOf (const std::string& rootId, const std::string& relPath, FileIdentity& out) const;
 
-    // N15 SLD-G1a-021: positive ownership. Cleanup and publication act ONLY on objects in the ownership ledger of the
-    // owned directory: objects this SafeWriter created exclusively inside it (files, and directories this very call
-    // created), recorded with their verified identity and exact relative name - or explicitly claimed outputs of the
-    // app's own core calls (see claimCreated). Anything else - whatever its timestamps - is unknown: retained, never
-    // descended into, and reported. The ledger lives in memory for the session; an owned directory without a ledger
-    // (e.g. after a crash) is never cleaned automatically.
-    // claimCreated: records `relInside` (inside the owned directory `ownedRel`, which must still have `owned` identity)
-    // as created by the app. For the named outputs of the app's own core calls only (the archive writer's output file,
-    // the archive extractor's cache folder and the files it reports), called right after that call returned.
-    Status claimCreated (const std::string& rootId, const std::string& ownedRel, const FileIdentity& owned, const std::string& relInside, bool isDir) const;
+    // N15 SLD-G1a-021 / N17 SLD-G1a-023: positive ownership. Cleanup and publication act ONLY on objects in the
+    // ownership ledger of the owned directory: objects this SafeWriter created EXCLUSIVELY inside it (files, and
+    // directories this very call created), recorded at creation with the identity and creation instant read through the
+    // creating handle. There is NO other way into the ledger (the former post-hoc claim of named outputs is removed:
+    // a known name is not a known creating event). Anything else - whatever its name, size or timestamps - is unknown:
+    // retained, never descended into, and reported. A record without a creation instant never matches (identity reuse
+    // cannot be excluded). The ledger lives in memory for the session; an owned directory without a ledger (e.g. after
+    // a crash) is never cleaned automatically.
 
     // Test hook: called between temp creation and publish, to inject races (e.g. a concurrent creator); also
-    // "publish_validated" after a publication was validated and before it is renamed. Not for production use.
+    // "publish_validated" after a publication was validated and before it is renamed, and "published" right after the
+    // rename, before the destination is re-validated. Not for production use.
     std::function<void (const std::string& stage)> testHook;
 
     // an ownership record is the object's identity PLUS its creation instant, both read through the handle of the object
