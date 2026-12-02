@@ -727,9 +727,12 @@ Status SafeWriter::removeOwnedTree (const std::string& rootId, const std::string
     OwnedWalk w { reg_, owner, true, {} };
     if (! walkOwnedWin (w, h.h, rel + "/", 0, widen (".sld-owned")))
         return Status::fail ("foreign_residue_retained", residueText (w.foreign));   // marker kept: ownership stays provable
-    Handle m = openRel (h.h, widen (".sld-owned"), DELETE | FILE_READ_ATTRIBUTES, kFILE_OPEN, kFILE_NON_DIRECTORY_FILE, 0);
-    if (m.valid() && ! deleteByHandle (m.h)) return Status::fail ("delete_failed", rel + "/.sld-owned");
-    return deleteByHandle (h.h) ? Status::good() : Status::fail ("delete_failed", rel);
+    {   // the marker's handle is CLOSED before the folder is deleted (a delete-pending entry stays in the folder until
+        // its last handle closes)
+        Handle m = openRel (h.h, widen (".sld-owned"), DELETE | FILE_READ_ATTRIBUTES, kFILE_OPEN, kFILE_NON_DIRECTORY_FILE, 0);
+        if (m.valid() && ! deleteByHandle (m.h)) return Status::fail ("delete_failed", rel + "/.sld-owned");
+    }
+    return deleteByHandle (h.h) ? Status::good() : Status::fail ("foreign_residue_retained", rel + " (not empty)");
 }
 
 Status SafeWriter::publishOwned (const std::string& rootId, const std::string& fromRel, const std::string& toRel, const FileIdentity& expected) const
