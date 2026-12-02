@@ -71,6 +71,8 @@ ScanReport Scanner::scanRoot (const std::string& rootId, const ScanOptions& opt)
     cancel_.store (false);
     auto& db = idx_.db();
     auto point = [&] (const char* p) { if (opt.testPoint) opt.testPoint (p); };
+    auto cancelled = [&] { return cancel_.load() || (opt.externalCancel && opt.externalCancel->load()); };
+    std::int64_t lastCheckpointMs = 0;
     auto storeFail = [&] (const store::DbResult& r, const std::string& what) { rep.error = what + ": " + r.message; return rep; };
     const auto* root = reg_.find (rootId);
     if (! root || root->kind != fs::RootKind::Source) { rep.error = "not_a_source_root: " + rootId; return rep; }
@@ -103,7 +105,7 @@ ScanReport Scanner::scanRoot (const std::string& rootId, const ScanOptions& opt)
     Progress prog;
     for (;;)
     {
-        if (cancel_.load()) { rep.cancelled = true; return rep; }
+        if (cancelled()) { rep.cancelled = true; return rep; }
         std::vector<Row> next;
         if (auto r = db.query ("SELECT rel_dir FROM scan_dirs WHERE root_id = ? AND generation = ? AND state = 'pending' ORDER BY rel_dir LIMIT 1", { rootId, G }, next); ! r.ok) return storeFail (r, "next");
         if (next.empty())
@@ -212,14 +214,16 @@ ScanReport Scanner::scanRoot (const std::string& rootId, const ScanOptions& opt)
         // bounded identification: chunks of batchSize, at most `threads` at a time, one transaction per chunk
         for (size_t base = 0; base < todo.size(); base += opt.batchSize)
         {
-            if (cancel_.load()) { rep.cancelled = true; return rep; }
+            if (cancelled()) { rep.cancelled = true; return rep; }
             const size_t n = std::min (opt.batchSize, todo.size() - base);
             std::vector<IdentifyResult> res (n);
+            std::vector<char> skipped (n, 0);
             std::atomic<size_t> nextItem { 0 };
             auto work = [&]
             {
                 for (size_t k; (k = nextItem.fetch_add (1)) < n;)
                 {
+                    if (cancelled()) { skipped[k] = 1; continue; }   // N20 R1-12: per file; the rest is resumed later
                     IdentifyRequest q { rootId, root->path, join (D, todo[base + k]->name), root->identity, *todo[base + k] };
                     try { res[k] = id_.identify (q); }
                     catch (...) { res[k].status = IdentifyResult::Failed; res[k].detail = "identifier exception"; }
@@ -235,6 +239,7 @@ ScanReport Scanner::scanRoot (const std::string& rootId, const ScanOptions& opt)
             if (! tx.active()) return storeFail (tx.beginResult(), "begin");
             for (size_t k = 0; k < n; ++k)
             {
+                if (skipped[k]) continue;                              // not read: no row is written for it
                 const auto& e = *todo[base + k];
                 const auto v = judge (res[k], e);
                 if (v.state == "gone") { ++rep.failed; continue; }   // vanished between listing and open: absent, see "missing" below
@@ -293,7 +298,11 @@ ScanReport Scanner::scanRoot (const std::string& rootId, const ScanOptions& opt)
             point ("before_batch_commit");
             if (auto r = tx.commit(); ! r.ok) return storeFail (r, "commit");
             prog.filesDone += (std::int64_t) n;
+            // N20 R1-10 (L-P7 peak): fold the WAL back about once a second while indexing; a TRUNCATE checkpoint is
+            // skipped, never forced, while a reader (Discover) is active, so it cannot stall queries
+            if (const auto now = wallMs(); now - lastCheckpointMs >= 1000) { db.checkpoint(); lastCheckpointMs = now; }
             point ("after_batch");
+            if (cancelled()) { rep.cancelled = true; return rep; }       // the directory is resumed (not marked done)
         }
 
         // the directory is complete: its subdirectories become pending, unchanged files join the generation, files that
@@ -356,7 +365,7 @@ std::string stateDigest (store::Index& index, const std::string& rootId, bool fs
     std::string out;
     std::vector<Row> rows;
     db.query (std::string ("SELECT rel_path, dir_rel, ") + (fsMeta ? "fs_volume, fs_id_hi, fs_id_lo, mtime_ns, ctime_ns, " : "")
-              + "size, content_hash, pcm_id, format, generation, state, detail FROM files WHERE root_id = ? ORDER BY rel_path", { rootId }, rows);
+              + "size, content_hash, pcm_id, format, generation, state, detail, new_location, born_gen, lv_hash, lv_pcm, links, facts_flags FROM files WHERE root_id = ? ORDER BY rel_path", { rootId }, rows);
     auto txt = [] (const Value& v) { return isNull (v) ? std::string ("NULL") : std::holds_alternative<std::string> (v) ? std::get<std::string> (v) : std::to_string (asInt (v)); };
     for (auto& r : rows) { for (auto& v : r) out += txt (v) + "|"; out += "\n"; }
     rows.clear();
@@ -367,6 +376,12 @@ std::string stateDigest (store::Index& index, const std::string& rootId, bool fs
     for (auto& r : rows) { for (auto& v : r) out += txt (v) + "|"; out += "\n"; }
     rows.clear();
     db.query ("SELECT content_hash, format, json FROM container_facts ORDER BY content_hash", {}, rows);
+    for (auto& r : rows) { for (auto& v : r) out += txt (v) + "|"; out += "\n"; }
+    rows.clear();   // N20 R1-18: every event the user-data authority will apply, and the quarantine
+    db.query ("SELECT kind, root_id, rel_path, from_root_id, from_rel_path, old_content_hash, old_pcm_id, new_content_hash, new_pcm_id, generation FROM index_events ORDER BY id", {}, rows);
+    for (auto& r : rows) { for (auto& v : r) out += txt (v) + "|"; out += "\n"; }
+    rows.clear();
+    db.query ("SELECT location, op, reason FROM quarantine ORDER BY location", {}, rows);
     for (auto& r : rows) { for (auto& v : r) out += txt (v) + "|"; out += "\n"; }
     return out;
 }

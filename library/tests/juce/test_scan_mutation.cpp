@@ -67,7 +67,7 @@ TEST (TMUT, M1_WritesDuringTheReadNeverYieldMismatchedVerifiedContent)
         int k = 0;
         while (! stop)
         {
-            const auto p = W.src / ("long" + std::to_string (k++ % 6) + ".wav");
+            const auto p = W.src / ("long" + std::to_string (k++ % 3) + ".wav");   // only files 0..2 are written; 3..5 must verify
 #ifdef _WIN32
             HANDLE h = CreateFileW (p.wstring().c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
             if (h == INVALID_HANDLE_VALUE) ++refused; else { DWORD n = 0; WriteFile (h, "XXXX", 4, &n, nullptr); CloseHandle (h); ++landed; }
@@ -93,6 +93,8 @@ TEST (TMUT, M1_WritesDuringTheReadNeverYieldMismatchedVerifiedContent)
         if ((std::int64_t) fsys::file_size (p) == std::get<std::int64_t> (row[0][2]) && std::get<std::string> (row[0][1]) != sha (p)) ++mismatched;
     }
     sldt::note ("verified_rows", std::to_string (verified));
+    CHECK (landed + refused > 0);                                                       // the writer really ran (N20 R1-11)
+    CHECK (verified >= 3);                                                              // the invariant is checked over real rows
     CHECK_EQ (mismatched, 0);
     CHECK_EQ (W.count ("SELECT count(*) FROM files WHERE state IN ('unstable','busy') AND (content_hash IS NOT NULL OR pcm_id IS NOT NULL)"), (std::int64_t) 0);
     // quiet again: the next scan verifies everything
@@ -213,7 +215,7 @@ TEST (TMUT, F_BackupDiagnoseAndUserDataWritesDuringAScan)
     {
         std::string be; if (! m.backup (be).empty()) ++backups;
         CHECK (m.userData().db().run ("INSERT INTO tags (name) VALUES (?)", { "t" + std::to_string (writes) }).ok); ++writes;
-        if (diagnoses < 3) { const auto d = app::diagnose (s8 (base / "Data"), 1); diagnoses += d.json.find ("\"verified\"") != std::string::npos; }
+        if (diagnoses < 3) { const auto d = app::diagnose (s8 (base / "Data"), 1); diagnoses += d.healthy || d.inUse; }   // never "damaged" while open
         std::this_thread::sleep_for (std::chrono::milliseconds (20));
     }
     t.join();
@@ -238,4 +240,5 @@ TEST (TMUT, F_BackupDiagnoseAndUserDataWritesDuringAScan)
     const auto d = app::diagnose (s8 (base / "Data"), 3);
     if (! d.healthy) sldt::note ("closed_diagnosis", d.json.substr (0, 400));
     CHECK (d.healthy);
+    CHECK (d.json.find ("\"verified\"") != std::string::npos);                       // backups taken during the scan verify
 }

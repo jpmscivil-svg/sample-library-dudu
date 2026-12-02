@@ -10,6 +10,8 @@
 namespace sld::audition
 {
 // ------------------------------------------------------------------------------------------------------------- Cache
+namespace { constexpr std::size_t kEntryOverhead = 256; }   // key, list/map nodes, control block (N20 R1-16)
+
 ChunkPtr Cache::get (const std::string& h, std::int64_t start)
 {
     std::lock_guard<std::mutex> g (m_);
@@ -47,11 +49,18 @@ Auditioner::~Auditioner()
     prefetcher_.join();
 }
 
+std::string cacheKey (const Item& it)
+{   // N20 R1-16: the decoded audio belongs to THIS file as indexed (identity, size, LastWrite), not to every file with
+    // the same recorded hash - a same-size edit with times put back can never be served for a duplicate elsewhere
+    return it.contentHash + "|" + std::to_string (it.fileId.volume) + ":" + std::to_string (it.fileId.idHigh) + ":" + std::to_string (it.fileId.idLow)
+         + "|" + std::to_string (it.size) + "|" + std::to_string (it.mtimeNs);
+}
+
 Fetch Auditioner::fetch (const Item& it, std::int64_t start, int frames, int waitMs)
 {
     const auto t0 = std::chrono::steady_clock::now();
     auto done = [&] (Fetch f) { f.ms = std::chrono::duration<double, std::milli> (std::chrono::steady_clock::now() - t0).count(); return f; };
-    if (auto c = cache_.get (it.contentHash, start)) { Fetch f; f.status = Fetch::Ok; f.chunk = std::move (c); f.fromCache = true; return done (f); }
+    if (auto c = cache_.get (cacheKey (it), start)) { Fetch f; f.status = Fetch::Ok; f.chunk = std::move (c); f.fromCache = true; return done (f); }
     std::string err;
     auto lease = pool_.lease ("audition", err, waitMs);
     if (! lease) { Fetch f; f.status = Fetch::Busy; f.detail = err; return done (f); }
@@ -99,7 +108,7 @@ Fetch Auditioner::fetch (const Item& it, std::int64_t start, int frames, int wai
         std::uint32_t u = 0; for (int b = 0; b < 4; ++b) u |= (std::uint32_t) (unsigned char) bytes[i * 4 + (size_t) b] << (8 * b);
         float x; std::memcpy (&x, &u, 4); c->pcm[i] = std::isfinite (x) ? std::clamp (x, -1.0f, 1.0f) : 0.0f;   // never trust, even after the worker
     }
-    cache_.put (it.contentHash, start, c);
+    cache_.put (cacheKey (it), start, c);
     f.status = Fetch::Ok; f.chunk = std::move (c);
     return done (f);
 }
@@ -123,7 +132,7 @@ void Auditioner::prefetchLoop()
             if (stop_) return;
             it = pending_.front(); pending_.pop_front();
         }
-        if (! cache_.get (it.contentHash, 0)) fetch (it, 0, kFirstChunkFrames, 0);   // never waits for a worker: a prefetch yields
+        if (! cache_.get (cacheKey (it), 0)) fetch (it, 0, kFirstChunkFrames, 0);   // never waits for a worker: a prefetch yields
     }
 }
 
@@ -243,9 +252,11 @@ void Player::feedLoop()
         auto current = [&] { std::lock_guard<std::mutex> g (m_); return ! quit_ && gen == generation_; };
         // drop everything already queued (including the tail of the previous item, pushed by this same thread before
         // it saw the new generation). The audio thread acknowledges; with no audio callback running, the feeder drains.
+        // N20 R1-15: only the CONSUMER (audio thread) moves the read index. Without an audio callback nothing is heard
+        // anyway: the feeder waits (still cancellable by a newer play/stop) instead of resetting the ring itself.
         flush_.store (true);
-        for (int k = 0; k < 100 && flush_.load(); ++k) std::this_thread::sleep_for (std::chrono::milliseconds (1));
-        if (flush_.exchange (false)) { ring_.reset(); }
+        while (flush_.load() && current()) std::this_thread::sleep_for (std::chrono::milliseconds (1));
+        if (! current()) continue;
         ended_.store (false);
         std::int64_t start = 0; bool first = true;
         while (current())

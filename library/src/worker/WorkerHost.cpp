@@ -1,4 +1,10 @@
 #include "WorkerHost.h"
+namespace sld::worker
+{
+static std::atomic<std::uint64_t> gPeakWorkerBytes { 0 };
+void notePeak (std::uint64_t b) { auto cur = gPeakWorkerBytes.load(); while (b > cur && ! gPeakWorkerBytes.compare_exchange_weak (cur, b)) {} }
+std::uint64_t peakWorkerBytes() { return gPeakWorkerBytes.load(); }
+}
 #include "WorkerMain.h"
 #include "util/Platform.h"
 #include <algorithm>
@@ -140,7 +146,12 @@ bool Worker::exited (int& code, bool& signalled)
 
 void Worker::kill()
 {
-    if (job_) TerminateJobObject ((HANDLE) job_, 0xDEAD);
+    if (job_)
+    {   // N20 R1-10: the worker's peak memory (job accounting) is recorded before the job ends
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li {};
+        if (QueryInformationJobObject ((HANDLE) job_, JobObjectExtendedLimitInformation, &li, sizeof li, nullptr)) notePeak ((std::uint64_t) li.PeakProcessMemoryUsed);
+        TerminateJobObject ((HANDLE) job_, 0xDEAD);
+    }
     if (process_) WaitForSingleObject ((HANDLE) process_, 5000);
     dead_ = true;
 }
@@ -241,7 +252,14 @@ bool Worker::exited (int& code, bool& signalled)
 void Worker::kill()
 {
     if (! reaped_ && pid_ > 0)
-    {
+    {   // N20 R1-10: the worker's own high-water mark (after exec), read before it ends
+        char path[64]; std::snprintf (path, sizeof path, "/proc/%d/status", pid_);
+        if (FILE* f = std::fopen (path, "r"))
+        {
+            char line[256];
+            while (std::fgets (line, sizeof line, f)) { unsigned long kb = 0; if (std::sscanf (line, "VmHWM: %lu kB", &kb) == 1) { notePeak ((std::uint64_t) kb * 1024); break; } }
+            std::fclose (f);
+        }
         ::kill (pid_, SIGKILL);
         int st = 0; if (waitpid (pid_, &st, 0) == pid_) { reaped_ = true; reapedSignalled_ = true; reapedCode_ = SIGKILL; }
     }
@@ -351,7 +369,8 @@ CallResult Worker::wait (std::int64_t id, int totalTimeoutMs, bool returnOnFirst
     for (;;)
     {
         const auto now = plat::nowMs();
-        if (const auto rss = residentBytes(); rss > lim_.memoryBytes) return fatal (CallResult::Limit, "rss_over_limit:" + std::to_string (rss));
+        const auto rss = residentBytes(); notePeak (rss);
+        if (rss > lim_.memoryBytes) return fatal (CallResult::Limit, "rss_over_limit:" + std::to_string (rss));
         if (lim_.stallMs > 0 && now - lastProgress > lim_.stallMs) return fatal (CallResult::Stalled, "no_progress_ms:" + std::to_string (now - lastProgress));
         if (totalTimeoutMs > 0 && now - start > totalTimeoutMs) return fatal (CallResult::Timeout, "total_ms:" + std::to_string (now - start));
 

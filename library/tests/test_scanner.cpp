@@ -2,6 +2,9 @@
 // untouched. The identifier here is an in-process stand-in (SHA-256 through a beneath-root handle) so the scanner's own
 // logic is tested deterministically and JUCE-free; the worker-backed identifier is tested in the JUCE suite.
 #include "ScanFixtures.h"
+#include <atomic>
+#include <chrono>
+#include <thread>
 #include <map>
 namespace fsys = std::filesystem;
 using namespace sld;
@@ -190,10 +193,12 @@ TEST (Scan, SourcesAreUntouched)
     World W ("scan-l02");
     makeCorpus (W.base / "Src");
     const auto before = snapshot (W.base / "Src");
+    const auto fpBefore = sourceFingerprint (W.base / "Src");
     FakeIdentifier id;
     scan::Scanner sc (W.idx, W.reg, id);
     for (int i = 0; i < 3; ++i) CHECK (sc.scanRoot ("src", { 3, 5, i == 2 }).completed);   // the last one is a verify scan
     CHECK (snapshot (W.base / "Src").files == before.files);
+    CHECK (sourceFingerprint (W.base / "Src") == fpBefore);                                // incl. ctime/ChangeTime, mode/attributes, no new names
 }
 
 TEST (Scan, CancelStopsAndResumeCompletes)
@@ -303,4 +308,83 @@ TEST (Scan, TL09_KillAtEveryPointResumesToTheUninterruptedState)
     CHECK_EQ (mismatches, 0);
     CHECK_EQ (integrityFailures, 0);
     CHECK_EQ (fsMismatches, 0);
+}
+
+// N20 R1-18: T-L09 for a SECOND generation - after a complete first scan, files are deleted, moved, replaced and added;
+// the second scan is killed at every test point and resumed; the result equals the uninterrupted second scan
+// (rows, move candidates, last-verified identities, every index event, quarantine).
+namespace
+{
+void mutateForGen2 (const fsys::path& src)
+{
+    std::vector<fsys::path> files;
+    for (auto& e : fsys::recursive_directory_iterator (src)) if (e.is_regular_file()) files.push_back (e.path());
+    std::sort (files.begin(), files.end());
+    fsys::remove (files[0]);                                                              // deleted
+    fsys::create_directories (src / "Moved"); fsys::rename (files[1], src / "Moved" / files[1].filename());   // moved
+    writeFile (files[2], "REPLACED CONTENT " + s8 (files[2].filename()));                 // replaced in place (other bytes)
+    writeFile (src / "New" / "added.wav", "RIFF added");                                  // added
+}
+}
+
+TEST (Scan, TL09_SecondGenerationKillAtEveryPoint)
+{
+    auto gen1 = [] (const fsys::path& base)
+    {
+        World W ("unused", base); FakeIdentifier id; scan::Scanner sc (W.idx, W.reg, id);
+        CHECK (sc.scanRoot ("src", { 2, 2 }).completed);
+    };
+    const auto refBase = fsys::path (sldt::tempDir ("scan-tl09g2-ref"));
+    makeCorpus (refBase / "Src", 4);
+    const auto pristine = fsys::path (sldt::tempDir ("scan-tl09g2-src")); fsys::copy (refBase / "Src", pristine / "Src", fsys::copy_options::recursive);
+    gen1 (refBase); mutateForGen2 (refBase / "Src");
+    int points = 0; std::string ref;
+    {
+        World W ("unused", refBase); FakeIdentifier id; scan::Scanner sc (W.idx, W.reg, id);
+        scan::ScanOptions o { 2, 2 }; o.testPoint = [&] (const char*) { ++points; };
+        const auto r = sc.scanRoot ("src", o);
+        CHECK (r.completed); CHECK (r.moved == 1);
+        ref = scan::stateDigest (W.idx, "src", false);
+        sldt::note ("reference_events", std::to_string (W.idx.db().scalarInt ("SELECT count(*) FROM index_events").value_or (-1)));
+    }
+    sldt::note ("test_points_in_second_scan", std::to_string (points));
+    CHECK (points >= 50);
+    int mismatches = 0, reached = 0; std::string firstMismatch;
+    for (int k = 1; k <= points; ++k)
+    {
+        const auto base = fsys::path (sldt::tempDir ("scan-tl09g2-k" + std::to_string (k)));
+        fsys::copy (pristine / "Src", base / "Src", fsys::copy_options::recursive);
+        fsys::create_directories (base / "Data");
+        gen1 (base); mutateForGen2 (base / "Src");
+        if (runChild ({ "scan-kill-at", s8 (base), std::to_string (k) }) == 0) ++reached;
+        World W ("unused", base); FakeIdentifier id; scan::Scanner sc (W.idx, W.reg, id);
+        const bool open = W.idx.db().scalarInt ("SELECT count(*) FROM generations WHERE root_id='src' AND completed_at IS NULL").value_or (0) > 0
+                          || W.idx.db().scalarInt ("SELECT count(*) FROM generations WHERE root_id='src'").value_or (0) < 2;
+        scan::ScanReport r; r.completed = true;
+        if (open) r = sc.scanRoot ("src", { 2, 2 });
+        if (! r.completed || scan::stateDigest (W.idx, "src", false) != ref) { ++mismatches; if (firstMismatch.empty()) firstMismatch = "k=" + std::to_string (k); }
+    }
+    sldt::note ("mismatches", std::to_string (mismatches) + (firstMismatch.empty() ? "" : " first: " + firstMismatch));
+    CHECK_EQ (reached, points);
+    CHECK_EQ (mismatches, 0);
+}
+
+// N20 R1-12: cancel acts per file inside a chunk (not every 256 files), loses nothing, and resume completes
+TEST (Scan, R1_12_CancelActsPerFileAndResumeCompletes)
+{
+    World W ("scan-cancel-file");
+    for (int i = 0; i < 300; ++i) writeFile (W.base / "Src" / "One" / ("f" + std::to_string (i) + ".wav"), "RIFF" + std::to_string (i));
+    FakeIdentifier id; id.beforeRead = [] (const scan::IdentifyRequest&) { std::this_thread::sleep_for (std::chrono::milliseconds (3)); };
+    scan::Scanner sc (W.idx, W.reg, id);
+    std::atomic<bool> stop { false };
+    scan::ScanOptions o; o.threads = 1; o.batchSize = 256; o.externalCancel = &stop;
+    std::thread t ([&] { std::this_thread::sleep_for (std::chrono::milliseconds (60)); stop = true; });
+    const auto r = sc.scanRoot ("src", o);
+    t.join();
+    sldt::note ("first", "cancelled=" + std::to_string (r.cancelled) + " identified=" + std::to_string (r.identified));
+    CHECK (r.cancelled); CHECK (r.identified < 256);
+    CHECK_EQ (W.idx.db().scalarInt ("SELECT count(*) FROM files WHERE state <> 'present'").value_or (-1), (std::int64_t) 0);   // nothing half-written
+    stop = false;
+    const auto r2 = sc.scanRoot ("src", o);
+    CHECK (r2.completed); CHECK_EQ (r.identified + r2.identified, (std::int64_t) 300);
 }

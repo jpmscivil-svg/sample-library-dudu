@@ -136,11 +136,13 @@ int main (int argc, char** argv)
         // L-P2 while indexing: the second source is indexed while queries run
         std::atomic<bool> done { false };
         std::thread idx ([&] { m.scanSource (src2); done = true; });
-        std::vector<double> during;
-        while (! done) { auto q = queries (m, 10, (std::uint64_t) during.size() + 7); during.insert (during.end(), q.begin(), q.end()); }
+        std::vector<double> during; std::uint64_t walPeak = 0;
+        auto walNow = [&] { std::uint64_t n = 0; std::error_code e2; for (auto f : { "index.sqlite-wal", "index.sqlite-shm" }) { const auto z = fsys::file_size (base / "Data" / f, e2); if (! e2) n += z; } return n; };
+        while (! done) { auto q = queries (m, 10, (std::uint64_t) during.size() + 7); during.insert (during.end(), q.begin(), q.end()); walPeak = std::max (walPeak, walNow()); }
         idx.join();
         m.applyIndexEvents();
         put ("LP2_filter_while_indexing_ms", pct (during));
+        put ("LP7_wal_shm_peak_while_indexing_bytes", std::to_string (walPeak));          // N20 R1-10: the peak, not only the end state
         // L-P4 audition: cold (never decoded) and prefetched
         app::AppModel::DiscoverFilter all;
         const auto page = m.discoverPage (all, 5000 % std::max<std::int64_t> (1, m.discoverCount (all)), 60);
@@ -165,6 +167,7 @@ int main (int argc, char** argv)
             cancelAt = Clock::now(); m.cancelScan(); const double signalled = msSince (cancelAt);
             s.join(); put ("LP12_cancel_signalled_ms", num (signalled)); put ("LP12_cancel_quiescent_ms", num (msSince (cancelAt)));
             put ("LP12_cancel_was_running", fin && cr.cancelled ? "true" : "false"); put ("LP12_files_before_cancel", std::to_string (cr.identified));
+            m.beginIndexing();                                                              // N20 R1-12: a cancel persists until the next indexing
         }
         // L-P13 idle CPU over 5 s with the session open (prefetcher and pool idle)
         const double c0 = cpuSeconds(); std::this_thread::sleep_for (std::chrono::seconds (5));
@@ -183,9 +186,7 @@ int main (int argc, char** argv)
         t = Clock::now();
     }
     put ("LP12_shutdown_ms", num (msSince (t)));
-#ifndef _WIN32
-    { rusage u {}; getrusage (RUSAGE_CHILDREN, &u); put ("worker_peak_rss_mb", num ((double) u.ru_maxrss / 1024.0)); }
-#endif
+
     // L-P5 with realistic file sizes: 300 files of ~0.75-2.25 MB (one-shots and loops), indexed by real workers
     {
         const fsys::path big = base / "Big"; fsys::create_directories (big);
@@ -206,6 +207,12 @@ int main (int argc, char** argv)
         put ("LP1_start_warm_ms", num (msSince (t)));
         put ("ui_rss_after_start_mb", num ((double) rssBytes() / 1048576.0));
     }
+    // N20 R1-10: worker peak memory at the END (after the large-file phase), on both platforms
+    put ("worker_peak_mb", num ((double) worker::peakWorkerBytes() / 1048576.0));
+#ifndef _WIN32
+    { rusage u {}; getrusage (RUSAGE_CHILDREN, &u); put ("worker_peak_rss_mb", num ((double) u.ru_maxrss / 1024.0)); }
+#endif
+    put ("scale_note", "\"G1b synthetic budgets per N01 G1b row (100k); L-P1/L-P2/L-P8 targets are stated at 1M and are G2a/P-1a\"");
     std::printf ("{");
     bool first = true;
     for (auto& [k, v] : out) { std::printf ("%s\"%s\":%s", first ? "" : ",", k.c_str(), v.c_str()); first = false; }

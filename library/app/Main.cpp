@@ -206,6 +206,7 @@ private:
         std::vector<std::string> ids; for (auto& r : model.roots()) if (r.kind == "source" && r.state == "ok") ids.push_back (r.id);
         if (ids.empty()) { status.setText ("no source folder to index", juce::dontSendNotification); return; }
         for (auto* b : { &addSource, &setAssets, &addExport, &scan }) b->setEnabled (false);   // no root changes while scanning
+        model.beginIndexing();
         cancel.setEnabled (true);
         juce::Component::SafePointer<MainView> safe (this);
         scanThread = std::thread ([this, ids, safe]

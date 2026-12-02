@@ -2,7 +2,7 @@
 // tools/fetch_public_corpus.py) through the whole product path: index with real workers, Discover, audition of every
 // indexed file, and T-L02 - the sources are byte-identical afterwards. Skipped unless SLD_PUBLIC_CORPUS_DIR is set
 // (CI fetches the corpus; it is never committed).
-#include "T.h"
+#include "ScanFixtures.h"
 #include "AppModel.h"
 #include "sd/Sha256.h"
 #include "util/MiniJson.h"
@@ -37,6 +37,7 @@ TEST (PublicCorpus, IndexDiscoverAuditionAndSourcesUntouched)
     std::map<std::string, Stat> meta; std::error_code ec;
     for (auto& [rel, h] : before) meta[rel] = { fsys::last_write_time (root / p8 (rel), ec), fsys::file_size (root / p8 (rel), ec) };
 
+    const auto fpBefore = scanfx::sourceFingerprint (root);
     const auto base = fsys::path (sldt::tempDir ("public"));
     app::AppModel m; std::string err;
     CHECK (m.open (s8 (base / "Data"), SLD_PRODUCT_EXE, err));
@@ -77,4 +78,5 @@ TEST (PublicCorpus, IndexDiscoverAuditionAndSourcesUntouched)
     for (auto& [rel, h] : before)
         if (sha (root / p8 (rel)) != h || fsys::file_size (root / p8 (rel), ec) != meta[rel].n || fsys::last_write_time (root / p8 (rel), ec) != meta[rel].t) ++changed;
     CHECK_EQ (changed, 0);
+    CHECK (scanfx::sourceFingerprint (root) == fpBefore);                                  // ctime/ChangeTime, attributes, no new names
 }

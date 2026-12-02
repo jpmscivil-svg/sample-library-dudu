@@ -1518,7 +1518,14 @@ ReadHandle openReadBeneath (const std::string& rootPath, const FileIdentity& roo
         if (! next.valid()) { r.status = Status::fail (errno == ENOENT ? "missing" : (errno == ELOOP || errno == ENOTDIR) ? "link" : "open_failed", comps[i]); return r; }
         cur = std::move (next);
     }
+    // N20 R1-20: reading a source never updates its access time where the kernel allows it (O_NOATIME needs the
+    // file's owner; otherwise it is refused with EPERM and the plain open is used)
+#ifdef O_NOATIME
+    Fd f (::openat (cur.fd, comps.back().c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY | O_NONBLOCK | O_NOATIME));
+    if (! f.valid() && errno == EPERM) f = Fd (::openat (cur.fd, comps.back().c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY | O_NONBLOCK));
+#else
     Fd f (::openat (cur.fd, comps.back().c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY | O_NONBLOCK));
+#endif
     if (! f.valid()) { r.status = Status::fail (errno == ENOENT ? "missing" : errno == ELOOP ? "link" : "open_failed", rel); return r; }
     struct stat fs {};
     if (::fstat (f.fd, &fs) != 0 || ! S_ISREG (fs.st_mode)) { r.status = Status::fail ("not_regular", rel); return r; }

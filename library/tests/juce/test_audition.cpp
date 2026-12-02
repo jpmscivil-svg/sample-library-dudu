@@ -155,7 +155,7 @@ TEST (Audition, NonFiniteAndHotSamplesNeverReachTheSpeaker)
 
 TEST (Audition, CacheIsBoundedLeastRecentlyUsedFirstOut)
 {
-    audition::Cache c (3 * (sizeof (audition::Chunk) + 4000 * sizeof (float)) + 10);
+    audition::Cache c (3 * (sizeof (audition::Chunk) + 4000 * sizeof (float) + 1 + 256) + 10);   // chunk + key + per-entry overhead
     auto mk = [] { auto x = std::make_shared<audition::Chunk>(); x->pcm.assign (4000, 0.1f); return x; };
     c.put ("a", 0, mk()); c.put ("b", 0, mk()); c.put ("c", 0, mk());
     CHECK (c.get ("a", 0) != nullptr);                                           // a is now the most recent
@@ -177,14 +177,19 @@ TEST (Audition, LP11_RenderNeverAllocatesAndPlaysTheExactSamples)
     audition::Player p (s.m.auditioner());
     p.prepare (48000, 128);
     std::vector<float> L (128), R (128); float* out[2] { L.data(), R.data() };
+    // N20 R1-10: L-P11 also counts deadline misses - a render() call longer than its block period (128 / 48 kHz)
+    const double periodMs = 128.0 / 48000.0 * 1000.0; int misses = 0, calls = 0; double worstMs = 0;
     auto renderUntil = [&] (std::vector<float>& got, std::size_t n, long& allocs)
     {
         const auto t0 = std::chrono::steady_clock::now();
         while (got.size() < n && std::chrono::steady_clock::now() - t0 < std::chrono::seconds (10))
         {
             gAllocs.store (0); tArmed = true;
+            const auto r0 = std::chrono::steady_clock::now();
             p.render (out, 2, 128);
+            const double ms = std::chrono::duration<double, std::milli> (std::chrono::steady_clock::now() - r0).count();
             tArmed = false; allocs += gAllocs.load();
+            ++calls; misses += ms > periodMs; worstMs = std::max (worstMs, ms);
             if (p.playing() || ! got.empty()) for (int i = 0; i < 128; ++i) { got.push_back (L[(size_t) i]); got.push_back (R[(size_t) i]); }
             std::this_thread::sleep_for (std::chrono::microseconds (300));
         }
@@ -214,6 +219,8 @@ TEST (Audition, LP11_RenderNeverAllocatesAndPlaysTheExactSamples)
     int nonzero = 0; for (int i = 0; i < 128; ++i) nonzero += L[(size_t) i] != 0.0f || R[(size_t) i] != 0.0f;
     CHECK_EQ (nonzero, 0);
     sldt::note ("first_chunk_ms", std::to_string (p.status().firstChunkMs));
+    sldt::note ("render_calls_misses_worst_ms", std::to_string (calls) + " / " + std::to_string (misses) + " / " + std::to_string (worstMs));
+    CHECK (calls > 100); CHECK_EQ (misses, 0);
 }
 
 TEST (Audition, LP4_PrefetchedAndColdLatencyIncludingWorkerIpc)

@@ -70,6 +70,34 @@ TEST (N19, D_UnsupportedWritableRootsAreRefusedBeforeAnythingIsCreated)
     CHECK (fs::checkWritableVolume (s8 (base / "Out")).ok);
 }
 
+// N20 R1-14: a saved export folder whose volume later becomes unsupported makes THAT folder unavailable; the app starts
+TEST (N19, D_SavedWritableRootOnANowUnsupportedVolumeIsUnavailableNotFatal)
+{
+    const auto base = fsys::path (sldt::tempDir ("n19-d-saved"));
+    fsys::create_directories (base / "Out"); fsys::create_directories (base / "Lib");
+    {
+        app::AppModel m; std::string err;
+        CHECK (m.open (s8 (base / "Data"), kExe, err));
+        CHECK (m.addExport (s8 (base / "Out")).ok); CHECK (m.addSource (s8 (base / "Lib")).ok);
+    }
+    const auto outBefore = listing (base / "Out");
+#ifdef _WIN32
+    fs::testVolumeName = [&] (const std::string& p) { return p.find ("Out") != std::string::npos ? std::string (kExFat) : std::string ("NTFS"); };
+#else
+    fs::testVolumeName = [&] (const std::string& p) { return p.find ("Out") != std::string::npos ? std::string (kExFat) : std::string ("local"); };
+#endif
+    app::AppModel m; std::string err;
+    const bool opened = m.open (s8 (base / "Data"), kExe, err);
+    fs::testVolumeName = nullptr;
+    sldt::note ("open", opened ? "ok" : err);
+    CHECK (opened);
+    std::string outState, libState;
+    for (auto& r : m.roots()) { if (r.kind == "export") outState = r.state; if (r.kind == "source") libState = r.state; }
+    sldt::note ("export_state", outState);
+    CHECK (outState.find ("unavailable") != std::string::npos); CHECK_EQ (libState, std::string ("ok"));
+    CHECK (listing (base / "Out") == outBefore);
+}
+
 // Real FAT32 / exFAT volumes (Windows CI mounts small VHDs and sets these variables; skipped elsewhere)
 TEST (N19, D_RealFatAndExFatVolumesAreRefusedUntouched)
 {
@@ -376,4 +404,20 @@ TEST (N19, E_CompetingFirstTimeOpensFromTwoProcesses)
     }
     sldt::note ("rounds", "one_session=" + std::to_string (oneOk) + " both=" + std::to_string (bothOk) + " none=" + std::to_string (noneOk));
     CHECK_EQ (bothOk, 0); CHECK_EQ (noneOk, 0);
+}
+
+// N20 R1-12: a cancel stays in force across roots until the next indexing begins
+TEST (N19, F_CancelBetweenRootsIsNotLost)
+{
+    const auto base = fsys::path (sldt::tempDir ("n19-cancel"));
+    for (auto d : { "A", "B" }) { fsys::create_directories (base / d); writeFile (base / d / "x.wav", "RIFF"); }
+    app::AppModel m; std::string err;
+    CHECK (m.open (s8 (base / "Data"), kExe, err));
+    CHECK (m.addSource (s8 (base / "A")).ok); CHECK (m.addSource (s8 (base / "B")).ok);
+    std::vector<std::string> ids; for (auto& r : m.roots()) if (r.kind == "source") ids.push_back (r.id);
+    m.beginIndexing();
+    m.cancelScan();                                                                    // pressed while no root is being scanned
+    CHECK (m.scanSource (ids[0]).cancelled); CHECK (m.scanSource (ids[1]).cancelled);
+    m.beginIndexing();
+    CHECK (m.scanSource (ids[0]).completed);
 }

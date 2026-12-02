@@ -68,6 +68,8 @@ struct Fetch
     ChunkPtr chunk; std::string detail; bool fromCache = false; double ms = 0;
 };
 
+std::string cacheKey (const Item& item);                 // the cache key of an item (content + file identity)
+
 class Auditioner
 {
 public:

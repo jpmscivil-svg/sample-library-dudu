@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <mutex>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -72,6 +73,30 @@ struct FakeIdentifier : scan::Identifier
         return r;
     }
 };
+
+// N20 R1-18: everything a source must keep: every entry (no new or removed names), type, size, SHA-256, LastWrite,
+// ChangeTime/ctime and attributes/mode (atime is excluded: reads may update it where the system manages it)
+inline std::map<std::string, std::string> sourceFingerprint (const fsys::path& root)
+{
+    std::map<std::string, std::string> m; std::error_code ec;
+    for (auto it = fsys::recursive_directory_iterator (root, ec); ! ec && it != fsys::recursive_directory_iterator(); it.increment (ec))
+    {
+        const auto p = it->path(); std::string v;
+#ifdef _WIN32
+        HANDLE h = CreateFileW (p.wstring().c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        FILE_BASIC_INFO b {}; FILE_STANDARD_INFO st {};
+        if (h != INVALID_HANDLE_VALUE) { GetFileInformationByHandleEx (h, FileBasicInfo, &b, sizeof b); GetFileInformationByHandleEx (h, FileStandardInfo, &st, sizeof st); CloseHandle (h); }
+        v = std::to_string (b.LastWriteTime.QuadPart) + "|" + std::to_string (b.ChangeTime.QuadPart) + "|" + std::to_string (b.FileAttributes) + "|" + std::to_string (st.EndOfFile.QuadPart);
+#else
+        struct stat st {}; ::lstat (p.c_str(), &st);
+        v = std::to_string (st.st_mtim.tv_sec) + "." + std::to_string (st.st_mtim.tv_nsec) + "|" + std::to_string (st.st_ctim.tv_sec) + "." + std::to_string (st.st_ctim.tv_nsec)
+          + "|" + std::to_string (st.st_mode) + "|" + std::to_string (st.st_size) + "|" + std::to_string (st.st_nlink);
+#endif
+        if (it->is_regular_file (ec)) { std::ifstream in (p, std::ios::binary); std::string bytes ((std::istreambuf_iterator<char> (in)), {}); sd::Sha256 sh; sh.update (bytes.data(), bytes.size()); v += "|" + sh.finishHex(); }
+        m[s8 (fsys::relative (p, root))] = v;
+    }
+    return m;
+}
 
 struct World
 {

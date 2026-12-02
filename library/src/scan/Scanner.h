@@ -58,6 +58,7 @@ struct ScanOptions
     std::size_t maxEntriesPerDir = 1000000;
     // test-only: called at named points of the scan (T-L09 kill harness); never set in the product
     std::function<void (const char* point)> testPoint;
+    const std::atomic<bool>* externalCancel = nullptr;   // N20 R1-12: a cancel that outlives one root (set by the caller)
 };
 
 struct ScanReport

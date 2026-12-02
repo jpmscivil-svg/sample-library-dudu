@@ -147,6 +147,11 @@ bool AppModel::open (const std::string& dataDir, const std::string& exePath, std
                 failed_.push_back ({ id, path, kind, "offline (still protected)" }); continue;
             }
             if (unavailable && ! protectedKind) { failed_.push_back ({ id, path, kind, "unavailable" }); continue; }
+            // N20 R1-14: a saved export/assets folder whose volume is no longer supported (exFAT, network, OneDrive...)
+            // is unavailable - never written - and the app still starts. Writable roots are not protected roots.
+            const bool unsupportedVolume = s.error == "unsupported_filesystem" || s.error == "unsupported_volume_features" || s.error == "no_stable_file_ids"
+                                        || s.error == "network_volume_unsupported" || s.error == "cloud_or_placeholder_folder_unsupported" || s.error == "cloud_sync_folder_unsupported";
+            if (unsupportedVolume && ! protectedKind) { failed_.push_back ({ id, path, kind, "unavailable: " + s.error + " (not written)" }); continue; }
             error = "protection unresolved for saved " + kind + " root " + path + ": " + s.error + " " + s.detail;
             return false;                                                   // fail closed
         }
@@ -210,6 +215,8 @@ bool AppModel::open (const std::string& dataDir, const std::string& exePath, std
     discover_.exec ("PRAGMA query_only = 1");
     cache_ = std::make_unique<audition::Cache>();
     auditioner_ = std::make_unique<audition::Auditioner> (*pool_, *cache_);
+    // N20 R1-13: events left by a session that ended between a scan and their application are applied now
+    { scan::FollowReport fr; scan::applyIndexEvents (ud_, idx_, fr); }
     return true;
 }
 
@@ -372,6 +379,8 @@ scan::ScanReport AppModel::scanSource (const std::string& rootId, std::function<
     if (onProgress) sc.onProgress = std::move (onProgress);
     { std::lock_guard<std::mutex> g (scanMu_); activeScan_ = &sc; }
     scan::ScanOptions o;
+    o.externalCancel = &cancelRequested_;
+    if (cancelRequested_.load()) { scan::ScanReport c; c.cancelled = true; { std::lock_guard<std::mutex> g (scanMu_); activeScan_ = nullptr; } return c; }
     auto r = sc.scanRoot (rootId, o);
     { std::lock_guard<std::mutex> g (scanMu_); activeScan_ = nullptr; }
     // whatever the outcome (complete, cancelled, offline, stopped): Discover's same-audio set follows the index, and
@@ -383,6 +392,7 @@ scan::ScanReport AppModel::scanSource (const std::string& rootId, std::function<
 
 void AppModel::cancelScan()
 {
+    cancelRequested_.store (true);
     std::lock_guard<std::mutex> g (scanMu_);
     if (activeScan_) activeScan_->cancel();
 }
@@ -398,6 +408,12 @@ scan::FollowReport AppModel::applyIndexEvents()
 std::string AppModel::discoverWhere (const DiscoverFilter& f, std::vector<store::Value>& args) const
 {
     std::string w = "f.state = 'present' AND f.content_hash IS NOT NULL";
+    // N20 R1-21: only sources that are online now (rows of offline roots are kept, but not offered as playable)
+    {
+        std::string in;
+        for (auto& r : reg_.roots()) if (r.kind == fs::RootKind::Source) { in += in.empty() ? "?" : ", ?"; args.push_back (r.id); }
+        w += in.empty() ? " AND 0" : " AND f.root_id IN (" + in + ")";
+    }
     std::string word;
     auto addWord = [&]
     {

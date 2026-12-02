@@ -88,6 +88,11 @@ private:
 // Scratch (N09 SLD-G1a-002): each worker gets a NEW private directory created handle-relative inside the data root by
 // SafeWriter (never by path, links refused, an existing name refused), labelled Low through the verified handle on
 // Windows; it is removed again (identity-checked, links never followed) when the worker is retired.
+// N20 R1-10: the largest memory any worker of this process has used (Windows: job peak at the end of each worker;
+// POSIX: resident set sampled while waiting for results)
+void notePeak (std::uint64_t bytes);
+std::uint64_t peakWorkerBytes();
+
 class WorkerPool
 {
 public:

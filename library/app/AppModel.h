@@ -45,7 +45,8 @@ public:
     // disables those controls). applyIndexEvents() runs on the caller's (message) thread after the scan: it carries
     // location-scoped user data across moves and turns replacements into re-attach offers (exactly once).
     scan::ScanReport scanSource (const std::string& rootId, std::function<void (const scan::Progress&)> onProgress = {});
-    void cancelScan();
+    void cancelScan();                                  // stays in force until beginIndexing() (N20 R1-12)
+    void beginIndexing() { cancelRequested_.store (false); }
     scan::FollowReport applyIndexEvents();
 
     struct DiscoverFilter
@@ -99,6 +100,7 @@ private:
     std::unique_ptr<audition::Cache> cache_;
     std::unique_ptr<audition::Auditioner> auditioner_;  // declared after pool_: destroyed before it
     std::mutex scanMu_; scan::Scanner* activeScan_ = nullptr;
+    std::atomic<bool> cancelRequested_ { false };
     std::vector<RootRow> failed_;
     std::string discoverWhere (const DiscoverFilter& f, std::vector<store::Value>& args) const;
     store::Db::Checkpoint lastCheckpoint_;

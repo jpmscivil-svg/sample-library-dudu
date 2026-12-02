@@ -1,6 +1,7 @@
 #include "Stores.h"
 #include "sd/Sha256.h"
 #include "util/MiniJson.h"
+#include <cctype>
 #include <cstdio>
 
 namespace sld::store
@@ -229,7 +230,8 @@ int factsFlags (const std::string& factsJson)
     mj::Value v; std::string e;
     if (factsJson.empty() || ! mj::parse (factsJson, v, e) || v.type != mj::Type::Object) return 0;
     auto b = [&] (const char* k) { const auto& x = v.get (k); return x.type == mj::Type::Bool && x.b; };
-    auto anyPositive = [&] (const char* k) { const auto& x = v.get (k); if (x.type != mj::Type::Array) return false; for (auto& e2 : x.a) if (e2.type == mj::Type::Int && e2.i > 0) return true; return false; };
+    auto anyPositive = [&] (const char* k) { const auto& x = v.get (k); if (x.type != mj::Type::Array) return false;
+                                             for (auto& e2 : x.a) if ((e2.type == mj::Type::Int && e2.i > 0) || (e2.type == mj::Type::Real && e2.d > 0)) return true; return false; };
     const auto& sc = v.get ("silent_channels"); const auto& g = v.get ("grid");
     int f = 0;
     if (b ("digital_silence")) f |= kFactDigitalSilence;
@@ -238,7 +240,8 @@ int factsFlags (const std::string& factsJson)
     if (sc.type == mj::Type::Array && ! sc.a.empty()) f |= kFactSilentChannel;
     if (anyPositive ("flat_top_runs")) f |= kFactFlatTop;
     if (b ("float")) f |= kFactFloat;
-    if (g.type == mj::Type::String && g.s.find ("grid in") != std::string::npos) f |= kFactGridBelowContainer;
+    if (g.type == mj::Type::String)                         // case-insensitive, as migration 6's LIKE
+    { std::string lg; for (char c : g.s) lg += (char) std::tolower ((unsigned char) c); if (lg.find ("grid in") != std::string::npos) f |= kFactGridBelowContainer; }
     return f;
 }
 

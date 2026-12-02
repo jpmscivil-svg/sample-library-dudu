@@ -87,8 +87,11 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Index& idx, Follow
         const auto v = asText (st[0][0]); const auto c = v.find (':');
         if (c != std::string::npos && v.substr (0, c) == std::to_string (*inst)) last = std::stoll (v.substr (c + 1));
     }
+  // N20 R1-13: bounded chunks, each in its own transaction with its own exactly-once marker
+  for (;;)
+  {
     std::vector<Row> ev;
-    if (auto r = ix.query ("SELECT id, kind, root_id, rel_path, from_root_id, from_rel_path, old_content_hash, old_pcm_id FROM index_events WHERE id > ? ORDER BY id", { last }, ev); ! r.ok) return r;
+    if (auto r = ix.query ("SELECT id, kind, root_id, rel_path, from_root_id, from_rel_path, old_content_hash, old_pcm_id FROM index_events WHERE id > ? ORDER BY id LIMIT 2000", { last }, ev); ! r.ok) return r;
     if (ev.empty()) return {};
     store::Db::Tx tx (u);
     if (! tx.active()) return tx.beginResult();
@@ -125,7 +128,9 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Index& idx, Follow
     }
     const std::string mark = std::to_string (*inst) + ":" + std::to_string (asInt (ev.back()[0]));
     if (auto r = u.run ("INSERT INTO settings (key, value) VALUES ('index_events_applied', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", { mark }); ! r.ok) return r;
-    return tx.commit();
+    if (auto r = tx.commit(); ! r.ok) return r;
+    last = asInt (ev.back()[0]);
+  }
 }
 
 store::DbResult reattach (store::UserData& ud, std::int64_t offerId, bool accept)
