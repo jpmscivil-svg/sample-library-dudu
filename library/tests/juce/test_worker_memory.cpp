@@ -4,7 +4,9 @@
 #include "Corpus.h"
 #include "scan/WorkerIdentifier.h"
 #include "util/Platform.h"
-#include <unistd.h>
+#ifndef _WIN32
+ #include <unistd.h>
+#endif
 #include <filesystem>
 #include <fstream>
 #include <thread>

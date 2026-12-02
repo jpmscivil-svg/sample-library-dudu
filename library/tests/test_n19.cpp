@@ -138,6 +138,7 @@ TEST (N19, C_FailedPublicationIsRecordedWithItsPathAndNeverAValidExport)
         CHECK (m.recordFailedPublication (rootId, "KitA", "publish_rollback_failed: content_changed; NOT moved back").ok);
         CHECK (! m.recordFailedPublication ("no-such-root", "x", "y").ok);
     }
+    {
     app::AppModel m; std::string err;                                                // durable across sessions
     CHECK (m.open (s8 (base / "Data"), kExe, err));
     const auto st = m.publicationStatus (rootId, "KitA");
@@ -152,12 +153,20 @@ TEST (N19, C_FailedPublicationIsRecordedWithItsPathAndNeverAValidExport)
 #ifdef _WIN32
     CHECK (m.publicationStatus (rootId, "kita/samples").invalid);
 #endif
-    {   // the read-only diagnostic shows the path and that it is not a valid export
+    CHECK (fsys::exists (base / "Out" / "KitA" / "Samples"));                        // nothing removed
+    std::string json; CHECK (m.userData().exportJson (json).ok); CHECK (json.find ("invalid_publications") != std::string::npos);
+#ifdef _WIN32
+    {   // while the session holds the store, the read-only diagnostic says so and reads nothing (N19 E)
+        const auto d = app::diagnose (s8 (base / "Data"), 0);
+        CHECK (d.json.find ("\"in_use\"") != std::string::npos);
+    }
+#endif
+    }   // the session is closed here
+    {   // with the session closed, the read-only diagnostic shows the path and that it is not a valid export
+        // (N20, test change disclosed: R1-09 ran this while the session was open; on Windows that store is in_use)
         const auto d = app::diagnose (s8 (base / "Data"), 0);
         CHECK (d.json.find ("\"valid_export\":false") != std::string::npos); CHECK (d.json.find ("KitA") != std::string::npos);
     }
-    CHECK (fsys::exists (base / "Out" / "KitA" / "Samples"));                        // nothing removed
-    std::string json; CHECK (m.userData().exportJson (json).ok); CHECK (json.find ("invalid_publications") != std::string::npos);
     fs::Status sample = fs::Status::fail ("publish_rollback_failed", "x - VERIFICATION FAILED and it could not be moved: Out is NOT a valid export");
     CHECK (app::AppModel::retainedAtExportName (sample));
     CHECK (! app::AppModel::retainedAtExportName (fs::Status::fail ("publish_rollback_failed", "moved back")));

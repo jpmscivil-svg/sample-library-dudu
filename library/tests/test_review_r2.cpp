@@ -258,7 +258,11 @@ TEST (ReviewR2, AuditionCacheAccountsKeysAndNodes)
 #ifdef R2_HAVE_SAN_ALLOC
     CHECK (heap1 - heap0 <= budget + (budget / 4));
 #else
-    CHECK (entries * (2 * keyBytes + 128) + c.bytes() <= budget + (budget / 4));
+    // N20 (test change, disclosed): without the sanitizer's heap counter, check that the ACCOUNTING covers the hidden
+    // per-entry cost (two key copies + nodes) and stays within the budget. The original line added that estimate on top
+    // of bytes(), which (since R1-16 was really applied) already includes it - so it counted it twice.
+    CHECK (c.bytes() <= budget);
+    CHECK (c.bytes() >= entries * (2 * keyBytes + 128));
 #endif
 }
 
