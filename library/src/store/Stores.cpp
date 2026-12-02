@@ -97,6 +97,21 @@ CREATE TABLE quarantine (   -- N01 §3: keyed by FsInstanceId + size + LastWrite
 DROP TABLE facts;
 CREATE TABLE container_facts (content_hash TEXT PRIMARY KEY, format TEXT NOT NULL, json TEXT NOT NULL, facts_version INTEGER NOT NULL);
 CREATE TABLE audio_descriptors (pcm_id TEXT NOT NULL, descriptor_version INTEGER NOT NULL, json TEXT NOT NULL, PRIMARY KEY (pcm_id, descriptor_version));
+)SQL" },
+        { 4, R"SQL(
+-- L0b scanner (N01 §5.4): completion is per DIRECTORY. A file is missing only if its directory was fully enumerated in
+-- the generation and the file was absent; unreadable directories keep their previous state; a killed scan resumes the
+-- open generation from the last committed batch.
+CREATE TABLE scan_dirs (root_id TEXT NOT NULL, generation INTEGER NOT NULL, rel_dir TEXT NOT NULL,
+  state TEXT NOT NULL,                 -- pending | done | unreadable | gone
+  detail TEXT, PRIMARY KEY (root_id, generation, rel_dir));
+ALTER TABLE files ADD COLUMN dir_rel TEXT;          -- parent directory ("" = root)
+ALTER TABLE files ADD COLUMN ctime_ns INTEGER;
+ALTER TABLE files ADD COLUMN weak_id INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE files ADD COLUMN detail TEXT;           -- why a file is not verified (unstable, busy, unsupported, ...)
+ALTER TABLE files ADD COLUMN format TEXT;
+CREATE INDEX files_dir ON files (root_id, dir_rel);
+CREATE INDEX files_fsid ON files (fs_volume, fs_id_hi, fs_id_lo);
 )SQL" } };
     return steps;
 }

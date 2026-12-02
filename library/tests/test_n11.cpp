@@ -56,6 +56,7 @@ int runChild (const std::vector<std::string>& args)
 
 // child: open the session, add a source and exit abruptly right after the root row is COMMITTED (before any
 // checkpoint, close or destructor) - the state a crash or power loss leaves behind
+int (*prevChild) (int, char**) = nullptr;   // L0b: child modes are chained (several test files install one)
 int child (int argc, char** argv)
 {
     if (argc >= 5 && std::string (argv[2]) == "n11-commit-then-exit")
@@ -75,9 +76,9 @@ int child (int argc, char** argv)
         m.addSource (argv[4]);
         return 3;
     }
-    return 64;
+    return prevChild ? prevChild (argc, argv) : 64;
 }
-struct InstallChild { InstallChild() { sldt::childEntry = &child; } } installChild;
+struct InstallChild { InstallChild() { prevChild = sldt::childEntry; sldt::childEntry = &child; } } installChild;
 
 std::string kinds (app::AppModel& m)
 {

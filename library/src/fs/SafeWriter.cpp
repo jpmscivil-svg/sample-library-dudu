@@ -647,6 +647,78 @@ ReadHandle openReadBeneath (const std::string& rootPath, const FileIdentity& roo
 
 void closeReadHandle (ReadHandle& h) { if (h.native != -1 && h.native != 0) CloseHandle ((HANDLE) h.native); h.native = -1; }
 
+// ================================================================ read-only directory listing (Windows, L0b)
+DirListing listBeneath (const std::string& rootPath, const FileIdentity& rootId, const std::string& relDir, std::size_t maxEntries)
+{
+    DirListing r;
+    std::vector<std::string> comps;
+    if (! relDir.empty()) { if (auto s = splitRelativePath (relDir, comps); ! s.ok) { r.status = s; return r; } }
+    HANDLE rh = CreateFileW (widen (rootPath).c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    Handle cur (rh);
+    FileIdentity id; DWORD a = 0;
+    if (! cur.valid() || ! sld::fs::identityOf (cur.h, id, &a)) { r.status = Status::fail ("root_unavailable", rootPath); return r; }
+    if (id != rootId || (a & FILE_ATTRIBUTE_REPARSE_POINT)) { r.status = Status::fail ("root_swapped", rootPath); return r; }
+    for (const auto& c : comps)
+    {
+        LONG st = 0;
+        Handle next = openRel (cur.h, widen (c), FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES, kFILE_OPEN, kFILE_DIRECTORY_FILE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &st);
+        if (! next.valid()) { r.status = Status::fail (st == (LONG) 0xC0000034 || st == (LONG) 0xC000003A ? "missing" : st == (LONG) 0xC0000103 ? "not_a_directory" : "open_failed", c); return r; }
+        DWORD na = 0; FileIdentity nid;
+        if (! sld::fs::identityOf (next.h, nid, &na) || (na & FILE_ATTRIBUTE_REPARSE_POINT)) { r.status = Status::fail ("link", c); return r; }
+        cur = std::move (next);
+    }
+    if (! sld::fs::identityOf (cur.h, r.dirId)) { r.status = Status::fail ("list_failed", relDir); return r; }
+    const auto toNs = [] (LARGE_INTEGER t) { return (t.QuadPart - 116444736000000000LL) * 100; };
+    std::vector<std::uint8_t> buf (64 * 1024);
+    bool extd = true, first = true;
+    for (;;)
+    {
+        const auto cls = extd ? (first ? FileIdExtdDirectoryRestartInfo : FileIdExtdDirectoryInfo) : (first ? FileIdBothDirectoryRestartInfo : FileIdBothDirectoryInfo);
+        if (! GetFileInformationByHandleEx (cur.h, cls, buf.data(), (DWORD) buf.size()))
+        {
+            const DWORD e = GetLastError();
+            if (e == ERROR_NO_MORE_FILES) break;
+            if (extd && first && (e == ERROR_INVALID_PARAMETER || e == ERROR_NOT_SUPPORTED || e == ERROR_INVALID_FUNCTION)) { extd = false; continue; }   // e.g. FAT
+            r.status = Status::fail ("list_failed", relDir + " (" + std::to_string (e) + ")"); return r;
+        }
+        first = false;
+        for (size_t off = 0;;)
+        {
+            DirEntry e; DWORD attrs = 0, next = 0; LARGE_INTEGER lw {}, ch {}, eof {}; std::wstring name;
+            if (extd)
+            {
+                const auto* d = reinterpret_cast<const FILE_ID_EXTD_DIR_INFO*> (buf.data() + off);
+                attrs = d->FileAttributes; lw = d->LastWriteTime; ch = d->ChangeTime; eof = d->EndOfFile; next = d->NextEntryOffset;
+                name.assign (d->FileName, d->FileNameLength / sizeof (WCHAR));
+                std::uint64_t lo = 0, hi = 0; std::memcpy (&lo, d->FileId.Identifier, 8); std::memcpy (&hi, d->FileId.Identifier + 8, 8);
+                e.id = { r.dirId.volume, hi, lo };
+            }
+            else
+            {
+                const auto* d = reinterpret_cast<const FILE_ID_BOTH_DIR_INFO*> (buf.data() + off);
+                attrs = d->FileAttributes; lw = d->LastWriteTime; ch = d->ChangeTime; eof = d->EndOfFile; next = d->NextEntryOffset;
+                name.assign (d->FileName, d->FileNameLength / sizeof (WCHAR));
+                e.id = { r.dirId.volume, 0, (std::uint64_t) d->FileId.QuadPart }; e.weakId = true;
+            }
+            if (name != L"." && name != L"..")
+            {
+                e.name = narrow (name);
+                e.kind = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) ? DirEntry::Link : (attrs & FILE_ATTRIBUTE_DIRECTORY) ? DirEntry::Dir
+                       : (attrs & FILE_ATTRIBUTE_DEVICE) ? DirEntry::Other : DirEntry::File;
+                e.size = (std::uint64_t) eof.QuadPart; e.mtimeNs = toNs (lw); e.ctimeNs = toNs (ch);
+                if (r.entries.size() >= maxEntries) { r.status = Status::fail ("too_many_entries", relDir); r.entries.clear(); return r; }
+                r.entries.push_back (std::move (e));
+            }
+            if (next == 0) break;
+            off += next;
+        }
+    }
+    r.status = Status::good();
+    return r;
+}
+
 // ================================================================ directory locks (Windows)
 DirLock::~DirLock() { for (auto* h : handles_) if (h && h != INVALID_HANDLE_VALUE) CloseHandle ((HANDLE) h); }
 
@@ -1350,6 +1422,52 @@ ReadHandle openReadBeneath (const std::string& rootPath, const FileIdentity& roo
 }
 
 void closeReadHandle (ReadHandle& h) { if (h.native >= 0) ::close ((int) h.native); h.native = -1; }
+
+// ================================================================ read-only directory listing (POSIX, L0b)
+DirListing listBeneath (const std::string& rootPath, const FileIdentity& rootId, const std::string& relDir, std::size_t maxEntries)
+{
+    DirListing r;
+    std::vector<std::string> comps;
+    if (! relDir.empty()) { if (auto s = splitRelativePath (relDir, comps); ! s.ok) { r.status = s; return r; } }
+    Fd cur = openRootDir (rootPath);
+    struct stat st {};
+    if (! cur.valid() || ::fstat (cur.fd, &st) != 0) { r.status = Status::fail ("root_unavailable", rootPath); return r; }
+    if (identityOf (st) != rootId) { r.status = Status::fail ("root_swapped", rootPath); return r; }
+    for (const auto& c : comps)
+    {
+        Fd next (::openat (cur.fd, c.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        if (! next.valid()) { r.status = Status::fail (errno == ENOENT ? "missing" : errno == ELOOP ? "link" : errno == ENOTDIR ? "not_a_directory" : "open_failed", c); return r; }
+        cur = std::move (next);
+    }
+    if (::fstat (cur.fd, &st) != 0) { r.status = Status::fail ("list_failed", relDir); return r; }
+    r.dirId = identityOf (st);
+    const int dupFd = ::dup (cur.fd);
+    if (dupFd < 0) { r.status = Status::fail ("list_failed", relDir); return r; }
+    DIR* d = ::fdopendir (dupFd);
+    if (! d) { ::close (dupFd); r.status = Status::fail ("list_failed", relDir); return r; }
+    ::rewinddir (d);
+    errno = 0;
+    while (struct dirent* de = ::readdir (d))
+    {
+        const std::string n = de->d_name;
+        if (n == "." || n == "..") continue;
+        DirEntry e; e.name = n;
+        struct stat es {};
+        if (::fstatat (cur.fd, n.c_str(), &es, AT_SYMLINK_NOFOLLOW) != 0) { if (errno == ENOENT) { errno = 0; continue; } ::closedir (d); r.status = Status::fail ("list_failed", relDir + "/" + n); return r; }
+        e.kind = S_ISLNK (es.st_mode) ? DirEntry::Link : S_ISDIR (es.st_mode) ? DirEntry::Dir : S_ISREG (es.st_mode) ? DirEntry::File : DirEntry::Other;
+        e.id = identityOf (es); e.size = (std::uint64_t) es.st_size;
+        e.mtimeNs = (std::int64_t) es.st_mtim.tv_sec * 1000000000LL + es.st_mtim.tv_nsec;
+        e.ctimeNs = (std::int64_t) es.st_ctim.tv_sec * 1000000000LL + es.st_ctim.tv_nsec;
+        if (r.entries.size() >= maxEntries) { ::closedir (d); r.status = Status::fail ("too_many_entries", relDir); r.entries.clear(); return r; }
+        r.entries.push_back (std::move (e));
+        errno = 0;
+    }
+    const int rerr = errno;
+    ::closedir (d);
+    if (rerr != 0) { r.status = Status::fail ("list_failed", relDir); r.entries.clear(); return r; }
+    r.status = Status::good();
+    return r;
+}
 
 // ================================================================ directory locks (POSIX: pins, re-proved on demand)
 DirLock::~DirLock() { if (fd_ >= 0) ::close (fd_); }

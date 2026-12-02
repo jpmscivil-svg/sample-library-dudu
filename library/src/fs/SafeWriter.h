@@ -209,6 +209,26 @@ struct ReadHandle
     std::intptr_t native = -1;     // Windows HANDLE / POSIX fd; close with closeReadHandle
     FileIdentity identity;
 };
+// L0b (N01 §5): a READ-ONLY listing of one directory beneath a registered root, walked by handles (no component may be a
+// link/reparse point; the root must still have its registered identity). Entries are reported as found, links and other
+// non-regular objects included (kind Link/Other: never followed). Nothing is opened for writing. relDir "" = the root.
+struct DirEntry
+{
+    enum Kind { File, Dir, Link, Other } kind = Other;
+    std::string name;
+    FileIdentity id;               // Windows: volume serial + 128-bit file id (weakId: 64-bit fallback); POSIX: dev + ino
+    bool weakId = false;
+    std::uint64_t size = 0;
+    std::int64_t mtimeNs = 0, ctimeNs = 0;   // ns since the Unix epoch (LastWrite / ChangeTime; POSIX mtime / ctime)
+};
+struct DirListing
+{
+    Status status;                 // "missing", "link", "root_unavailable", "root_swapped", "too_many_entries", "list_failed"
+    FileIdentity dirId;
+    std::vector<DirEntry> entries;
+};
+DirListing listBeneath (const std::string& rootPath, const FileIdentity& rootId, const std::string& relDir, std::size_t maxEntries = 1000000);
+
 // allowRename (Windows): FILE_SHARE_DELETE is added so the app can rename the file it holds (publication) while
 // writes stay denied; never used for source roots.
 ReadHandle openReadBeneath (const std::string& rootPath, const FileIdentity& rootId, const std::string& rel, bool allowRename = false);
