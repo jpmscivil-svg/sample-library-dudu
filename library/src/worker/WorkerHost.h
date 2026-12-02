@@ -126,7 +126,8 @@ public:
     Lease lease (const std::string& role, std::string& error, int waitMs = 0);
 
 private:
-    struct Slot { std::unique_ptr<Worker> w; std::string scratchRel, scratchAbs, scratchToken; fs::FileIdentity scratchId; bool leased = false; std::uint64_t serial = 0; };
+    struct Slot { std::unique_ptr<Worker> w; std::string scratchRel, scratchAbs, scratchToken; fs::FileIdentity scratchId; bool viaLease = false;   // created by lease(): may be evicted when idle (get() hands out raw pointers: never evicted)
+        bool leased = false; std::uint64_t serial = 0; };
     void cleanup (Slot& s);
     void release (Worker* w, bool retire);
     void reapLocked();
@@ -138,6 +139,7 @@ private:
     std::string dataRoot_;
     WorkerLimits lim_;
     int max_;
+    int priorityWaiting_ = 0;   // L0b WP5: waiting "audition" leases go before any other role
     int counter_ = 0;
     std::vector<Slot> workers_;
 };

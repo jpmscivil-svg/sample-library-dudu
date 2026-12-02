@@ -4,6 +4,11 @@
 #include "fs/SafeWriter.h"
 #include "store/Stores.h"
 #include "worker/WorkerHost.h"
+#include "scan/Scanner.h"
+#include "scan/Follow.h"
+#include "audition/Audition.h"
+#include <atomic>
+#include <mutex>
 #include <functional>
 #include <memory>
 #include <set>
@@ -35,6 +40,29 @@ public:
     std::string backup (std::string& error);           // returns the backup file (relative to the data root)
     std::string workerStatus();                         // selfcheck of a scan worker, one line
 
+    // ---- L0b WP5: indexing, Discover, audition --------------------------------------------------------------------
+    // scanSource() may run on a background thread; while it runs the caller must not add or change roots (the shell
+    // disables those controls). applyIndexEvents() runs on the caller's (message) thread after the scan: it carries
+    // location-scoped user data across moves and turns replacements into re-attach offers (exactly once).
+    scan::ScanReport scanSource (const std::string& rootId, std::function<void (const scan::Progress&)> onProgress = {});
+    void cancelScan();
+    scan::FollowReport applyIndexEvents();
+
+    struct DiscoverFilter
+    {
+        std::string text;            // space-separated words, each must occur in the path (case-insensitive ASCII)
+        std::string format;          // "wav" | "aiff" | "flac" | "" (any)
+        std::string rootId;          // "" = all sources
+        bool duplicatesOnly = false; // same audio (PcmId) as another indexed file
+        std::string fact;            // "" | digital_silence | identical_channels | inverted_copy | silent_channel | flat_top | float | grid_below_container
+    };
+    struct DiscoverRow { std::int64_t id = 0; std::string rootId, rel, format, contentHash, pcmId; std::int64_t size = 0, sameAudio = 0; };
+    std::int64_t discoverCount (const DiscoverFilter& f, std::string* error = nullptr);
+    std::vector<DiscoverRow> discoverPage (const DiscoverFilter& f, std::int64_t offset, int limit, std::string* error = nullptr);
+    bool auditionItem (std::int64_t fileRowId, audition::Item& out, std::string& error);
+    audition::Auditioner& auditioner() { return *auditioner_; }
+    audition::Cache& auditionCache() { return *cache_; }
+
     fs::RootRegistry& registry() { return reg_; }
     fs::SafeWriter& writer() { return *writer_; }
     store::UserData& userData() { return ud_; }
@@ -55,7 +83,12 @@ private:
     store::UserData ud_;
     store::Index idx_;
     std::unique_ptr<worker::WorkerPool> pool_;
+    store::Db discover_;                            // second, read-only connection: Discover reads while a scan writes
+    std::unique_ptr<audition::Cache> cache_;
+    std::unique_ptr<audition::Auditioner> auditioner_;  // declared after pool_: destroyed before it
+    std::mutex scanMu_; scan::Scanner* activeScan_ = nullptr;
     std::vector<RootRow> failed_;
+    std::string discoverWhere (const DiscoverFilter& f, std::vector<store::Value>& args) const;
     store::Db::Checkpoint lastCheckpoint_;
     std::string bootWal_;
     std::vector<std::string> bootRoots_;          // complete root records seen by the bootstrap snapshot

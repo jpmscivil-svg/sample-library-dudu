@@ -129,8 +129,10 @@ jobs:
           echo "no network symbols" | tee -a out/network-symbols-linux-juce.txt
           # portable shell: headless self-test (session, roots, stores, backup, worker, main view rendered into the data root)
           mkdir -p "$RUNNER_TEMP/shell/src"
+          python3 library/tools/make_selftest_wav.py "$RUNNER_TEMP/shell/src"
           xvfb-run -a "$P" --selftest "$RUNNER_TEMP/shell/data" "$RUNNER_TEMP/shell/src" | tee out/shell-selftest-linux.json
           grep -q '"ok":true' out/shell-selftest-linux.json && grep -q '"screenshot":true' out/shell-selftest-linux.json
+          grep -q '"indexed":1' out/shell-selftest-linux.json && grep -q '"discover":1' out/shell-selftest-linux.json && grep -q '"audition":"ok"' out/shell-selftest-linux.json
           cp "$RUNNER_TEMP/shell/data/selftest/main-view.png" out/shell-main-view-linux.png
       - name: File-write and socket monitor (product bootstrap + full session, strace -ff) + negative control
         run: |
@@ -223,9 +225,11 @@ jobs:
           "library imports no sampler/VST3 code; no Sampler Dudu installed in $env:CommonProgramFiles\VST3" | Out-File out\T-A03.txt
           # portable shell: headless self-test
           $sd = Join-Path $env:GITHUB_WORKSPACE "shell"; New-Item -ItemType Directory -Force "$sd\src" | Out-Null
+          python library/tools/make_selftest_wav.py "$sd\src"
           Start-Process $P -ArgumentList '--selftest',"$sd\data","$sd\src" -Wait -NoNewWindow -RedirectStandardOutput out\shell-selftest-windows.json
           Get-Content out\shell-selftest-windows.json
           if (-not (Select-String -Path out\shell-selftest-windows.json -Pattern '"screenshot":true' -Quiet)) { throw "shell self-test failed" }
+          if (-not (Select-String -Path out\shell-selftest-windows.json -Pattern '"audition":"ok"' -Quiet)) { throw "shell self-test: index/Discover/audition chain failed" }
           if (-not (Select-String -Path out\shell-selftest-windows.json -Pattern 'Low integrity' -Quiet)) { throw "shell worker is not Low integrity" }
           Copy-Item "$sd\data\selftest\main-view.png" out\shell-main-view-windows.png
           "runner $env:ImageOS $env:ImageVersion`ncommit $env:GITHUB_SHA`nJUCE $env:JUCE_COMMIT`nVST3 $env:SLD_TEST_VST3" | Out-File out\TOOLCHAIN-windows.txt

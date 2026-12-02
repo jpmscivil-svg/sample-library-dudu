@@ -1,4 +1,5 @@
 #include "WorkerMain.h"
+#include "util/Base64.h"
 #include "Ipc.h"
 #include "Preflight.h"
 #include "sd/Sha256.h"
@@ -6,6 +7,7 @@
 #include "util/Platform.h"
 #include "fs/SafeWriter.h"
 #include <cerrno>
+#include <cmath>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -493,6 +495,67 @@ void opIdentify (std::int64_t id, const mj::Value& req)
 #endif
     sendResult (id, r);
 }
+
+// L0b WP5 (N01 §4: audition decode only in workers; L-P4): one CHUNK per request - at most 65536 frames of the first two
+// channels, float32 interleaved, base64. The host streams by asking for consecutive chunks, so no file is ever decoded
+// whole (audition of long files streams). Non-finite samples are played as silence and out-of-range ones are clamped
+// (never sent to a speaker), and how many were changed is reported. The result echoes the request and the file's
+// identity, size and LastWrite so the host can refuse audio from a file that is no longer the indexed one.
+void opAuditionDecode (std::int64_t id, const mj::Value& req)
+{
+    if (req.get ("start").type != mj::Type::Int || req.get ("frames").type != mj::Type::Int) { sendError (id, "bad_request"); return; }
+    const auto start = req.get ("start").i, want = req.get ("frames").i;
+    if (start < 0 || want < 1 || want > 65536) { sendError (id, "bad_request"); return; }
+    SourceFile f;
+    if (! f.open (req)) { sendError (id, f.error); return; }
+    const auto before = f.meta();
+    if (! before.ok) { sendError (id, "stat_failed"); return; }
+    auto a = admit (f, before.size);
+    if (! a.reader) { sendError (id, "not_playable:" + a.status); return; }
+    auto& rd = *a.reader;
+    const int nch = (int) std::min<unsigned int> (2u, rd.numChannels);
+    const juce::int64 total = rd.lengthInSamples;
+    const int n = (int) std::max<juce::int64> (0, std::min<juce::int64> (want, total - start));
+    std::string pcm;
+    std::int64_t sanitized = 0;
+    if (n > 0)
+    {
+        juce::AudioBuffer<float> buf (nch, n);
+        if (! rd.read (&buf, 0, n, start, true, nch > 1)) { sendError (id, "truncated"); return; }
+        pcm.resize ((size_t) n * (size_t) nch * 4);
+        auto* out = reinterpret_cast<unsigned char*> (pcm.data());
+        for (int i = 0; i < n; ++i)
+            for (int c = 0; c < nch; ++c)
+            {
+                float v = buf.getSample (c, i);
+                if (! std::isfinite (v)) { v = 0.0f; ++sanitized; }
+                else if (v > 1.0f || v < -1.0f) { v = v > 0 ? 1.0f : -1.0f; ++sanitized; }
+                std::uint32_t u; std::memcpy (&u, &v, 4);
+                for (int b = 0; b < 4; ++b) *out++ = (unsigned char) (u >> (8 * b));
+            }
+    }
+    const auto after = f.meta();
+    mj::Value r = mj::Value::object();
+    r.set ("rate", mj::Value::real (rd.sampleRate));
+    r.set ("channels", mj::Value::integer (nch));
+    r.set ("source_channels", mj::Value::integer ((std::int64_t) rd.numChannels));
+    r.set ("total_frames", mj::Value::integer ((std::int64_t) total));
+    r.set ("start", mj::Value::integer (start));
+    r.set ("frames", mj::Value::integer (n));
+    r.set ("pcm", mj::Value::string (b64::encode (pcm.data(), pcm.size())));
+    r.set ("sanitized", mj::Value::integer (sanitized));
+    r.set ("stable", mj::Value::boolean (sameMeta (before, after)));
+    r.set ("rel", req.get ("rel"));
+    r.set ("root_id", req.get ("root_id"));
+    mj::Value fs = metaJson (before);
+#ifdef _WIN32
+    fs.set ("mtime_ns", mj::Value::integer ((before.mtime - 116444736000000000LL) * 100));
+#else
+    fs.set ("mtime_ns", mj::Value::integer (before.mtime));
+#endif
+    r.set ("fs", fs);
+    sendResult (id, r);
+}
 #endif
 
 void opSelfcheck (std::int64_t id)
@@ -633,6 +696,7 @@ int loop()
         else if (op == "fingerprint" && gRole == "scan") opFingerprint (id, req);
         else if (op == "facts" && gRole == "scan") opFacts (id, req);
         else if (op == "identify" && gRole == "scan") opIdentify (id, req);
+        else if (op == "audition_decode" && gRole == "audition") opAuditionDecode (id, req);
 #endif
         else if (op == "shutdown") return 0;
 #ifdef SLD_WORKER_TEST_OPS

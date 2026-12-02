@@ -2,7 +2,9 @@
 #include "sd/Sha256.h"
 #include <algorithm>
 #include "util/Platform.h"
+#include "scan/WorkerIdentifier.h"
 #include <ctime>
+#include <map>
 #include <filesystem>
 
 namespace sld::app
@@ -183,6 +185,10 @@ bool AppModel::open (const std::string& dataDir, const std::string& exePath, std
                           { (std::int64_t) root.identity.volume, (std::int64_t) root.identity.idHigh, (std::int64_t) root.identity.idLow, root.id });
     lastCheckpoint_ = ud_.db().checkpoint();
     pool_ = std::make_unique<worker::WorkerPool> (exe_, writer_.get(), "data");
+    if (auto r = discover_.open (reg_, "data", "index.sqlite"); ! r.ok) { error = "index (read connection): " + r.message; return false; }
+    discover_.exec ("PRAGMA query_only = 1");
+    cache_ = std::make_unique<audition::Cache>();
+    auditioner_ = std::make_unique<audition::Auditioner> (*pool_, *cache_);
     return true;
 }
 
@@ -306,8 +312,9 @@ std::string AppModel::backup (std::string& error)
 std::string AppModel::workerStatus()
 {
     std::string err;
-    auto* w = pool_->get ("scan", err);
-    if (! w) return "worker unavailable: " + err;
+    auto lease = pool_->lease ("scan", err, 10000);   // a lease, so the worker can later make room for audition
+    if (! lease) return "worker unavailable: " + err;
+    auto* w = lease.get();
     mj::Value req = mj::Value::object(); req.set ("op", mj::Value::string ("selfcheck"));
     const auto r = w->call (req, 10000);
     if (r.kind != worker::CallResult::Ok) return std::string ("worker selfcheck failed: ") + worker::kindName (r.kind);
@@ -317,5 +324,116 @@ std::string AppModel::workerStatus()
     else if (il >= 0) s += ", integrity " + std::to_string (il);
     if (r.result.get ("in_job").b) s += ", job memory limit " + std::to_string (r.result.get ("job_memory_limit").i >> 20) + " MB";
     return s;
+}
+
+// ------------------------------------------------------------------------------------------------- L0b WP5 indexing
+scan::ScanReport AppModel::scanSource (const std::string& rootId, std::function<void (const scan::Progress&)> onProgress)
+{
+    scan::WorkerIdentifier id (*pool_);
+    scan::Scanner sc (idx_, reg_, id);
+    if (onProgress) sc.onProgress = std::move (onProgress);
+    { std::lock_guard<std::mutex> g (scanMu_); activeScan_ = &sc; }
+    scan::ScanOptions o;
+    auto r = sc.scanRoot (rootId, o);
+    { std::lock_guard<std::mutex> g (scanMu_); activeScan_ = nullptr; }
+    return r;
+}
+
+void AppModel::cancelScan()
+{
+    std::lock_guard<std::mutex> g (scanMu_);
+    if (activeScan_) activeScan_->cancel();
+}
+
+scan::FollowReport AppModel::applyIndexEvents()
+{
+    scan::FollowReport rep;
+    scan::applyIndexEvents (ud_, idx_, rep);
+    return rep;
+}
+
+// ------------------------------------------------------------------------------------------------- L0b WP5 Discover
+std::string AppModel::discoverWhere (const DiscoverFilter& f, std::vector<store::Value>& args) const
+{
+    std::string w = "f.state = 'present' AND f.content_hash IS NOT NULL";
+    std::string word;
+    auto addWord = [&]
+    {
+        if (word.empty()) return;
+        std::string esc; for (char c : word) { if (c == '%' || c == '_' || c == '\\') esc += '\\'; esc += c; }
+        w += " AND f.rel_path LIKE ? ESCAPE '\\'"; args.push_back ("%" + esc + "%"); word.clear();
+    };
+    for (char c : f.text) { if (c == ' ' || c == '\t') addWord(); else word += c; }
+    addWord();
+    if (! f.format.empty()) { w += " AND f.format = ?"; args.push_back (f.format); }
+    if (! f.rootId.empty()) { w += " AND f.root_id = ?"; args.push_back (f.rootId); }
+    if (f.duplicatesOnly) w += " AND f.pcm_id IN (SELECT pcm_id FROM files WHERE state = 'present' AND pcm_id IS NOT NULL GROUP BY pcm_id HAVING count(*) > 1)";
+    // measured flags only (exact facts): fixed SQL per flag, never caller text
+    static const std::map<std::string, std::string> facts {
+        { "digital_silence", "json_extract(c.json, '$.digital_silence') = 1" },
+        { "identical_channels", "json_extract(c.json, '$.identical_channels') = 1" },
+        { "inverted_copy", "json_extract(c.json, '$.inverted_copy') = 1" },
+        { "silent_channel", "json_array_length(c.json, '$.silent_channels') > 0" },
+        { "flat_top", "EXISTS (SELECT 1 FROM json_each(c.json, '$.flat_top_runs') WHERE value > 0)" },
+        { "float", "json_extract(c.json, '$.float') = 1" },
+        { "grid_below_container", "json_extract(c.json, '$.grid') LIKE '%grid in%'" } };
+    if (! f.fact.empty())
+    {
+        const auto it = facts.find (f.fact);
+        w += " AND " + (it == facts.end() ? std::string ("0") : it->second);
+    }
+    return w;
+}
+
+std::int64_t AppModel::discoverCount (const DiscoverFilter& f, std::string* error)
+{
+    std::vector<store::Value> args;
+    const auto w = discoverWhere (f, args);
+    std::vector<store::Row> rows;
+    const auto r = discover_.query ("SELECT count(*) FROM files f LEFT JOIN container_facts c ON c.content_hash = f.content_hash WHERE " + w, args, rows);
+    if (! r.ok || rows.empty()) { if (error) *error = r.message; return 0; }
+    return std::get<std::int64_t> (rows[0][0]);
+}
+
+std::vector<AppModel::DiscoverRow> AppModel::discoverPage (const DiscoverFilter& f, std::int64_t offset, int limit, std::string* error)
+{
+    std::vector<DiscoverRow> out;
+    if (offset < 0 || limit < 1 || limit > 1000) { if (error) *error = "bad_page"; return out; }
+    std::vector<store::Value> args;
+    const auto w = discoverWhere (f, args);
+    args.push_back ((std::int64_t) limit); args.push_back (offset);
+    std::vector<store::Row> rows;
+    const auto r = discover_.query ("SELECT f.id, f.root_id, f.rel_path, f.format, f.content_hash, f.pcm_id, f.size,"
+                                    " (SELECT count(*) FROM files d WHERE d.pcm_id = f.pcm_id AND d.state = 'present')"
+                                    " FROM files f LEFT JOIN container_facts c ON c.content_hash = f.content_hash WHERE " + w
+                                    + " ORDER BY f.root_id, f.rel_path LIMIT ? OFFSET ?", args, rows);
+    if (! r.ok) { if (error) *error = r.message; return out; }
+    auto str = [] (const store::Value& v) { return std::holds_alternative<std::string> (v) ? std::get<std::string> (v) : std::string(); };
+    for (auto& x : rows)
+    {
+        DiscoverRow d; d.id = std::get<std::int64_t> (x[0]); d.rootId = str (x[1]); d.rel = str (x[2]); d.format = str (x[3]);
+        d.contentHash = str (x[4]); d.pcmId = str (x[5]); d.size = std::get<std::int64_t> (x[6]);
+        d.sameAudio = d.pcmId.empty() ? 0 : std::get<std::int64_t> (x[7]) - 1;
+        out.push_back (std::move (d));
+    }
+    return out;
+}
+
+bool AppModel::auditionItem (std::int64_t fileRowId, audition::Item& it, std::string& error)
+{
+    std::vector<store::Row> rows;
+    if (auto r = discover_.query ("SELECT root_id, rel_path, content_hash, fs_volume, fs_id_hi, fs_id_lo, size, mtime_ns FROM files WHERE id = ? AND state = 'present'",
+                                  { fileRowId }, rows); ! r.ok || rows.size() != 1)
+    { error = "not_indexed"; return false; }
+    auto& x = rows[0];
+    it.rootId = std::get<std::string> (x[0]); it.rel = std::get<std::string> (x[1]);
+    it.contentHash = std::holds_alternative<std::string> (x[2]) ? std::get<std::string> (x[2]) : std::string();
+    it.fileId = { (std::uint64_t) std::get<std::int64_t> (x[3]), (std::uint64_t) std::get<std::int64_t> (x[4]), (std::uint64_t) std::get<std::int64_t> (x[5]) };
+    it.size = (std::uint64_t) std::get<std::int64_t> (x[6]); it.mtimeNs = std::get<std::int64_t> (x[7]);
+    const auto* root = reg_.find (it.rootId);
+    if (! root) { error = "root_offline"; return false; }
+    it.rootPath = root->path; it.rootIdentity = root->identity;
+    if (it.contentHash.empty()) { error = "no_content_identity"; return false; }
+    return true;
 }
 } // namespace sld::app

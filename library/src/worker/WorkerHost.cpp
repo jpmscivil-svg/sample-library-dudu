@@ -493,16 +493,29 @@ WorkerPool::Lease WorkerPool::lease (const std::string& role, std::string& error
 {
     std::unique_lock<std::mutex> g (mu_);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds (std::max (0, waitMs));
+    // L0b WP5: the audition role has priority (L-P4): while an audition lease waits, other roles do not take a worker,
+    // and at the cap an IDLE lease-made worker of another role is retired to make room. The total cap never grows.
+    const bool priority = role == "audition";
+    struct Waiting { int& n; bool on; Waiting (int& c, bool p) : n (c), on (p) { if (on) ++n; } ~Waiting() { if (on) --n; } } waiting (priorityWaiting_, priority);
     for (;;)
     {
         reapLocked();
-        for (auto& s : workers_)
-            if (s.w->role() == role && ! s.leased && ! s.w->busy() && s.w->alive())
-            {
-                s.leased = true;
-                Lease l; l.pool_ = this; l.w_ = s.w.get(); l.serial_ = s.serial; return l;
-            }
-        if ((int) workers_.size() < max_)
+        const bool yield = ! priority && priorityWaiting_ > 0;
+        if (! yield)
+            for (auto& s : workers_)
+                if (s.w->role() == role && ! s.leased && ! s.w->busy() && s.w->alive())
+                {
+                    s.leased = true;
+                    Lease l; l.pool_ = this; l.w_ = s.w.get(); l.serial_ = s.serial; return l;
+                }
+        if (! yield && (int) workers_.size() >= max_)
+            for (auto it = workers_.begin(); it != workers_.end(); ++it)
+                if (it->viaLease && ! it->leased && it->w->role() != role && ! it->w->busy())
+                {
+                    it->w->kill(); it->w.reset(); cleanup (*it); workers_.erase (it);
+                    break;
+                }
+        if (! yield && (int) workers_.size() < max_)
         {
             Slot slot;
             std::string scratchAbs;
@@ -515,11 +528,16 @@ WorkerPool::Lease WorkerPool::lease (const std::string& role, std::string& error
             }
             slot.w = Worker::spawn (exe_, role, lim_, scratchAbs, error);
             if (! slot.w) { cleanup (slot); return {}; }
-            slot.serial = ++serials_; slot.leased = true;
+            slot.serial = ++serials_; slot.leased = true; slot.viaLease = true;
             workers_.push_back (std::move (slot));
             Lease l; l.pool_ = this; l.w_ = workers_.back().w.get(); l.serial_ = workers_.back().serial; return l;
         }
-        if (waitMs <= 0 || cv_.wait_until (g, deadline) == std::cv_status::timeout) { error = "worker_cap_reached"; return {}; }
+        if (waitMs <= 0 || cv_.wait_until (g, deadline) == std::cv_status::timeout)
+        {
+            error = "worker_cap_reached";
+            if (priority) cv_.notify_all();          // yielding roles re-check once this priority waiter is gone
+            return {};
+        }
     }
 }
 

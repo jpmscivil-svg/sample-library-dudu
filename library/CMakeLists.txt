@@ -41,6 +41,7 @@ add_library(sld_safety STATIC
   src/scan/Scanner.cpp
   src/scan/WorkerIdentifier.cpp
   src/scan/Follow.cpp
+  src/audition/Audition.cpp
   src/store/Db.cpp
   src/store/Stores.cpp
   src/util/MiniJson.cpp
@@ -85,15 +86,20 @@ if(SLD_WITH_JUCE)
   target_link_libraries(sld_core INTERFACE juce::juce_audio_formats juce::juce_audio_basics juce::juce_core)
 
   # The product exe. Workers are this exe with --worker <role>; the JUCE build adds the "fingerprint" op (PcmId).
-  juce_add_gui_app(SampleLibraryDudu PRODUCT_NAME "SampleLibraryDudu" COMPANY_NAME "Dudu" VERSION 0.0.1)
+  juce_add_gui_app(SampleLibraryDudu PRODUCT_NAME "SampleLibraryDudu" COMPANY_NAME "Dudu" VERSION 0.0.2)
   target_sources(SampleLibraryDudu PRIVATE app/Main.cpp src/worker/WorkerMain.cpp)
   target_include_directories(SampleLibraryDudu PRIVATE app)
   target_compile_definitions(SampleLibraryDudu PRIVATE SLD_WORKER_JUCE=1 JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0 JUCE_APPLICATION_NAME_STRING="Sample Library Dudu"
-    JUCE_APPLICATION_VERSION_STRING="0.0.1")
-  target_link_libraries(SampleLibraryDudu PRIVATE sld_safety sld_core juce::juce_gui_basics juce::juce_graphics juce::juce_events
+    JUCE_APPLICATION_VERSION_STRING="0.0.2")
+  target_link_libraries(SampleLibraryDudu PRIVATE sld_safety sld_core juce::juce_gui_basics juce::juce_graphics juce::juce_events juce::juce_audio_devices
     juce::juce_recommended_config_flags)
   if(WIN32)
     target_link_libraries(SampleLibraryDudu PRIVATE shell32)
+  endif()
+  if(UNIX AND NOT APPLE)
+    # Linux is CI-only (the product targets Windows): no audio backend, so no ALSA/JACK build dependency. The shell
+    # reports "no audio device"; audition decode and the player are tested without a device.
+    target_compile_definitions(SampleLibraryDudu PRIVATE JUCE_ALSA=0 JUCE_JACK=0)
   endif()
   # C-4: no network code in the product exe. JUCE compiles each module as one translation unit, so unreferenced code
   # (juce_core's sockets / WinINet URL streams) is only dropped with function-level linking + dead-code removal.
@@ -107,7 +113,7 @@ if(SLD_WITH_JUCE)
 
   # JUCE-side tests: assets, validator, exports, T-ASSET-1; interop T-L04a/b with the pinned VST3 binary (Windows).
   juce_add_console_app(sld_juce_tests PRODUCT_NAME "sld_juce_tests")
-  target_sources(sld_juce_tests PRIVATE tests/TMain.cpp tests/juce/JuceUtil.cpp tests/juce/test_export.cpp tests/juce/test_interop.cpp tests/juce/test_scan_worker.cpp tests/juce/test_scan_facts.cpp tests/juce/test_scan_corpus.cpp tests/Corpus.cpp
+  target_sources(sld_juce_tests PRIVATE tests/TMain.cpp tests/juce/JuceUtil.cpp tests/juce/test_export.cpp tests/juce/test_interop.cpp tests/juce/test_scan_worker.cpp tests/juce/test_scan_facts.cpp tests/juce/test_scan_corpus.cpp tests/juce/test_audition.cpp tests/Corpus.cpp
     tests/juce/test_facts_worker.cpp src/kit/Export.cpp)
   target_include_directories(sld_juce_tests PRIVATE tests tests/juce)
   add_dependencies(sld_juce_tests SampleLibraryDudu)
