@@ -80,17 +80,26 @@ std::string fileSha (const fsys::path& p)
 struct Snap
 {
     std::map<std::string, OwnView> own; std::map<std::string, IndexView> idx; std::map<std::string, std::string> content;   // rel -> digest
+    std::map<std::string, long long> iter;                                                                                // std::filesystem view
 };
 Snap snap (const fsys::path& root)
 {
+    // ORDER MATTERS (observer effect): the parent-index views are read first, before any handle is opened on the
+    // objects, because opening a handle can make NTFS refresh the lazily updated duplicated information in the parent
+    // index. The own view (handles) is read last.
     Snap s;
     std::vector<fsys::path> all { root };
     std::error_code ec;
-    for (auto it = fsys::recursive_directory_iterator (root, ec); ! ec && it != fsys::recursive_directory_iterator(); it.increment (ec)) all.push_back (it->path());
+    for (auto it = fsys::recursive_directory_iterator (root, ec); ! ec && it != fsys::recursive_directory_iterator(); it.increment (ec))
+    {
+        all.push_back (it->path());
+        s.iter[s8 (fsys::relative (it->path(), root))] = (long long) it->last_write_time (ec).time_since_epoch().count();   // exactly what N11.R017b compares
+    }
+    for (auto& p : all) s.idx[p == root ? std::string (".") : s8 (fsys::relative (p, root))] = indexView (p);
     for (auto& p : all)
     {
         const auto rel = p == root ? std::string (".") : s8 (fsys::relative (p, root));
-        s.own[rel] = ownView (p); s.idx[rel] = indexView (p);
+        s.own[rel] = ownView (p);
         const bool dir = fsys::is_directory (p, ec);
         s.content[rel] = std::string (dir ? "dir" : "file:" + std::to_string (fsys::file_size (p, ec)) + ":" + fileSha (p)) + " streams=" + streams (p);
     }
@@ -173,11 +182,32 @@ TEST (N19, B_R017bControlledWindowsTraceWithChangeJournal)
     sldt::skip ("Windows/NTFS only (N19 §6 B)");
 #else
     const int runs = 20;
-    int modified = 0, indexOnly = 0, unchanged = 0, journalRuns = 0;
-    std::string firstIndexOnly, firstModified;
+    int modified = 0, indexOnly = 0, indexOnlyStale = 0, unchanged = 0, journalRuns = 0, controlIndexOnly = 0, controlModified = 0;
+    std::string firstIndexOnly, firstModified, firstControl;
+    auto classify = [&] (const Snap& before, const Snap& after, const std::vector<Rec>& touched, bool& mod, bool& idxOnly, bool& staleRefresh, std::string& detail)
+    {
+        mod = before.content != after.content || before.own.size() != after.own.size() || ! touched.empty();
+        bool idxChanged = false; staleRefresh = true;
+        for (auto& [rel, v] : before.own)
+        {
+            const auto a = after.own.count (rel) ? after.own.at (rel) : OwnView {};
+            if (! a.ok || a.id != v.id || a.create != v.create || a.write != v.write || a.change != v.change || a.attrs != v.attrs) { mod = true; detail += "own~" + rel + " "; }
+            const auto bi = before.idx.at (rel); const auto ai = after.idx.count (rel) ? after.idx.at (rel) : IndexView {};
+            const bool iterDiff = before.iter.count (rel) && after.iter.count (rel) && before.iter.at (rel) != after.iter.at (rel);
+            if (bi.write != ai.write || iterDiff)
+            {
+                idxChanged = true;
+                // the refreshed index value is the timestamp the object's own record ALREADY had before the operations
+                if (ai.write != v.write) staleRefresh = false;
+                detail += "index~" + rel + " (index " + std::to_string (bi.write) + " -> " + std::to_string (ai.write) + "; own record before " + std::to_string (v.write) + ", after " + std::to_string (a.write) + ") ";
+            }
+        }
+        for (auto& r : touched) detail += "usn[" + r.name + ":" + reasons (r.reason) + "] ";
+        idxOnly = ! mod && idxChanged;
+    };
     for (int run = 0; run < runs; ++run)
     {
-        for (int order = 0; order < 2; ++order)
+        for (int mode = 0; mode < 3; ++mode)          // 0: export registered after the return; 1: before; 2: CONTROL (no app operation)
         {
             const auto base = fsys::path (sldt::tempDir ("n19-b"));
             fsys::create_directories (base / "Data"); fsys::create_directories (base / "Samples" / "Kicks"); fsys::create_directories (base / "Exports");
@@ -187,25 +217,34 @@ TEST (N19, B_R017bControlledWindowsTraceWithChangeJournal)
             CHECK (reg.add ("src", s8 (base / "Samples"), fs::RootKind::Source).ok);
             const auto saved = reg.find ("src")->identity;
             reg.remove ("src");
-            if (order == 1) CHECK (reg.add ("exp", s8 (base / "Exports"), fs::RootKind::Export).ok);
+            if (mode == 1) CHECK (reg.add ("exp", s8 (base / "Exports"), fs::RootKind::Export).ok);
             reg.addOffline ("src", s8 (base / "Samples"), fs::RootKind::Source, saved);
             fsys::rename (base / "Samples", base / "Exports" / "returned");
-            if (order == 0 && ! reg.add ("exp", s8 (base / "Exports"), fs::RootKind::Export).ok) continue;
-            fs::SafeWriter w (reg);
             const auto prot = base / "Exports" / "returned";
-            const auto before = snap (prot);
-            std::set<std::string> ids; for (auto& [rel, v] : before.own) if (v.ok) ids.insert (v.id);
             Journal j = openJournal (base);
             const USN start = j.ok ? nextUsn (j) : 0;
+            const auto before = snap (prot);                       // N11.R017b takes its baseline here (after the rename)
+            std::set<std::string> ids; for (auto& [rel, v] : before.own) if (v.ok) ids.insert (v.id);
             std::string trace;
-            auto op = [&] (const char* name, const fs::Status& s) { trace += std::string (name) + "=" + (s.ok ? "ok" : s.error) + " "; };
-            op ("createNew", w.createNew ("exp", "returned/probe.bin", { 1, 2, 3 }).status);
-            op ("createNew_deep", w.createNew ("exp", "returned/new/deeper/probe.bin", { 1, 2, 3 }).status);
-            op ("makePrivateDir", w.makePrivateDir ("exp", "returned/.sld-staging-x").status);
-            { auto lk = w.lockDirectory ("exp", "returned/Kicks"); op ("lockDirectory", lk->status); }
-            auto st = w.makePrivateDir ("exp", ".stage");
-            if (st.status.ok) { op ("publishOwned", w.publishOwned ("exp", ".stage", "returned/published", st.identity)); w.removeOwnedTree ("exp", ".stage", st.identity, st.token); }
-            op ("createNew_elsewhere", w.createNew ("exp", "elsewhere/ok.bin", { 1 }).status);
+            if (mode == 2)
+            {   // control: no SafeWriter at all - only a reader opens and closes an attributes handle on Kicks
+                HANDLE h = CreateFileW ((prot / "Kicks").wstring().c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+                if (h != INVALID_HANDLE_VALUE) CloseHandle (h);
+                trace = "control: one FILE_READ_ATTRIBUTES open/close of Kicks";
+            }
+            else
+            {
+                if (mode == 0 && ! reg.add ("exp", s8 (base / "Exports"), fs::RootKind::Export).ok) { if (j.ok) CloseHandle (j.vol); continue; }
+                fs::SafeWriter w (reg);
+                auto op = [&] (const char* name, const fs::Status& st) { trace += std::string (name) + "=" + (st.ok ? "ok" : st.error) + " "; };
+                op ("createNew", w.createNew ("exp", "returned/probe.bin", { 1, 2, 3 }).status);
+                op ("createNew_deep", w.createNew ("exp", "returned/new/deeper/probe.bin", { 1, 2, 3 }).status);
+                op ("makePrivateDir", w.makePrivateDir ("exp", "returned/.sld-staging-x").status);
+                { auto lk = w.lockDirectory ("exp", "returned/Kicks"); op ("lockDirectory", lk->status); }
+                auto st = w.makePrivateDir ("exp", ".stage");
+                if (st.status.ok) { op ("publishOwned", w.publishOwned ("exp", ".stage", "returned/published", st.identity)); w.removeOwnedTree ("exp", ".stage", st.identity, st.token); }
+                op ("createNew_elsewhere", w.createNew ("exp", "elsewhere/ok.bin", { 1 }).status);
+            }
             const auto after = snap (prot);
             std::vector<Rec> touched;
             if (j.ok)
@@ -214,37 +253,24 @@ TEST (N19, B_R017bControlledWindowsTraceWithChangeJournal)
                 for (auto& r : readSince (j, start)) if (ids.count (r.id) || ids.count (r.parent)) touched.push_back (r);
                 CloseHandle (j.vol);
             }
-            // classification
-            bool contentChanged = before.content != after.content || before.own.size() != after.own.size();
-            bool ownChanged = false, idxChanged = false; std::string detail;
-            for (auto& [rel, v] : before.own)
-            {
-                const auto& a = after.own.count (rel) ? after.own.at (rel) : OwnView {};
-                if (! a.ok || a.id != v.id || a.create != v.create || a.write != v.write || a.change != v.change || a.attrs != v.attrs) { ownChanged = true; detail += "own~" + rel + " "; }
-                const auto& bi = before.idx.at (rel); const auto& ai = after.idx.count (rel) ? after.idx.at (rel) : IndexView {};
-                if (bi.ok != ai.ok || bi.write != ai.write || bi.create != ai.create || bi.attrs != ai.attrs)
-                {
-                    idxChanged = true;
-                    detail += "index~" + rel + " (index write " + std::to_string (bi.write) + "->" + std::to_string (ai.write) + ", own write " + std::to_string (v.write) + ") ";
-                }
-            }
-            for (auto& r : touched) detail += "usn[" + r.name + ":" + reasons (r.reason) + "] ";
-            const bool mod = contentChanged || ownChanged || ! touched.empty();
+            bool mod = false, idxOnly = false, stale = false; std::string detail;
+            classify (before, after, touched, mod, idxOnly, stale, detail);
+            if (mode == 2) { controlModified += mod; controlIndexOnly += idxOnly; if (idxOnly && firstControl.empty()) firstControl = detail; continue; }
             if (mod) { ++modified; if (firstModified.empty()) firstModified = trace + "| " + detail; }
-            else if (idxChanged) { ++indexOnly; if (firstIndexOnly.empty()) firstIndexOnly = trace + "| " + detail; }
+            else if (idxOnly) { ++indexOnly; indexOnlyStale += stale; if (firstIndexOnly.empty()) firstIndexOnly = trace + "| " + detail; }
             else ++unchanged;
-            if (run == 0 && order == 0)
-            {
-                sldt::note ("journal", j.ok ? "open" : j.error);
-                sldt::note ("trace_run0", trace);
-            }
+            if (run == 0 && mode == 0) { sldt::note ("journal", j.ok ? "open" : j.error); sldt::note ("trace_run0", trace); }
         }
     }
-    sldt::note ("runs", std::to_string (runs * 2));
-    sldt::note ("journal_runs", std::to_string (journalRuns));
-    sldt::note ("classified", "modified=" + std::to_string (modified) + " index_view_only=" + std::to_string (indexOnly) + " unchanged=" + std::to_string (unchanged));
+    sldt::note ("app_runs", std::to_string (runs * 2) + ", journal read in " + std::to_string (journalRuns) + " runs (incl. control)");
+    sldt::note ("app_classified", "modified=" + std::to_string (modified) + " index_view_only=" + std::to_string (indexOnly) + " (refreshed to the pre-existing own value: "
+                + std::to_string (indexOnlyStale) + ") unchanged=" + std::to_string (unchanged));
+    sldt::note ("control_no_app", "modified=" + std::to_string (controlModified) + " index_view_only=" + std::to_string (controlIndexOnly) + " of " + std::to_string (runs));
     if (! firstIndexOnly.empty()) sldt::note ("first_index_view_only", firstIndexOnly);
+    if (! firstControl.empty()) sldt::note ("first_control_index_view_only", firstControl);
     if (! firstModified.empty()) sldt::note ("first_modified", firstModified);
     CHECK_EQ (modified, 0);
+    CHECK_EQ (indexOnlyStale, indexOnly);                    // every index-only difference is a refresh to the true, older value
+    CHECK_EQ (controlModified, 0);
 #endif
 }

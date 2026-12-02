@@ -110,20 +110,22 @@ TEST (Stores, RestoreRejectsTamperedBackup)
 
 TEST (Stores, MigrationsAreTransactionalAndOrdered)
 {
+    // independent of how many built-in migrations exist: the test's own steps follow the last built-in version
     Env e ("st-migrate");
-    std::vector<Migration> extra { { 4, "ALTER TABLE item_user ADD COLUMN colour TEXT; UPDATE item_user SET colour = 'red';" },
-                                   { 5, "CREATE TABLE ok_part (x INTEGER); THIS IS NOT SQL;" } };
+    const int B = userDataMigrations().back().toVersion;
+    std::vector<Migration> extra { { B + 1, "ALTER TABLE item_user ADD COLUMN colour TEXT; UPDATE item_user SET colour = 'red';" },
+                                   { B + 2, "CREATE TABLE ok_part (x INTEGER); THIS IS NOT SQL;" } };
     {
         UserData u; CHECK (u.open (e.reg, "data").ok); populate (u);
     }
     UserData u; const auto r = u.open (e.reg, "data", "userdata.sqlite", &extra);
     CHECK (! r.ok);
-    CHECK_EQ (u.version(), 4);                                                                   // built-in v1..3, extra v4 applied, v5 rolled back
-    CHECK_EQ (schemaVersion (u.db()), 4);
+    CHECK_EQ (u.version(), B + 1);                                                               // built-ins and B+1 applied, B+2 rolled back
+    CHECK_EQ (schemaVersion (u.db()), B + 1);
     CHECK_EQ (u.db().scalarInt ("SELECT count(*) FROM sqlite_master WHERE name='ok_part'").value_or (-1), (std::int64_t) 0);
     CHECK_EQ (u.db().scalarInt ("SELECT count(*) FROM item_user WHERE colour='red'").value_or (-1), (std::int64_t) 2);
-    std::vector<Migration> gap { { 7, "SELECT 1" } };
-    int v = 0; CHECK (! migrate (u.db(), gap, v).ok); CHECK_EQ (v, 4);
+    std::vector<Migration> gap { { B + 4, "SELECT 1" } };
+    int v = 0; CHECK (! migrate (u.db(), gap, v).ok); CHECK_EQ (v, B + 1);
 }
 
 TEST (Stores, DiskFullRollsBackAndKeepsData)

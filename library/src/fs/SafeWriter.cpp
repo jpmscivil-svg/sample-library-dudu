@@ -1,5 +1,6 @@
 #include "SafeWriter.h"
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include "sd/Sha256.h"
 #include <algorithm>
@@ -27,6 +28,7 @@
  #include <sys/stat.h>
  #include <unistd.h>
  #include <dirent.h>
+#include <sys/statfs.h>
  #if defined(__linux__)
   #include <sys/syscall.h>
  #endif
@@ -86,6 +88,8 @@ static bool looksLike83Alias (const std::string& n)
     while (i < n.size() && std::isdigit ((unsigned char) n[i])) { ++i; digit = true; }
     return digit && (i == n.size() || n[i] == '.');
 }
+
+std::function<std::string (const std::string&)> testVolumeName;
 
 bool validUtf8 (const std::string& s)
 {
@@ -273,9 +277,46 @@ std::vector<FileIdentity> ancestorIdentities (const std::string& path)
 }
 } // namespace
 
+Status checkWritableVolume (const std::string& path)
+{
+    Handle h = openRootDir (path);
+    if (! h.valid()) return Status::fail ("open_failed", path);
+    wchar_t fsName[MAX_PATH + 1] {}; DWORD flags = 0;
+    if (! GetVolumeInformationByHandleW (h.h, nullptr, 0, nullptr, nullptr, &flags, fsName, MAX_PATH + 1)) return Status::fail ("volume_unknown", path);
+    std::string name = narrowW (fsName);
+    if (testVolumeName) name = testVolumeName (path);
+    if (name != "NTFS") return Status::fail ("unsupported_filesystem", name + " (writable roots need NTFS): " + path);
+    if (! (flags & FILE_NAMED_STREAMS) || ! (flags & FILE_PERSISTENT_ACLS) || ! (flags & FILE_SUPPORTS_OPEN_BY_FILE_ID))
+        return Status::fail ("unsupported_volume_features", "flags " + std::to_string (flags) + ": " + path);
+    FILE_ID_INFO fid {};
+    if (! GetFileInformationByHandleEx (h.h, FileIdInfo, &fid, sizeof fid)) return Status::fail ("no_stable_file_ids", path);
+    FILE_REMOTE_PROTOCOL_INFO rp {};
+    if (GetFileInformationByHandleEx (h.h, FileRemoteProtocolInfo, &rp, sizeof rp)) return Status::fail ("network_volume_unsupported", path);
+    // the folder and its ancestors: no cloud placeholders, offline storage or reparse points (OneDrive / Files On-Demand)
+    wchar_t buf[32768];
+    const DWORD n = GetFinalPathNameByHandleW (h.h, buf, 32768, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (n == 0 || n >= 32768) return Status::fail ("path_unresolved", path);
+    std::filesystem::path p (std::wstring (buf, n));
+    for (auto cur = p; ; cur = cur.parent_path())
+    {
+        const DWORD a = GetFileAttributesW (cur.wstring().c_str());
+        if (a != INVALID_FILE_ATTRIBUTES && (a & (0x00400000 /*RECALL_ON_DATA_ACCESS*/ | 0x00040000 /*RECALL_ON_OPEN*/ | FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_REPARSE_POINT)))
+            return Status::fail ("cloud_or_placeholder_folder_unsupported", narrowW (cur.wstring()));
+        if (cur == cur.parent_path() || cur.parent_path() == cur.root_path()) break;
+    }
+    for (const wchar_t* var : { L"OneDrive", L"OneDriveConsumer", L"OneDriveCommercial" })
+    {
+        wchar_t od[32768]; const DWORD k = GetEnvironmentVariableW (var, od, 32768);
+        if (k > 0 && k < 32768 && insideByIdentity (path, narrowW (std::wstring (od, k)))) return Status::fail ("cloud_sync_folder_unsupported", path);
+    }
+    Status ok = Status::good(); ok.detail = name; return ok;
+}
+
 Status RootRegistry::add (const std::string& id, const std::string& path, RootKind kind)
 {
     if (find (id)) return Status::fail ("duplicate_id", id);
+    if (isWritable (kind) && kind != RootKind::Data)
+        if (auto v = checkWritableVolume (path); ! v.ok) return v;
     Handle h = openRootDir (path);
     if (! h.valid()) return Status::fail ("open_failed", path);
     DWORD attrs = 0; FileIdentity ident;
@@ -463,6 +504,20 @@ bool containedWin (HANDLE dir, const FileIdentity& rootId)
     return std::find (chain.begin(), chain.end(), rootId) != chain.end();
 }
 
+// N19 §6 D: true if the object carries any named data stream, or if that cannot be determined (then it is kept)
+bool hasNamedStreams (HANDLE h)
+{
+    std::vector<std::uint8_t> buf (64 * 1024);
+    if (! GetFileInformationByHandleEx (h, FileStreamInfo, buf.data(), (DWORD) buf.size())) return GetLastError() != ERROR_HANDLE_EOF;   // EOF: no streams (a folder)
+    for (auto* e = reinterpret_cast<FILE_STREAM_INFO*> (buf.data());; e = reinterpret_cast<FILE_STREAM_INFO*> (reinterpret_cast<std::uint8_t*> (e) + e->NextEntryOffset))
+    {
+        const std::wstring n (e->StreamName, e->StreamNameLength / sizeof (wchar_t));
+        if (n != L"::$DATA") return true;
+        if (e->NextEntryOffset == 0) break;
+    }
+    return false;
+}
+
 bool deleteByHandle (HANDLE file)
 {
     FILE_DISPOSITION_INFO di { TRUE };
@@ -615,6 +670,7 @@ bool walkOwnedWin (OwnedWalk& w, HANDLE dir, const std::string& key, const std::
         if (it->second.id != id || it->second.dir != isDir || (it->second.born == 0 || it->second.born != bornOf (h.h)))
         { keepForeign (w, rel, "identity differs from the ownership record"); clean = false; continue; }
         if (! isDir && links != 1) { keepForeign (w, rel, "multiple links"); clean = false; continue; }
+        if (hasNamedStreams (h.h)) { keepForeign (w, rel, "named data stream (not written by this app; not discarded)"); clean = false; continue; }   // N19 §6 D
         if (isDir && ! walkOwnedWin (w, h.h, k + "/", rel + "/", depth + 1)) { clean = false; continue; }
         if (w.remove && ! deleteByHandle (h.h)) { keepForeign (w, rel, "delete failed"); clean = false; }
     }
@@ -1122,9 +1178,28 @@ bool renameNoReplace (int dirfd, const char* from, const char* to)
 }
 } // namespace
 
+Status checkWritableVolume (const std::string& path)
+{
+    struct statfs f {};
+    if (::statfs (path.c_str(), &f) != 0) return Status::fail ("open_failed", path);
+    std::string name;
+    switch ((unsigned long) f.f_type)
+    {
+        case 0x4d44UL: name = "vfat"; break;          case 0x2011BAB0UL: name = "exfat"; break;
+        case 0x6969UL: name = "nfs"; break;           case 0x517BUL: name = "smb"; break;
+        case 0xFF534D42UL: name = "cifs"; break;      case 0xFE534D42UL: name = "smb2"; break;
+        case 0x65735546UL: name = "fuse"; break;      default: name = "local"; break;
+    }
+    if (testVolumeName) name = testVolumeName (path);
+    if (name != "local") return Status::fail ("unsupported_filesystem", name + " (writable roots need a local journaling file system): " + path);
+    Status ok = Status::good(); ok.detail = name; return ok;
+}
+
 Status RootRegistry::add (const std::string& id, const std::string& path, RootKind kind)
 {
     if (find (id)) return Status::fail ("duplicate_id", id);
+    if (isWritable (kind) && kind != RootKind::Data)
+        if (auto v = checkWritableVolume (path); ! v.ok) return v;
     struct stat lst {};
     if (::lstat (path.c_str(), &lst) != 0) return Status::fail ("open_failed", path);
     if (S_ISLNK (lst.st_mode)) return Status::fail ("reparse_point", path);

@@ -1,0 +1,368 @@
+// N19 §6 D (filesystem limits) - unsupported writable roots are refused BEFORE anything is created in them; named data
+// streams are never discarded; creation-time tunnelling never makes a new file look like the old one.
+#include "ScanFixtures.h"
+#include "AppModel.h"
+#include <atomic>
+#include <cstdlib>
+#include <fstream>
+#include <chrono>
+#include <functional>
+#include <map>
+#include <thread>
+#include <set>
+
+using namespace scanfx;
+namespace
+{
+const std::string kExe = SLD_TEST_WORKER_EXE;
+std::set<std::string> listing (const fsys::path& p)
+{
+    std::set<std::string> s; std::error_code ec;
+    for (auto it = fsys::recursive_directory_iterator (p, ec); ! ec && it != fsys::recursive_directory_iterator(); it.increment (ec)) s.insert (s8 (fsys::relative (it->path(), p)));
+    return s;
+}
+struct VolumeAs { explicit VolumeAs (std::string n) { fs::testVolumeName = [n] (const std::string&) { return n; }; } ~VolumeAs() { fs::testVolumeName = nullptr; } };
+#ifdef _WIN32
+const char* kFat = "FAT32"; const char* kExFat = "exFAT";
+#else
+const char* kFat = "vfat"; const char* kExFat = "exfat";
+#endif
+} // namespace
+
+TEST (N19, D_UnsupportedWritableRootsAreRefusedBeforeAnythingIsCreated)
+{
+    const auto base = fsys::path (sldt::tempDir ("n19-d"));
+    fsys::create_directories (base / "Lib"); fsys::create_directories (base / "Out"); fsys::create_directories (base / "Assets");
+    // 1. a data folder on an unsupported volume: refused, and the folder is not even created
+    {
+        VolumeAs v (kFat);
+        app::AppModel m; std::string err;
+        CHECK (! m.open (s8 (base / "Data"), kExe, err));
+        sldt::note ("data_on_fat", err);
+        CHECK (err.find ("unsupported_filesystem") != std::string::npos);
+        CHECK (! fsys::exists (base / "Data"));
+    }
+    // an existing, empty data folder on an unsupported volume: refused, nothing created inside
+    {
+        fsys::create_directories (base / "Data2");
+        VolumeAs v (kExFat);
+        app::AppModel m; std::string err;
+        CHECK (! m.open (s8 (base / "Data2"), kExe, err));
+        CHECK (listing (base / "Data2").empty());
+    }
+    // 2. export and assets roots on unsupported volumes: refused at registration, folders untouched, nothing recorded
+    app::AppModel m; std::string err;
+    CHECK (m.open (s8 (base / "Data"), kExe, err));
+    const auto outBefore = listing (base / "Out"), assetsBefore = listing (base / "Assets");
+    {
+        VolumeAs v (kExFat);
+        const auto e = m.addExport (s8 (base / "Out")); sldt::note ("export_on_exfat", e.error + " " + e.detail); CHECK (! e.ok); CHECK_EQ (e.error, std::string ("unsupported_filesystem"));
+        const auto a = m.setAssets (s8 (base / "Assets")); CHECK (! a.ok); CHECK_EQ (a.error, std::string ("unsupported_filesystem"));
+        // a SOURCE (read-only, never written) may be on any volume: identity is weak there, and that is handled by the scanner
+        CHECK (m.addSource (s8 (base / "Lib")).ok);
+    }
+    CHECK (listing (base / "Out") == outBefore); CHECK (listing (base / "Assets") == assetsBefore);
+    int writable = 0; for (auto& r : m.roots()) writable += r.kind == "export" || r.kind == "assets";
+    CHECK_EQ (writable, 0);
+    // the same folders on a supported volume are accepted
+    CHECK (m.addExport (s8 (base / "Out")).ok);
+    CHECK (fs::checkWritableVolume (s8 (base / "Out")).ok);
+}
+
+// Real FAT32 / exFAT volumes (Windows CI mounts small VHDs and sets these variables; skipped elsewhere)
+TEST (N19, D_RealFatAndExFatVolumesAreRefusedUntouched)
+{
+    const char* fat = std::getenv ("SLD_TEST_FAT32_DIR"); const char* exfat = std::getenv ("SLD_TEST_EXFAT_DIR");
+    if (! fat || ! exfat) { sldt::skip ("no FAT32/exFAT test volumes (Windows CI provides them)"); return; }
+    const auto base = fsys::path (sldt::tempDir ("n19-d-real"));
+    for (auto [name, dir] : { std::pair<const char*, const char*> { "FAT32", fat }, { "exFAT", exfat } })
+    {
+        const fsys::path root (dir);
+        fsys::create_directories (root / "Out");
+        const auto before = listing (root);
+        const auto v = fs::checkWritableVolume (s8 (root / "Out"));
+        sldt::note (std::string ("check_") + name, v.ok ? "ok " + v.detail : v.error + " " + v.detail);
+        CHECK (! v.ok); CHECK_EQ (v.error, std::string ("unsupported_filesystem"));
+        app::AppModel m; std::string err;
+        CHECK (! m.open (s8 (root / "Data"), kExe, err));                         // data folder on it: refused, not created
+        CHECK (! fsys::exists (root / "Data"));
+        app::AppModel ok; CHECK (ok.open (s8 (base / (std::string ("Data") + name)), kExe, err));
+        const auto e = ok.addExport (s8 (root / "Out"));
+        sldt::note (std::string ("export_") + name, e.ok ? "ok" : e.error + " " + e.detail);
+        CHECK (! e.ok);
+        CHECK (listing (root) == before);
+    }
+}
+
+TEST (N19, C_FailedPublicationIsRecordedWithItsPathAndNeverAValidExport)
+{
+    const auto base = fsys::path (sldt::tempDir ("n19-c"));
+    fsys::create_directories (base / "Out" / "KitA" / "Samples");
+    std::string rootId;
+    {
+        app::AppModel m; std::string err;
+        CHECK (m.open (s8 (base / "Data"), kExe, err));
+        CHECK (m.addExport (s8 (base / "Out")).ok);
+        for (auto& r : m.roots()) if (r.kind == "export") rootId = r.id;
+        CHECK (app::AppModel::kDefaultKitExport == app::AppModel::KitExportFormat::PortableArchive);
+        CHECK (! m.publicationStatus (rootId, "KitA").invalid);
+        CHECK (m.recordFailedPublication (rootId, "KitA", "publish_rollback_failed: content_changed; NOT moved back").ok);
+        CHECK (! m.recordFailedPublication ("no-such-root", "x", "y").ok);
+    }
+    app::AppModel m; std::string err;                                                // durable across sessions
+    CHECK (m.open (s8 (base / "Data"), kExe, err));
+    const auto st = m.publicationStatus (rootId, "KitA");
+    CHECK (st.invalid); CHECK_EQ (st.absPath, s8 (base / "Out" / "KitA"));
+    CHECK (m.publicationStatus (rootId, "KitA/Samples/kick.wav").invalid);           // anything inside it too
+    CHECK (! m.publicationStatus (rootId, "KitAB").invalid);                        // a sibling with a common prefix is not
+    CHECK (fsys::exists (base / "Out" / "KitA" / "Samples"));                        // nothing removed
+    std::string json; CHECK (m.userData().exportJson (json).ok); CHECK (json.find ("invalid_publications") != std::string::npos);
+    fs::Status sample = fs::Status::fail ("publish_rollback_failed", "x - VERIFICATION FAILED and it could not be moved: Out is NOT a valid export");
+    CHECK (app::AppModel::retainedAtExportName (sample));
+    CHECK (! app::AppModel::retainedAtExportName (fs::Status::fail ("publish_rollback_failed", "moved back")));
+}
+
+#ifdef _WIN32
+// The realistic case end to end: another process holds a file of the just-published folder open (as a scanner,
+// indexer or antivirus would), verification fails and the move back is blocked. The failure is recognised, recorded
+// with the actual path, reported invalid; nothing is replaced or deleted.
+TEST (N19, C_WinForeignHandleFailureIsRecordedAndReportedInvalid)
+{
+    const auto base = fsys::path (sldt::tempDir ("n19-c-win"));
+    fsys::create_directories (base / "Out");
+    app::AppModel m; std::string err;
+    CHECK (m.open (s8 (base / "Data"), kExe, err));
+    CHECK (m.addExport (s8 (base / "Out")).ok);
+    std::string rootId; for (auto& r : m.roots()) if (r.kind == "export") rootId = r.id;
+    auto& w = m.writer();
+    int recorded = 0, attempts = 0; std::string lastDetail;
+    for (; attempts < 6 && recorded == 0; ++attempts)
+    {
+        const std::string stage = ".stage" + std::to_string (attempts), out = "Kit" + std::to_string (attempts);
+        auto d = w.makePrivateDir (rootId, stage);
+        if (! d.status.ok) { sldt::note ("stage", d.status.error); break; }
+        std::vector<std::uint8_t> blob ((size_t) 256 << 10, 7); char nm[64];
+        for (int i = 0; i < 200; ++i) { std::snprintf (nm, sizeof nm, "%s/f%03d.bin", stage.c_str(), i); w.createNew (rootId, nm, blob); }
+        const std::wstring target = (base / "Out" / out / "f199.bin").wstring();
+        std::atomic<bool> stop { false }; HANDLE foreign = INVALID_HANDLE_VALUE;
+        std::thread t ([&] { while (! stop.load()) { HANDLE x = CreateFileW (target.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+                                                     if (x != INVALID_HANDLE_VALUE) { foreign = x; return; } } });
+        fs::FileIdentity sid; w.identityOf (rootId, stage, sid);
+        const auto p = w.publishOwned (rootId, stage, out, sid);
+        stop = true; t.join();
+        if (foreign != INVALID_HANDLE_VALUE) CloseHandle (foreign);
+        lastDetail = p.ok ? "ok" : p.error + " | " + p.detail;
+        if (app::AppModel::retainedAtExportName (p))
+        {
+            CHECK (m.recordFailedPublication (rootId, out, p.error + ": " + p.detail).ok);
+            const auto st = m.publicationStatus (rootId, out);
+            CHECK (st.invalid); CHECK_EQ (st.absPath, s8 (base / "Out" / out));
+            CHECK (fsys::exists (base / "Out" / out));                             // retained, not deleted
+            ++recorded;
+        }
+    }
+    sldt::note ("attempts", std::to_string (attempts));
+    sldt::note ("last_publish", lastDetail);
+    if (recorded == 0) sldt::skip ("the foreign handle never landed inside the verification window in " + std::to_string (attempts) + " attempts");
+}
+
+TEST (N19, D_NamedDataStreamsAreNeverDiscarded)
+{
+    World w ("n19-ads");
+    fsys::create_directories (w.base / "Out");
+    CHECK (w.reg.add ("exp", s8 (w.base / "Out"), fs::RootKind::Export).ok);
+    fs::SafeWriter sw (w.reg);
+    auto d = sw.makePrivateDir ("exp", ".stage");
+    CHECK (d.status.ok);
+    CHECK (sw.createNew ("exp", ".stage/a.bin", { 1, 2, 3 }).status.ok);
+    CHECK (sw.createNew ("exp", ".stage/b.bin", { 4, 5, 6 }).status.ok);
+    // something else attaches a named stream to one of our files
+    {
+        HANDLE h = CreateFileW ((w.base / "Out" / ".stage" / "a.bin").wstring().append (L":foreign").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
+        CHECK (h != INVALID_HANDLE_VALUE);
+        DWORD n = 0; WriteFile (h, "x", 1, &n, nullptr); CloseHandle (h);
+    }
+    const auto r = sw.removeOwnedTree ("exp", ".stage", d.identity, d.token);
+    sldt::note ("remove", r.ok ? "ok" : r.error + " " + r.detail);
+    CHECK (! r.ok);
+    CHECK (fsys::exists (w.base / "Out" / ".stage" / "a.bin"));                       // kept, with its stream
+    CHECK (! fsys::exists (w.base / "Out" / ".stage" / "b.bin"));                     // ours, plain: removed
+    HANDLE h = CreateFileW ((w.base / "Out" / ".stage" / "a.bin").wstring().append (L":foreign").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK (h != INVALID_HANDLE_VALUE); if (h != INVALID_HANDLE_VALUE) CloseHandle (h);
+}
+
+TEST (N19, D_CreationTimeTunnellingNeverCarriesIdentity)
+{
+    World w ("n19-tunnel");
+    writeFile (w.base / "Src" / "hit.wav", "first content");
+    FakeIdentifier fid; scan::Scanner sc (w.idx, w.reg, fid);
+    CHECK (sc.scanRoot ("src", { 1, 16 }).completed);
+    auto stat = [&] { WIN32_FILE_ATTRIBUTE_DATA a {}; GetFileAttributesExW ((w.base / "Src" / "hit.wav").wstring().c_str(), GetFileExInfoStandard, &a); return a; };
+    const auto before = stat();
+    const auto idBefore = plat::statNoFollow (s8 (w.base / "Src" / "hit.wav"));
+    fsys::remove (w.base / "Src" / "hit.wav");
+    writeFile (w.base / "Src" / "hit.wav", "other content!");                       // same name, within the tunnelling window
+    const auto after = stat();
+    const auto idAfter = plat::statNoFollow (s8 (w.base / "Src" / "hit.wav"));
+    const bool tunnelled = before.ftCreationTime.dwLowDateTime == after.ftCreationTime.dwLowDateTime && before.ftCreationTime.dwHighDateTime == after.ftCreationTime.dwHighDateTime;
+    sldt::note ("creation_time_tunnelled", tunnelled ? "yes" : "no");
+    CHECK (! (idBefore.idHigh == idAfter.idHigh && idBefore.idLow == idAfter.idLow));   // a new file id regardless
+    CHECK (sc.scanRoot ("src", { 1, 16 }).completed);
+    CHECK_EQ (w.idx.db().scalarInt ("SELECT count(*) FROM index_events WHERE kind = 'replaced' AND rel_path = 'hit.wav'").value_or (-1), (std::int64_t) 1);
+}
+#endif
+
+// ------------------------------------------------------------------------------------------------ N19 §6 E
+#include "Diagnose.h"
+#include "sd/Sha256.h"
+namespace
+{
+// every file: name, size, LastWrite and SHA-256 - the diagnostic must leave all of it as it was
+std::map<std::string, std::string> fingerprint (const fsys::path& p)
+{
+    std::map<std::string, std::string> m; std::error_code ec;
+    for (auto it = fsys::recursive_directory_iterator (p, ec); ! ec && it != fsys::recursive_directory_iterator(); it.increment (ec))
+    {
+        std::string v = it->is_directory() ? "dir" : "";
+        if (! it->is_directory())
+        {
+            std::ifstream in (it->path(), std::ios::binary); std::string b ((std::istreambuf_iterator<char> (in)), {});
+            sd::Sha256 h; h.update (b.data(), b.size());
+            v = std::to_string (b.size()) + ":" + h.finishHex() + ":" + std::to_string (fsys::last_write_time (it->path(), ec).time_since_epoch().count());
+        }
+        m[s8 (fsys::relative (it->path(), p))] = v;
+    }
+    return m;
+}
+int competingChild (int argc, char** argv);
+int (*prevN19Child) (int, char**) = nullptr;
+struct InstallN19Child { InstallN19Child() { prevN19Child = sldt::childEntry; sldt::childEntry = &competingChild; } } installN19Child;
+int competingChild (int argc, char** argv)
+{
+    if (argc >= 5 && std::string (argv[2]) == "n19-first-open")
+    {
+        const fsys::path go (argv[4]);
+        for (int i = 0; i < 4000 && ! fsys::exists (go); ++i) std::this_thread::sleep_for (std::chrono::milliseconds (1));   // start together
+        app::AppModel m; std::string err;
+        if (! m.open (argv[3], kExe, err)) { std::fprintf (stderr, "refused: %s\n", err.c_str()); return 10; }
+        std::this_thread::sleep_for (std::chrono::milliseconds (300));            // hold the session while the other tries
+        return 0;
+    }
+    return prevN19Child ? prevN19Child (argc, argv) : 64;
+}
+} // namespace
+
+TEST (N19, E_DiagnoseIsReadOnlyInEveryState)
+{
+    const auto base = fsys::path (sldt::tempDir ("n19-e"));
+    fsys::create_directories (base / "Lib" / "Kicks"); writeFile (base / "Lib" / "Kicks" / "k.wav", "RIFF....");
+    {
+        app::AppModel m; std::string err;
+        CHECK (m.open (s8 (base / "Data"), kExe, err));
+        CHECK (m.addSource (s8 (base / "Lib")).ok);
+        std::string be; CHECK (! m.backup (be).empty());
+    }
+    // healthy
+    {
+        const auto before = fingerprint (base / "Data");
+        const auto d = app::diagnose (s8 (base / "Data"));
+        CHECK (d.healthy);
+        CHECK (d.json.find ("\"verified\"") != std::string::npos);
+        CHECK (fingerprint (base / "Data") == before);
+    }
+    // damaged states, each on a copy: diagnosis is not healthy, advice names the recovery, and nothing changes
+    struct Case { const char* name; std::function<void (const fsys::path&)> damage; const char* expect; };
+    const std::vector<Case> cases {
+        { "zero_byte_userdata", [] (const fsys::path& d) { std::ofstream (d / "userdata.sqlite", std::ios::binary | std::ios::trunc); }, "zero_bytes" },
+        { "missing_userdata", [] (const fsys::path& d) { fsys::remove (d / "userdata.sqlite"); }, "missing" },
+        { "garbage_header", [] (const fsys::path& d) { std::fstream f (d / "userdata.sqlite", std::ios::binary | std::ios::in | std::ios::out); f.seekp (0); f << "NOT A DATABASE.."; }, "not_sqlite" },
+        { "rollback_journal", [] (const fsys::path& d) { std::ofstream (d / "userdata.sqlite-journal", std::ios::binary) << std::string (512, 'j'); }, "rollback_journal_present" },
+        { "short_wal", [] (const fsys::path& d) { std::ofstream (d / "userdata.sqlite-wal", std::ios::binary) << "short"; }, "unreadable" },
+        { "index_zero_bytes", [] (const fsys::path& d) { std::ofstream (d / "index.sqlite", std::ios::binary | std::ios::trunc); }, "zero_bytes" } };
+    for (auto& c : cases)
+    {
+        const auto copy = base / (std::string ("Copy-") + c.name);
+        fsys::copy (base / "Data", copy, fsys::copy_options::recursive);
+        c.damage (copy);
+        const auto before = fingerprint (copy);
+        const auto d = app::diagnose (s8 (copy));
+        sldt::note (c.name, d.json.substr (0, 160));
+        CHECK (! d.healthy);
+        CHECK (d.json.find (c.expect) != std::string::npos);
+        CHECK (fingerprint (copy) == before);
+        bool recovery = false; for (auto& a : d.advice) recovery |= a.find ("--recover") != std::string::npos || a.find ("Only the index") != std::string::npos;
+        CHECK (recovery);
+        app::AppModel m; std::string err;
+        const bool opened = m.open (s8 (copy), kExe, err);
+        if (std::string (c.name) != "index_zero_bytes" && std::string (c.name) != "short_wal") CHECK (! opened);   // the app refuses as before (unchanged behaviour)
+        sldt::note (std::string (c.name) + "_app", opened ? "opened" : err.substr (0, 120));
+    }
+}
+
+TEST (N19, E_RecoverIntoANewFolderFromAVerifiedBackup)
+{
+    const auto base = fsys::path (sldt::tempDir ("n19-e-rec"));
+    fsys::create_directories (base / "Lib"); writeFile (base / "Lib" / "a.wav", "RIFF....");
+    std::string digest, backupRel;
+    {
+        app::AppModel m; std::string err;
+        CHECK (m.open (s8 (base / "Data"), kExe, err));
+        CHECK (m.addSource (s8 (base / "Lib")).ok);
+        CHECK (m.userData().db().run ("INSERT INTO tags (name) VALUES ('warm')", {}).ok);
+        std::string be; backupRel = m.backup (be); CHECK (! backupRel.empty());
+        digest = m.userData().contentDigest();
+    }
+    std::ofstream (base / "Data" / "userdata.sqlite", std::ios::binary | std::ios::trunc);   // the authority is lost
+    const auto original = fingerprint (base / "Data");
+    { app::AppModel m; std::string err; CHECK (! m.open (s8 (base / "Data"), kExe, err)); }
+    // recovery refuses a non-empty target, then restores into a new folder
+    fsys::create_directories (base / "Busy"); writeFile (base / "Busy" / "x", "x");
+    CHECK (! app::recoverInto (s8 (base / "Data" / backupRel), s8 (base / "Busy")).ok);
+    const auto r = app::recoverInto (s8 (base / "Data" / backupRel), s8 (base / "Restored"));
+    sldt::note ("recover", r.ok ? "ok roots=" + std::to_string (r.rows) : r.error + " " + r.detail);
+    CHECK (r.ok);
+    CHECK (fingerprint (base / "Data") == original);                                   // the original folder untouched
+    app::AppModel m; std::string err;
+    CHECK (m.open (s8 (base / "Restored"), kExe, err));
+    sldt::note ("open_restored", err);
+    CHECK_EQ (m.userData().db().scalarInt ("SELECT count(*) FROM tags WHERE name = 'warm'").value_or (-1), (std::int64_t) 1);
+    std::string state; for (auto& x : m.roots()) if (x.kind == "source") state = x.state;
+    CHECK_EQ (state, std::string ("ok"));                                               // the same folder, re-verified by identity
+    // a tampered backup is refused
+    std::string json; { std::ifstream in (base / "Data" / backupRel, std::ios::binary); json.assign ((std::istreambuf_iterator<char> (in)), {}); }
+    const auto pos = json.find ("warm"); CHECK (pos != std::string::npos);
+    json.replace (pos, 4, "cold"); writeFile (base / "tampered.json", json);
+    const auto t = app::recoverInto (s8 (base / "tampered.json"), s8 (base / "Restored2"));
+    CHECK (! t.ok); CHECK_EQ (t.error, std::string ("backup_rejected"));
+    (void) digest;
+}
+
+TEST (N19, E_CompetingFirstTimeOpensFromTwoProcesses)
+{
+    int bothOk = 0, oneOk = 0, noneOk = 0;
+    for (int round = 0; round < 8; ++round)
+    {
+        const auto base = fsys::path (sldt::tempDir ("n19-e-race"));
+        const auto data = base / "Data", go = base / "go";
+        int rc[2] = { -1, -1 };
+        std::string cmd = "\"" + sldt::selfExe + "\" --child n19-first-open \"" + s8 (data) + "\" \"" + s8 (go) + "\"";
+#ifdef _WIN32
+        cmd = "\"" + cmd + "\"";
+#else
+        cmd += " 2>/dev/null";
+#endif
+        std::thread a ([&] { const int x = std::system (cmd.c_str()); rc[0] = x; });
+        std::thread b ([&] { const int x = std::system (cmd.c_str()); rc[1] = x; });
+        std::this_thread::sleep_for (std::chrono::milliseconds (300));
+        writeFile (go, "go");
+        a.join(); b.join();
+        const int ok = (rc[0] == 0) + (rc[1] == 0);
+        (ok == 2 ? bothOk : ok == 1 ? oneOk : noneOk)++;
+        // whatever happened, the folder is a valid library afterwards
+        const auto d = app::diagnose (s8 (data));
+        if (! d.healthy) sldt::note ("unhealthy_after_race", d.json.substr (0, 200));
+        CHECK (d.healthy);
+    }
+    sldt::note ("rounds", "one_session=" + std::to_string (oneOk) + " both=" + std::to_string (bothOk) + " none=" + std::to_string (noneOk));
+    CHECK_EQ (bothOk, 0); CHECK_EQ (noneOk, 0);
+}

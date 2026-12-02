@@ -52,6 +52,7 @@ add_library(sld_safety STATIC
   src/worker/Dispatcher.cpp
   src/facts/ExactFacts.cpp
   app/AppModel.cpp
+  app/Diagnose.cpp
   ${SLD_REPO_ROOT}/core/src/Sha256.cpp)
 target_include_directories(sld_safety PUBLIC src app ${SLD_REPO_ROOT}/core/include)
 target_link_libraries(sld_safety PUBLIC sld_sqlite)
@@ -141,7 +142,7 @@ target_compile_definitions(sld_testworker PRIVATE SLD_WORKER_TEST_OPS=1)
 target_link_libraries(sld_testworker PRIVATE sld_safety)
 
 enable_testing()
-add_executable(sld_tests tests/TMain.cpp tests/test_safewriter.cpp tests/test_stores.cpp tests/test_preflight.cpp tests/test_worker.cpp tests/test_facts.cpp tests/test_appmodel.cpp tests/test_n11.cpp tests/test_n13.cpp tests/test_n15.cpp tests/test_n17.cpp tests/test_adversarial_n16.cpp tests/test_adversarial_n18.cpp tests/test_adversarial_n18r3.cpp tests/test_adversarial_n18r4.cpp tests/test_scanner.cpp tests/test_identity.cpp tests/test_corpus.cpp tests/test_n11_trace.cpp tests/Corpus.cpp)
+add_executable(sld_tests tests/TMain.cpp tests/test_safewriter.cpp tests/test_stores.cpp tests/test_preflight.cpp tests/test_worker.cpp tests/test_facts.cpp tests/test_appmodel.cpp tests/test_n11.cpp tests/test_n13.cpp tests/test_n15.cpp tests/test_n17.cpp tests/test_adversarial_n16.cpp tests/test_adversarial_n18.cpp tests/test_adversarial_n18r3.cpp tests/test_adversarial_n18r4.cpp tests/test_scanner.cpp tests/test_identity.cpp tests/test_corpus.cpp tests/test_n11_trace.cpp tests/test_n19.cpp tests/Corpus.cpp)
 add_dependencies(sld_tests SampleLibraryDudu sld_testworker)
 target_compile_definitions(sld_tests PRIVATE SLD_PRODUCT_EXE="$<TARGET_FILE:SampleLibraryDudu>" SLD_TEST_WORKER_EXE="$<TARGET_FILE:sld_testworker>")
 target_include_directories(sld_tests PRIVATE tests)

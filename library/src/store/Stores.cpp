@@ -63,6 +63,13 @@ ALTER TABLE roots ADD COLUMN fs_id_lo INTEGER;
 -- complete, until the owner re-attaches or discards it. Nothing is applied to new content silently.
 CREATE TABLE reattach_offers (id INTEGER PRIMARY KEY, location TEXT NOT NULL, reason TEXT NOT NULL,
   old_content_hash TEXT, old_pcm_id TEXT, payload TEXT NOT NULL, created_at INTEGER NOT NULL);
+)SQL" },
+        { 4, R"SQL(
+-- N19 §6 C: a publication that failed verification and could not be moved back (Windows: files in it held open by
+-- another process) stays at the export name. It is recorded here with its actual path and reason, shown as NOT a valid
+-- export, and never used, opened or offered as one. Nothing removes it automatically.
+CREATE TABLE invalid_publications (id INTEGER PRIMARY KEY, root_id TEXT NOT NULL, rel TEXT NOT NULL, abs_path TEXT NOT NULL,
+  reason TEXT NOT NULL, at INTEGER NOT NULL);
 )SQL" } };
     return steps;
 }
@@ -70,7 +77,7 @@ CREATE TABLE reattach_offers (id INTEGER PRIMARY KEY, location TEXT NOT NULL, re
 const std::vector<std::string>& userDataTables()
 {
     static const std::vector<std::string> t { "meta", "item_user", "location_user", "collections", "collection_items", "tags", "item_tags",
-                                              "saved_searches", "roots", "settings", "history", "reattach_offers" };
+                                              "saved_searches", "roots", "settings", "history", "reattach_offers", "invalid_publications" };
     return t;
 }
 

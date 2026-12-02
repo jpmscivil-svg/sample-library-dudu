@@ -11,6 +11,7 @@
  #include <shellapi.h>
 #endif
 #include "AppModel.h"
+#include "Diagnose.h"
 #include "worker/WorkerMain.h"
 #include "util/Platform.h"
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -344,7 +345,9 @@ public:
         const auto exe = u8 (juce::File::getSpecialLocation (juce::File::currentExecutableFile).getFullPathName());
         if (! model.open (dataDir, exe, err))
         {
-            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Sample Library Dudu", juce::String (err));
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Sample Library Dudu",
+                juce::String (err) + "\n\nNothing in the data folder was changed. For a read-only check and the safe recovery steps, run:\n"
+                + "SampleLibraryDudu --diagnose \"" + juce::String (dataDir) + "\"");
             return;
         }
         window = std::make_unique<MainWindow> (model);
@@ -356,12 +359,34 @@ private:
     std::unique_ptr<MainWindow> window;
 };
 
+
+// N19 §6 E: read-only diagnostic and recovery into a new folder (no GUI, no JUCE)
+[[maybe_unused]] static int maintenance (const std::vector<std::string>& a)
+{
+    if (a.size() >= 3 && a[1] == "--diagnose")
+    {
+        const auto d = app::diagnose (a[2]);
+        std::printf ("%s\n", d.json.c_str());
+        for (auto& x : d.advice) std::fprintf (stderr, "- %s\n", x.c_str());
+        return d.healthy ? 0 : 1;
+    }
+    if (a.size() >= 4 && a[1] == "--recover")
+    {
+        const auto r = app::recoverInto (a[2], a[3]);
+        std::printf ("{\"ok\":%s,\"error\":\"%s\",\"roots\":%lld}\n", r.ok ? "true" : "false", r.error.c_str(), (long long) r.rows);
+        if (! r.ok) std::fprintf (stderr, "%s %s\n", r.error.c_str(), r.detail.c_str());
+        return r.ok ? 0 : 1;
+    }
+    return -1;
+}
+
 static juce::JUCEApplicationBase* createApp() { return new SampleLibraryDuduApp(); }
 
 [[maybe_unused]] static int entry (int argc, char** argv)
 {
     if (worker::isWorkerInvocation (argc, argv)) return worker::workerMain (argc, argv);   // no JUCE, no GUI in workers
     if (argc >= 2 && std::string (argv[1]) == "--version") { std::printf ("Sample Library Dudu 0.0.2\n"); return 0; }
+    { std::vector<std::string> a (argv, argv + argc); if (const int rc = maintenance (a); rc >= 0) return rc; }
     if (argc >= 3 && std::string (argv[1]) == "--selftest")
     {
         juce::StringArray a; for (int i = 2; i < argc; ++i) a.add (juce::String::fromUTF8 (argv[i]));
@@ -382,6 +407,11 @@ int WINAPI WinMain (HINSTANCE, HINSTANCE, LPSTR, int)
     LocalFree (w);
     if (worker::isWorkerInvocation (n, argv.data())) return worker::workerMain (n, argv.data());
     if (n >= 2 && store[1] == "--version") return 0;
+    if (n >= 3 && (store[1] == "--diagnose" || store[1] == "--recover"))
+    {
+        if (GetStdHandle (STD_OUTPUT_HANDLE) == nullptr && AttachConsole (ATTACH_PARENT_PROCESS)) { FILE* f = nullptr; freopen_s (&f, "CONOUT$", "w", stdout); freopen_s (&f, "CONOUT$", "w", stderr); }
+        if (const int rc = maintenance (store); rc >= 0) return rc;
+    }
     if (n >= 3 && store[1] == "--selftest")
     {
         if (GetStdHandle (STD_OUTPUT_HANDLE) == nullptr && AttachConsole (ATTACH_PARENT_PROCESS)) { FILE* f = nullptr; freopen_s (&f, "CONOUT$", "w", stdout); }

@@ -1,0 +1,186 @@
+#include "Diagnose.h"
+#include "fs/SafeWriter.h"
+#include "store/Db.h"
+#include "store/Stores.h"
+#include "util/MiniJson.h"
+#include <algorithm>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+
+namespace fsys = std::filesystem;
+namespace sld::app
+{
+namespace
+{
+fsys::path p8 (const std::string& s) { return fsys::path (std::u8string (s.begin(), s.end())); }
+std::string s8 (const fsys::path& p) { const auto u = p.u8string(); return std::string (u.begin(), u.end()); }
+mj::Value str (const std::string& s) { return mj::Value::string (s); }
+std::int64_t sizeOr (const fsys::path& p, std::int64_t none = -1) { std::error_code ec; const auto n = fsys::file_size (p, ec); return ec ? none : (std::int64_t) n; }
+bool readSmall (const fsys::path& p, std::string& out, std::uint64_t cap)
+{
+    std::error_code ec; const auto n = fsys::file_size (p, ec);
+    if (ec || n > cap) return false;
+    std::ifstream in (p, std::ios::binary); out.assign ((std::istreambuf_iterator<char> (in)), {});
+    return (bool) in || in.eof();
+}
+std::string header (const fsys::path& p)
+{
+    std::ifstream in (p, std::ios::binary); char h[100] {}; in.read (h, 100);
+    const auto got = in.gcount();
+    if (got == 0) return "empty";
+    if (got < 100 || std::string (h, 16) != std::string ("SQLite format 3\0", 16)) return "not_sqlite";
+    return (h[18] == 2 && h[19] == 2) ? "sqlite_wal" : "sqlite_rollback_journal";
+}
+
+// one store, read only: file states, then the bootstrap snapshot (memory copy; nothing written)
+mj::Value store (fs::RootRegistry& reg, const fsys::path& dir, const std::string& name, bool& ok, std::vector<std::string>& advice)
+{
+    mj::Value s = mj::Value::object();
+    const auto main = dir / name;
+    const auto sz = sizeOr (main), wal = sizeOr (dir / (name + "-wal")), jr = sizeOr (dir / (name + "-journal"));
+    s.set ("file_bytes", mj::Value::integer (sz)); s.set ("wal_bytes", mj::Value::integer (wal)); s.set ("journal_bytes", mj::Value::integer (jr));
+    if (sz < 0) { s.set ("state", str ("missing")); ok = false; return s; }
+    const auto h = header (main);
+    s.set ("header", str (h));
+    if (h != "sqlite_wal") { s.set ("state", str (h == "empty" ? "zero_bytes" : h)); ok = false; return s; }
+    if (jr > 0) { s.set ("state", str ("rollback_journal_present")); ok = false; return s; }
+    store::Db db; std::string walInfo;
+    const auto r = db.openSnapshot (reg, "data", name, &walInfo);
+    s.set ("wal_info", str (walInfo));
+    if (! r.ok) { s.set ("state", str ("unreadable")); s.set ("detail", str (r.message)); ok = false; return s; }
+    std::vector<store::Row> rows;
+    db.query ("PRAGMA quick_check", {}, rows);
+    const std::string qc = ! rows.empty() && std::holds_alternative<std::string> (rows[0][0]) ? std::get<std::string> (rows[0][0]) : "unknown";
+    s.set ("quick_check", str (qc));
+    if (qc != "ok") ok = false;
+    s.set ("schema_version", mj::Value::integer (db.scalarInt ("PRAGMA user_version").value_or (-1)));
+    if (name == "userdata.sqlite")
+    {
+        std::vector<store::Row> roots; mj::Value ra = mj::Value::array();
+        db.query ("SELECT id, kind, path FROM roots ORDER BY id LIMIT 200", {}, roots);
+        for (auto& x : roots)
+        {
+            mj::Value o = mj::Value::object();
+            for (int i = 0; i < 3; ++i) o.set (i == 0 ? "id" : i == 1 ? "kind" : "path", str (std::holds_alternative<std::string> (x[(size_t) i]) ? std::get<std::string> (x[(size_t) i]) : std::string ("?")));
+            ra.a.push_back (o);
+        }
+        s.set ("roots", ra);
+        s.set ("invalid_publications", mj::Value::integer (db.scalarInt ("SELECT count(*) FROM invalid_publications").value_or (-1)));
+        s.set ("reattach_offers", mj::Value::integer (db.scalarInt ("SELECT count(*) FROM reattach_offers").value_or (-1)));
+    }
+    else s.set ("indexed_files", mj::Value::integer (db.scalarInt ("SELECT count(*) FROM files WHERE state = 'present'").value_or (-1)));
+    s.set ("state", str (qc == "ok" ? "ok" : "integrity_problem"));
+    (void) advice;
+    return s;
+}
+} // namespace
+
+Diagnosis diagnose (const std::string& dataDir, int verifyBackups)
+{
+    Diagnosis d;
+    mj::Value rep = mj::Value::object();
+    rep.set ("format", str ("sld-diagnosis-1"));
+    rep.set ("data_folder", str (dataDir));
+    rep.set ("read_only", mj::Value::boolean (true));
+    const auto dir = p8 (dataDir);
+    std::error_code ec;
+    if (! fsys::is_directory (dir, ec))
+    {
+        rep.set ("state", str ("no_data_folder"));
+        d.advice.push_back ("The data folder does not exist. Starting the app with this folder creates a new, empty library.");
+        d.json = mj::write (rep); return d;
+    }
+    // top level (bounded) and leftovers - listed, never touched
+    mj::Value top = mj::Value::array(), left = mj::Value::array(); int n = 0;
+    for (auto& e : fsys::directory_iterator (dir, ec))
+    {
+        if (++n > 200) break;
+        const auto name = s8 (e.path().filename());
+        mj::Value o = mj::Value::object(); o.set ("name", str (name)); o.set ("dir", mj::Value::boolean (e.is_directory (ec))); o.set ("bytes", mj::Value::integer (e.is_directory (ec) ? 0 : sizeOr (e.path(), 0)));
+        top.a.push_back (o);
+        if (name == "scratch" || name == "selftest" || name.rfind (".sld-", 0) == 0 || name.find ("staging") != std::string::npos) left.a.push_back (str (name));
+    }
+    rep.set ("entries", top); rep.set ("leftovers_kept", left);
+    fs::RootRegistry reg;
+    if (auto a = reg.add ("data", dataDir, fs::RootKind::Data); ! a.ok)
+    {
+        rep.set ("state", str ("data_folder_not_usable")); rep.set ("detail", str (a.error + " " + a.detail));
+        d.advice.push_back ("The data folder cannot be used as it is (" + a.error + "). Nothing was changed.");
+        d.json = mj::write (rep); return d;
+    }
+    bool okU = true, okI = true;
+    rep.set ("userdata", store (reg, dir, "userdata.sqlite", okU, d.advice));
+    rep.set ("index", store (reg, dir, "index.sqlite", okI, d.advice));
+    // backups, newest first; the newest few are verified by a restore into a throw-away folder outside the data folder
+    std::vector<fsys::path> backups;
+    for (auto& e : fsys::directory_iterator (dir / "backups", ec)) if (e.path().extension() == ".json") backups.push_back (e.path());
+    std::sort (backups.begin(), backups.end(), [] (const fsys::path& a, const fsys::path& b) { return a.filename() > b.filename(); });
+    mj::Value ba = mj::Value::array(); std::string goodBackup;
+    for (size_t i = 0; i < backups.size() && i < 50; ++i)
+    {
+        mj::Value o = mj::Value::object(); o.set ("file", str (s8 (backups[i]))); o.set ("bytes", mj::Value::integer (sizeOr (backups[i])));
+        if ((int) i < verifyBackups)
+        {
+            std::string json, verdict = "unreadable";
+            if (readSmall (backups[i], json, 64ull << 20))
+            {
+                const auto tmp = fsys::temp_directory_path (ec) / ("sld-verify-" + std::to_string (std::chrono::steady_clock::now().time_since_epoch().count()) + "-" + std::to_string (i));
+                fsys::create_directories (tmp, ec);
+                {
+                    fs::RootRegistry vr; store::UserData u;
+                    if (vr.add ("data", s8 (tmp), fs::RootKind::Data).ok && u.open (vr, "data").ok)
+                    {
+                        const auto r = u.importJson (json);
+                        verdict = r.ok ? "verified" : "rejected: " + r.message;
+                    }
+                }
+                fsys::remove_all (tmp, ec);
+            }
+            o.set ("restore_check", str (verdict));
+            if (verdict == "verified" && goodBackup.empty()) goodBackup = s8 (backups[i]);
+        }
+        ba.a.push_back (o);
+    }
+    rep.set ("backups", ba);
+    d.healthy = okU && okI;
+    rep.set ("state", str (d.healthy ? "healthy" : okU ? "index_needs_attention" : "user_data_needs_attention"));
+    if (d.healthy) d.advice.push_back ("Both stores are readable and consistent. Nothing needs to be done.");
+    else
+    {
+        d.advice.push_back ("Nothing in this folder was changed by this check, and the app will not repair it automatically.");
+        if (! okU && ! goodBackup.empty())
+            d.advice.push_back ("Your user data can be restored from the newest verified backup into a NEW folder: SampleLibraryDudu --recover \"" + goodBackup
+                                + "\" \"<new data folder>\" - then start the app with --data \"<new data folder>\". Sources are re-checked by identity; the index is rebuilt by indexing.");
+        else if (! okU) d.advice.push_back ("No verified backup was found. Keep this folder as it is and ask for help before changing anything in it.");
+        if (okU && ! okI) d.advice.push_back ("Only the index is affected. User data is intact. The index can be rebuilt from your sources by restoring the newest verified backup into a new folder (as above) and indexing again.");
+        d.advice.push_back ("Keep the original folder until the restored library has been checked.");
+    }
+    mj::Value adv = mj::Value::array(); for (auto& a : d.advice) adv.a.push_back (str (a));
+    rep.set ("advice", adv);
+    d.json = mj::write (rep);
+    return d;
+}
+
+RecoverResult recoverInto (const std::string& backupFile, const std::string& newDataDir)
+{
+    RecoverResult r;
+    const auto dst = p8 (newDataDir);
+    std::error_code ec;
+    if (fsys::exists (dst, ec) && ! fsys::is_empty (dst, ec)) { r.error = "target_not_empty"; r.detail = newDataDir; return r; }
+    if (auto v = fs::checkWritableVolume (fsys::exists (dst, ec) ? newDataDir : s8 (dst.parent_path())); ! v.ok) { r.error = v.error; r.detail = v.detail; return r; }
+    std::string json;
+    if (! readSmall (p8 (backupFile), json, 64ull << 20)) { r.error = "backup_unreadable"; r.detail = backupFile; return r; }
+    fsys::create_directory (dst, ec);
+    if (ec) { r.error = "create_failed"; r.detail = ec.message(); return r; }
+    fs::RootRegistry reg;
+    if (auto a = reg.add ("data", newDataDir, fs::RootKind::Data); ! a.ok) { r.error = a.error; r.detail = a.detail; return r; }
+    store::UserData u;
+    if (auto o = u.open (reg, "data"); ! o.ok) { r.error = "store_create_failed"; r.detail = o.message; return r; }
+    if (auto i = u.importJson (json); ! i.ok) { r.error = "backup_rejected"; r.detail = i.message; return r; }
+    r.rows = u.db().scalarInt ("SELECT count(*) FROM roots").value_or (0);
+    u.db().checkpoint();
+    r.ok = true;
+    return r;
+}
+} // namespace sld::app

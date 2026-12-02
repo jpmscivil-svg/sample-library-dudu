@@ -51,6 +51,13 @@ bool AppModel::open (const std::string& dataDir, const std::string& exePath, std
     appDir_ = s8 (p8 (exePath).parent_path());
     dataDir_ = dataDir;
     std::error_code ec;
+    // N19 §6 D: the data root's volume is checked BEFORE anything is created (the folder itself, or its parent when the
+    // folder does not exist yet)
+    {
+        const bool exists = fsys::exists (p8 (dataDir_), ec);
+        const auto where = exists ? dataDir_ : s8 (p8 (dataDir_).parent_path());
+        if (auto v = fs::checkWritableVolume (where); ! v.ok) { error = "data folder: " + v.error + " " + v.detail; return false; }
+    }
     if (! fsys::exists (p8 (dataDir_), ec)) fsys::create_directory (p8 (dataDir_), ec);   // the data root itself only (its parent must exist)
     if (ec) { error = "cannot create the data folder: " + ec.message(); return false; }
     if (auto s = reg_.add ("data", dataDir_, fs::RootKind::Data); ! s.ok) { error = "data folder refused: " + s.error + " " + s.detail; return false; }
@@ -444,5 +451,27 @@ bool AppModel::auditionItem (std::int64_t fileRowId, audition::Item& it, std::st
     it.rootPath = root->path; it.rootIdentity = root->identity;
     if (it.contentHash.empty()) { error = "no_content_identity"; return false; }
     return true;
+}
+
+// ------------------------------------------------------------------------------------------------ N19 §6 C
+fs::Status AppModel::recordFailedPublication (const std::string& rootId, const std::string& rel, const std::string& reason)
+{
+    const auto* root = reg_.find (rootId);
+    if (! root || ! fs::isWritable (root->kind)) return fs::Status::fail ("not_a_writable_root", rootId);
+    const auto abs = s8 (p8 (root->path) / p8 (rel));
+    const auto r = ud_.db().run ("INSERT INTO invalid_publications (root_id, rel, abs_path, reason, at) VALUES (?, ?, ?, ?, ?)",
+                                 { rootId, rel, abs, reason, (std::int64_t) std::time (nullptr) });
+    return r.ok ? fs::Status::good() : fs::Status::fail ("not_recorded", r.message);
+}
+
+AppModel::PublicationStatus AppModel::publicationStatus (const std::string& rootId, const std::string& rel)
+{
+    PublicationStatus st;
+    std::vector<store::Row> rows;
+    // the path itself or anything inside a recorded folder
+    ud_.db().query ("SELECT abs_path, reason FROM invalid_publications WHERE root_id = ? AND (rel = ? OR substr (?, 1, length (rel) + 1) = rel || '/') ORDER BY id DESC LIMIT 1",
+                    { rootId, rel, rel }, rows);
+    if (! rows.empty()) { st.invalid = true; st.absPath = std::get<std::string> (rows[0][0]); st.reason = std::get<std::string> (rows[0][1]); }
+    return st;
 }
 } // namespace sld::app

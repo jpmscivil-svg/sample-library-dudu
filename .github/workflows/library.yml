@@ -197,6 +197,15 @@ jobs:
           & $J --results out\sld_juce_tests-windows.jsonl | Tee-Object out\sld_juce_tests-windows.txt
           if ($LASTEXITCODE -ne 0) { throw "sld_juce_tests failed" }
           Write-Output "::group::machine-readable results (JSONL)"; Get-Content out\sld_tests-windows.jsonl, out\sld_juce_tests-windows.jsonl; Write-Output "::endgroup::"
+          # N19 §6 D: real FAT32 and exFAT volumes (small VHDs) - writable roots on them are refused, untouched
+          $vf = Join-Path $env:RUNNER_TEMP "fat32.vhdx"; $ve = Join-Path $env:RUNNER_TEMP "exfat.vhdx"
+          @("create vdisk file=`"$vf`" maximum=128 type=expandable", "select vdisk file=`"$vf`"", "attach vdisk", "create partition primary", "format fs=fat32 quick label=SLDFAT", "assign letter=Q",
+            "create vdisk file=`"$ve`" maximum=128 type=expandable", "select vdisk file=`"$ve`"", "attach vdisk", "create partition primary", "format fs=exfat quick label=SLDEXFAT", "assign letter=R") | Set-Content -Encoding ascii vhd.txt
+          diskpart /s vhd.txt | Out-File out\diskpart-n19d.txt
+          $env:SLD_TEST_FAT32_DIR = 'Q:\'; $env:SLD_TEST_EXFAT_DIR = 'R:\'
+          & $T --filter N19.D_Real --results out\sld_tests-windows-n19d.jsonl | Tee-Object out\sld_tests-windows-n19d.txt
+          if ($LASTEXITCODE -ne 0) { throw "N19 D real-volume test failed" }
+          if (-not (Select-String -Path out\sld_tests-windows-n19d.txt -Pattern '1 passed' -Quiet)) { Get-Content out\diskpart-n19d.txt; throw "N19 D real-volume test did not run" }
           # C-4: no network DLLs imported by the product exe
           $P = (Get-ChildItem build -Recurse -Filter SampleLibraryDudu.exe | Select-Object -First 1).FullName
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath

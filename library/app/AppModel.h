@@ -60,6 +60,18 @@ public:
     std::int64_t discoverCount (const DiscoverFilter& f, std::string* error = nullptr);
     std::vector<DiscoverRow> discoverPage (const DiscoverFilter& f, std::int64_t offset, int limit, std::string* error = nullptr);
     bool auditionItem (std::int64_t fileRowId, audition::Item& out, std::string& error);
+
+    // ---- N19 §6 C: failed publications retained at an export name -----------------------------------------------
+    // Recorded with the actual path and reason; publicationStatus() reports such a path as NOT a valid export, so no
+    // export listing, Load, drag or open may use it. Nothing removes it automatically. The portable single-file kit
+    // (.dudukitz) is the default kit export; a collected folder is made only when explicitly chosen (Kit Builder, L0c).
+    enum class KitExportFormat { PortableArchive, CollectedFolder };
+    static constexpr KitExportFormat kDefaultKitExport = KitExportFormat::PortableArchive;
+    struct PublicationStatus { bool invalid = false; std::string absPath, reason; };
+    fs::Status recordFailedPublication (const std::string& rootId, const std::string& rel, const std::string& reason);
+    PublicationStatus publicationStatus (const std::string& rootId, const std::string& rel);
+    // true when a publish failed AND its content was left at the export name (the case that must be recorded)
+    static bool retainedAtExportName (const fs::Status& s) { return ! s.ok && s.error == "publish_rollback_failed" && s.detail.find ("is NOT a valid export") != std::string::npos; }
     audition::Auditioner& auditioner() { return *auditioner_; }
     audition::Cache& auditionCache() { return *cache_; }
 

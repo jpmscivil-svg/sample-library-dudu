@@ -48,6 +48,13 @@ struct Status
 };
 
 // Validates a relative path ("a/b/c.wav"); returns the components or an error. Pure function, no I/O.
+// N19 §6 D: a WRITABLE root (data, assets, export) must be on a supported local volume, checked before anything is
+// created in it. Windows: NTFS only, with named streams, persistent ACLs, open-by-id and 128-bit file ids; network
+// volumes, cloud-sync folders (OneDrive) and placeholder/offline/reparse ancestors are refused. POSIX (CI only): FAT,
+// exFAT, NFS, SMB/CIFS and FUSE are refused. The path must exist. detail carries the file-system name.
+Status checkWritableVolume (const std::string& path);
+// test hook: when set, replaces the file-system name the check sees (lets CI prove the refusal happens first)
+extern std::function<std::string (const std::string&)> testVolumeName;
 // Strict UTF-8: no overlongs, no surrogates, nothing above U+10FFFF.
 bool validUtf8 (const std::string& s);
 Status splitRelativePath (const std::string& rel, std::vector<std::string>& outComponents);
