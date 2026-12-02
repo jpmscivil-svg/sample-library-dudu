@@ -120,6 +120,8 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Index& idx, Follow
         ++out.replaced;
         if (! any) continue;
         if (auto r = remove (u, to); ! r.ok) return r;
+        // N20 R4-01: the offer names the event that made it; a later move of this departed item takes exactly this offer
+        data.set ("source_event", mj::Value::string (std::to_string (*inst) + ":" + std::to_string (asInt (e[0]))));
         if (auto r = offer (u, to, "replaced", e[6], e[7], data); ! r.ok) return r;
         ++out.offers;
     }
@@ -145,14 +147,18 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Index& idx, Follow
         if (! isNull (e[10]))
         {   // N20 R3-02: the departed item of a replaced location: its data is the replaced offer (if the owner has not
             // already accepted or dismissed it), never the live data at `from` (that belongs to the new occupant)
+            // N20 R4-01: exactly the offer made by the replaced event this move continues - never another (older) offer at
+            // the same location; if that offer is gone (accepted, dismissed, or the item had no data), nothing moves
+            const std::string want = std::to_string (*inst) + ":" + std::to_string (asInt (e[10]));
             std::vector<Row> o;
-            if (auto r = u.query ("SELECT id, payload FROM reattach_offers WHERE location = ? AND reason = 'replaced' AND old_content_hash IS ? ORDER BY id DESC LIMIT 1",
-                                  { m.from, e[6] }, o); ! r.ok) return r;
-            if (! o.empty())
+            if (auto r = u.query ("SELECT id, payload FROM reattach_offers WHERE location = ? AND reason = 'replaced' ORDER BY id", { m.from }, o); ! r.ok) return r;
+            for (auto& x : o)
             {
-                std::string perr;
-                if (! mj::parse (asText (o[0][1]), m.data, perr)) return { false, 0, "offer_unreadable: " + perr };
-                m.any = true; m.offerId = asInt (o[0][0]);
+                mj::Value pl; std::string perr;
+                if (! mj::parse (asText (x[1]), pl, perr)) continue;                 // unreadable: never taken
+                if (pl.get ("source_event").type != mj::Type::String || pl.get ("source_event").s != want) continue;
+                m.data = pl; m.any = true; m.offerId = asInt (x[0]);
+                break;
             }
         }
         else if (auto r = collect (u, m.from, m.data, m.any); ! r.ok) return r;

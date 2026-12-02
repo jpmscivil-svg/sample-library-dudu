@@ -120,7 +120,8 @@ TEST (ReviewR3, EditOnReplacedFileDuringOpenGenerationIsMisattributed)
                          + "; owner's new tag still on new file=" + std::to_string (newTagOnFile) + "; offers: " + offered);
     CHECK_EQ (oldTagStill, 0);                     // the new file never carries the old item's data once the replacement is seen
     CHECK_EQ (newTagOnFile, 1);                    // the owner's edit on the new file stays on it
-    CHECK (offered.find (k + " replaced={\"collections\":[],\"tags\":[1]}") != std::string::npos);   // the old item's data is offered, alone
+    // the old item's data is offered, alone (N20 R4-01: the offer also names the event that made it)
+    CHECK (offered.find (k + " replaced={\"collections\":[],\"tags\":[1],\"source_event\":") != std::string::npos);
 }
 
 // R3-03 (comment reconstructed by the author: the reviewer's original lines here were lost when the file was copied):

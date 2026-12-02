@@ -377,6 +377,15 @@ DbResult Db::openSnapshot (const fs::RootRegistry& reg, const std::string& rootI
     return {};
 }
 
+DbResult Db::openMemory()
+{
+    close();
+    if (sqlite3_open_v2 (":memory:", &db_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK) { close(); return { false, SQLITE_CANTOPEN, "memory_open_failed" }; }
+    sqlite3_extended_result_codes (db_, 1);
+    path_.clear();
+    return exec ("PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;");
+}
+
 // ---- StoreLock
 std::unique_ptr<StoreLock> StoreLock::acquire (const std::string& dbPath, std::string& error)
 {

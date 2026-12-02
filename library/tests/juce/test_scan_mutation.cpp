@@ -225,7 +225,13 @@ TEST (TMUT, F_BackupDiagnoseAndUserDataWritesDuringAScan)
     const auto f = m.applyIndexEvents(); (void) f;
     {   // while the session is open: healthy (Linux) or reported in use (Windows sharing) - never "damaged"
         const auto d = app::diagnose (s8 (base / "Data"), 3);
-        if (! d.healthy && ! d.inUse) sldt::note ("open_session_diagnosis", d.json.substr (0, 400));
+        if (! d.healthy && ! d.inUse)
+        {   // N20: show WHY (store states and backup verdicts), not just the file list
+            std::string why; size_t at = 0;
+            for (const char* k : { "\"state\"", "\"restore_check\"", "\"advice\"" })
+                for (at = d.json.find (k); at != std::string::npos; at = d.json.find (k, at + 1)) why += d.json.substr (at, 160) + " | ";
+            sldt::note ("open_session_diagnosis", why.empty() ? d.json.substr (0, 400) : why.substr (0, 1500));
+        }
         CHECK (d.healthy || d.inUse);
     }
     CHECK_EQ (m.userData().db().scalarInt ("SELECT count(*) FROM tags").value_or (-1), (std::int64_t) writes);

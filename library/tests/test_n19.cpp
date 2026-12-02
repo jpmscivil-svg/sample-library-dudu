@@ -9,6 +9,7 @@
 #include <chrono>
 #include <functional>
 #include <map>
+#include <random>
 #include <thread>
 #include <set>
 
@@ -294,13 +295,17 @@ int competingChild (int argc, char** argv)
     {
         const fsys::path go (argv[4]);
         for (int i = 0; i < 4000 && ! fsys::exists (go); ++i) std::this_thread::sleep_for (std::chrono::milliseconds (1));   // start together
-        app::AppModel m; std::string err;
-        if (! m.open (argv[3], kExe, err)) { std::fprintf (stderr, "refused: %s\n", err.c_str()); return 10; }
-        const auto t0 = std::chrono::duration_cast<std::chrono::microseconds> (std::chrono::steady_clock::now().time_since_epoch()).count();
-        std::this_thread::sleep_for (std::chrono::milliseconds (300));            // hold the session while the other tries
-        const auto t1 = std::chrono::duration_cast<std::chrono::microseconds> (std::chrono::steady_clock::now().time_since_epoch()).count();
-        {   // N20: when the session was held (open .. just before close) - the test tells overlapping sessions from sequential ones
-            std::ofstream f (go.parent_path() / ("held-" + std::to_string (t0)), std::ios::binary); f << t0 << " " << t1;
+        auto us = [] { return (long long) std::chrono::duration_cast<std::chrono::microseconds> (std::chrono::steady_clock::now().time_since_epoch()).count(); };
+        const auto t0 = us();                                                     // N20 R4-05: taken BEFORE open (conservative)
+        long long t1 = 0;
+        {
+            app::AppModel m; std::string err;
+            if (! m.open (argv[3], kExe, err)) { std::fprintf (stderr, "refused: %s\n", err.c_str()); return 10; }
+            std::this_thread::sleep_for (std::chrono::milliseconds (300));        // hold the session while the other tries
+        }
+        t1 = us();                                                                // N20 R4-05: taken AFTER the session is gone
+        {   // when the session may have been held - the test tells overlapping sessions from sequential ones
+            std::ofstream f (go.parent_path() / ("held-" + std::to_string (std::random_device {}()) + "-" + std::to_string (t0)), std::ios::binary); f << t0 << " " << t1;
         }
         return 0;
     }
@@ -420,8 +425,10 @@ TEST (N19, E_CompetingFirstTimeOpensFromTwoProcesses)
             std::vector<std::pair<long long, long long>> held;
             for (auto& e : fsys::directory_iterator (base))
                 if (e.path().filename().string().rfind ("held-", 0) == 0) { std::ifstream f (e.path()); long long a0 = 0, a1 = 0; f >> a0 >> a1; held.push_back ({ a0, a1 }); }
-            const bool overlap = held.size() == 2 && held[0].first < held[1].second && held[1].first < held[0].second;
-            if (! overlap) { ++sequential; ok = 1; }
+            // N20 R4-05: both records are required (a missing one counts as overlapping = defect), and the intervals are
+            // conservative (from before open to after the session object is gone), so only clearly disjoint sessions pass
+            const bool disjoint = held.size() == 2 && (held[0].second < held[1].first || held[1].second < held[0].first);
+            if (disjoint) { ++sequential; ok = 1; }
         }
         (ok == 2 ? bothOk : ok == 1 ? oneOk : noneOk)++;
         // whatever happened, the folder is a valid library afterwards

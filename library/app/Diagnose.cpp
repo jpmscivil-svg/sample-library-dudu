@@ -216,33 +216,21 @@ std::vector<std::string> savedRootPaths (const std::string& json) { std::vector<
 // N20 R2-03: inside a saved root by its recorded path OR by its identity (renamed folder, other drive letter)
 bool insideSavedRoot (const std::string& path, const std::vector<SavedRoot>& roots, std::string& which)
 {
-    // N20 R3-07: fail CLOSED. If the folder's identity chain cannot be read - its last component is a link (symlink,
-    // junction, directory link: refused by the no-follow open) or it cannot be opened - it is NOT proven to lie outside
-    // the saved roots, so it is treated as inside one (nothing is created through a link that could lead into a source).
-    if (! fs::identityChainReadable (path)) { which = "(location not verifiable: a link or unreadable folder: " + path + ")"; return true; }
+    // N20 R3-07 / R4-02: fail CLOSED. Unless the folder is reached without a final link AND its whole ancestor chain to
+    // the volume root can be read, it is NOT proven to lie outside the saved roots, so it is treated as inside one.
+    if (! fs::identityChainProven (path)) { which = "(location not provable: a link, or an ancestor that cannot be read: " + path + ")"; return true; }
     for (auto& r : roots)
         if ((! r.path.empty() && fs::insideByIdentity (path, r.path)) || (r.haveId && fs::insideIdentity (path, r.id))) { which = r.path; return true; }
     return false;
 }
-// a backup is verified by a restore into a throw-away folder that is NOT inside any root it records
+// a backup is verified by a restore into a private IN-MEMORY database (N20 R4-02: no folder is created anywhere, so no
+// location has to be proven outside the saved roots - the read-only diagnostic writes nothing)
 std::string verifyBackup (const std::string& json, const std::vector<std::string>&)
 {
-    std::error_code ec;
-    const auto tmp = fsys::temp_directory_path (ec) / ("sld-verify-" + std::to_string (std::chrono::steady_clock::now().time_since_epoch().count()));
-    std::string which;
-    if (insideSavedRoot (s8 (tmp.parent_path()), savedRoots (json), which)) return "verification folder would be inside saved root " + which;
-    fsys::create_directories (tmp, ec);
-    std::string verdict = "unverified";
-    {
-        fs::RootRegistry vr; store::UserData u;
-        if (vr.add ("data", s8 (tmp), fs::RootKind::Data).ok && u.open (vr, "data").ok)
-        {
-            const auto r = u.importJson (json);
-            verdict = r.ok ? "verified" : "rejected: " + r.message;
-        }
-    }
-    fsys::remove_all (tmp, ec);
-    return verdict;
+    store::UserData u;
+    if (auto o = u.openInMemory(); ! o.ok) return "unverified: " + o.message;
+    const auto r = u.importJson (json);
+    return r.ok ? "verified" : "rejected: " + r.message;
 }
 } // namespace
 

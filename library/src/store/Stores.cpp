@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "Stores.h"
 #include "sd/Sha256.h"
 #include "util/MiniJson.h"
@@ -71,6 +72,14 @@ CREATE TABLE reattach_offers (id INTEGER PRIMARY KEY, location TEXT NOT NULL, re
 -- export, and never used, opened or offered as one. Nothing removes it automatically.
 CREATE TABLE invalid_publications (id INTEGER PRIMARY KEY, root_id TEXT NOT NULL, rel TEXT NOT NULL, abs_path TEXT NOT NULL,
   reason TEXT NOT NULL, at INTEGER NOT NULL);
+)SQL" },
+        { 5, R"SQL(
+-- N20 R4-03: location-scoped user data is looked up by (scope, key) and offers by location when index events are
+-- applied; without these, applying each event scanned the whole table. INDEXES ONLY: the tables are unchanged, so a
+-- backup written at version 4 has exactly this layout and is still accepted (see kSameTablesSince).
+CREATE INDEX item_tags_key ON item_tags (scope, key);
+CREATE INDEX collection_items_key ON collection_items (scope, key);
+CREATE INDEX reattach_offers_location ON reattach_offers (location);
 )SQL" } };
     return steps;
 }
@@ -198,6 +207,12 @@ ALTER TABLE index_events ADD COLUMN from_event INTEGER;
 CREATE INDEX index_events_scan ON index_events (scan_root, generation, kind);
 )SQL" } };
     return steps;
+}
+
+DbResult UserData::openInMemory()
+{
+    if (auto r = db_.openMemory(); ! r.ok) return r;
+    return migrate (db_, userDataMigrations(), version_);
 }
 
 DbResult UserData::open (const fs::RootRegistry& reg, const std::string& dataRootId, const std::string& rel, const std::vector<Migration>* extra)
@@ -368,7 +383,10 @@ DbResult UserData::importJson (const std::string& json, const RestoreLimits& lim
             return { false, 0, "unknown_key: " + kv.first };
     if (root.get ("format").s != "sld-userdata-backup") return { false, 0, "not_a_backup" };
     if (root.get ("store").s != "userdata") return { false, 0, "wrong_store" };
-    if (root.get ("schema_version").type != mj::Type::Int || root.get ("schema_version").i != version_) return { false, 0, "schema_version_mismatch" };
+    // N20 R4-03: versions from kSameTablesSince on differ only by indexes - their backups have this exact table layout
+    constexpr int kSameTablesSince = 4;
+    if (root.get ("schema_version").type != mj::Type::Int || root.get ("schema_version").i > version_
+        || root.get ("schema_version").i < std::min (version_, kSameTablesSince)) return { false, 0, "schema_version_mismatch" };
     const auto& tables = root.get ("tables"); const auto& manifest = root.get ("manifest");
     const auto& names = userDataTables();
     if (tables.type != mj::Type::Object || manifest.type != mj::Type::Object || tables.o.size() != names.size() || manifest.o.size() != names.size())

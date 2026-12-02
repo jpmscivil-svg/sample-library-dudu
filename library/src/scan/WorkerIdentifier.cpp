@@ -24,7 +24,7 @@ IdentifyResult WorkerIdentifier::identify (const IdentifyRequest& q)
         if (! lease) { r.status = IdentifyResult::Failed; r.detail = "no_worker: " + err; return r; }
         c = lease.get()->call (req, timeoutMs_);
         if (c.fatal()) lease.retire();
-        // N20 R3-03: a crash is charged to the file only if it happens again in a fresh worker
+        // N20 R3-03: a crash is charged to the file only if it happens again in another worker (the crashed one is retired first)
         if (c.kind != worker::CallResult::Crashed || attempt == 1) break;
     }
     if (c.fatal())

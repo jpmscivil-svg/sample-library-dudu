@@ -225,7 +225,9 @@ std::unique_ptr<Worker> Worker::spawn (const std::string& exe, const std::string
     if (pid == 0)
     {
         // child: async-signal-safe calls only
-        const char failed = 1;   // N20 R3-10: every early exit says so on the exec pipe (EOF alone means exec succeeded)
+        const char failed = 1;   // N20 R3-10: every early exit that runs code says so on the exec pipe. EOF means exec
+                                 // succeeded - or the child died by a signal before exec (R4-07): then its first call fails as
+                                 // Crashed, and a crash is charged to a file only if it repeats in another worker
         prctl (PR_SET_PDEATHSIG, SIGKILL);
         if (getppid() != parent) { ssize_t ig = ::write (execPipe[1], &failed, 1); (void) ig; _exit (70); }
         prctl (PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
@@ -512,7 +514,11 @@ Worker* WorkerPool::get (const std::string& role, std::string& error)
             if (! s.w->alive())
             {   // N20 R3-03: it died while idle (OOM killer, external kill): never hand it out (the next VALID file would be
                 // quarantined as its crash). The object is parked, not freed: a caller may still hold its pointer.
+                s.w->kill();                                                     // reaps the process (N20 R4-06)
                 deadIdle_.push_back (std::move (s.w)); cleanup (s); workers_.erase (it);
+                // N20 R4-06: bounded. A caller holds a get() pointer only for the duration of its own call sequence; after
+                // 16 later idle deaths the oldest parked object is certainly no longer in anyone's hands
+                if (deadIdle_.size() > 16) deadIdle_.erase (deadIdle_.begin());
                 break;                                                           // a fresh one is made below
             }
             return s.w.get();

@@ -257,7 +257,8 @@ void closeReadHandle (ReadHandle& h);
 bool insideByIdentity (const std::string& path, const std::string& container);
 // N20 R2-03: is `path` (or a folder above it) the folder with this identity - wherever that folder is now
 bool insideIdentity (const std::string& path, const FileIdentity& container);
-// N20 R3-07: can the identity chain of directory `path` be read (false if it cannot be opened without following a final
-// link - symlink, junction, directory link - or at all). Callers that must PROVE a location fail closed on false.
-bool identityChainReadable (const std::string& path);
+// N20 R3-07 / R4-02: true only if directory `path` is not reached through a final link (symlink, junction, directory
+// link) and its WHOLE ancestor chain up to the volume root could be opened. Callers that must PROVE a location (recover:
+// "not inside a saved root") fail closed on false.
+bool identityChainProven (const std::string& path);
 } // namespace sld::fs

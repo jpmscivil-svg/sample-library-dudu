@@ -33,6 +33,8 @@ class UserData
 public:
     DbResult open (const fs::RootRegistry& reg, const std::string& dataRootId, const std::string& rel = "userdata.sqlite",
                    const std::vector<Migration>* extraSteps = nullptr);
+    // N20 R4-02: the same schema in a private in-memory database (backup verification: nothing is written anywhere)
+    DbResult openInMemory();
     Db& db() { return db_; }
     int version() const { return version_; }
 

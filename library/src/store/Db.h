@@ -36,6 +36,8 @@ public:
 
     // Opens (creating if needed) `relPath` inside the data root `rootId` of `reg`.
     DbResult open (const fs::RootRegistry& reg, const std::string& rootId, const std::string& relPath);
+    // N20 R4-02: a private, empty in-memory database (nothing on disk) - used to verify a backup without creating a folder
+    DbResult openMemory();
     // N11 SLD-G1a-018 / N13 SLD-G1a-020: a private, read-only, in-memory snapshot of the database as SQLite would
     // recover it: the main file plus every COMMITTED transaction in the -wal (salts + cumulative checksums). Nothing is
     // created, locked or written. Both files are held open for the whole read (Windows: deny-write, so a live writer

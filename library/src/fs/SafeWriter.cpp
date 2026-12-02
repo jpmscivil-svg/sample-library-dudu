@@ -262,7 +262,7 @@ std::vector<FileIdentity> ancestorIdentities (const std::string& path)
     wchar_t buf[32768]; const DWORD n = GetFinalPathNameByHandleW (h.h, buf, 32768, FILE_NAME_NORMALIZED | VOLUME_NAME_GUID);
     if (n == 0 || n >= 32768) return out;
     std::wstring p (buf, n);
-    for (int depth = 0; depth < 256 && ! p.empty(); ++depth)
+    for (int depth = 0; depth < 4096 && ! p.empty(); ++depth)
     {
         HANDLE a = CreateFileW (p.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                                 FILE_FLAG_BACKUP_SEMANTICS, nullptr);
@@ -274,6 +274,34 @@ std::vector<FileIdentity> ancestorIdentities (const std::string& path)
         p = p.substr (0, cut == 48 ? 49 : cut);                     // keep the trailing backslash for the volume root
     }
     return out;
+}
+// N20 R4-02: the folder is not reached through a link (the no-follow open and the following open are the same folder,
+// and it is not itself a reparse point), and EVERY ancestor up to the volume root could be opened
+bool identityChainProvenImpl (const std::string& path)
+{
+    Handle nf = openRootDir (path);
+    if (! nf.valid()) return false;
+    HANDLE fh = CreateFileW (widen (path).c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                             FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (fh == INVALID_HANDLE_VALUE) return false;
+    Handle f (fh);
+    FileIdentity a, b; DWORD attrs = 0;
+    if (! identityOf (nf.h, a, &attrs) || ! identityOf (f.h, b) || ! (a == b) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+    wchar_t buf[32768]; const DWORD n = GetFinalPathNameByHandleW (f.h, buf, 32768, FILE_NAME_NORMALIZED | VOLUME_NAME_GUID);
+    if (n == 0 || n >= 32768) return false;
+    std::wstring p (buf, n);
+    for (int depth = 0; depth < 4096 && ! p.empty(); ++depth)
+    {
+        HANDLE x = CreateFileW (p.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (x == INVALID_HANDLE_VALUE) return false;
+        Handle xh (x); FileIdentity id; if (! identityOf (xh.h, id)) return false;
+        if (p.size() <= 49) return true;                            // the volume root was reached and opened
+        const auto cut = p.find_last_of (L'\\', p.back() == L'\\' ? p.size() - 2 : std::wstring::npos);
+        if (cut == std::wstring::npos || cut < 48) return false;
+        p = p.substr (0, cut == 48 ? 49 : cut);
+    }
+    return false;
 }
 } // namespace
 
@@ -423,7 +451,7 @@ Status lockRootAncestors (const RootRegistry& reg, HANDLE root, std::vector<Hand
     if (n == 0 || n >= 32768) return Status::fail ("final_path_failed", "root");
     const std::wstring before (buf, n);
     std::wstring p = before;
-    for (int depth = 0; depth < 256; ++depth)
+    for (int depth = 0; depth < 4096; ++depth)
     {
         if (p.size() <= 49) break;                                                  // volume root reached
         const auto cut = p.find_last_of (L'\\', p.back() == L'\\' ? p.size() - 2 : std::wstring::npos);
@@ -1125,7 +1153,7 @@ std::vector<FileIdentity> ancestorIdentities (const std::string& path)
 {
     std::vector<FileIdentity> out;
     Fd cur = openRootDir (path);
-    for (int depth = 0; cur.valid() && depth < 256; ++depth)
+    for (int depth = 0; cur.valid() && depth < 4096; ++depth)
     {
         struct stat st {}; if (::fstat (cur.fd, &st) != 0) break;
         const auto id = identityOf (st);
@@ -1136,6 +1164,26 @@ std::vector<FileIdentity> ancestorIdentities (const std::string& path)
         cur = std::move (up);
     }
     return out;
+}
+// N20 R4-02: the folder is not reached through a final link (no-follow and following opens are the same folder), and
+// EVERY ancestor up to "/" could be opened (a chain cut short by an unreadable folder or by depth proves nothing)
+bool identityChainProvenImpl (const std::string& path)
+{
+    Fd cur = openRootDir (path);
+    Fd f (::open (path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (! cur.valid() || ! f.valid()) return false;
+    struct stat a {}, b {};
+    if (::fstat (cur.fd, &a) != 0 || ::fstat (f.fd, &b) != 0 || ! (identityOf (a) == identityOf (b))) return false;
+    for (int depth = 0; depth < 4096; ++depth)
+    {
+        struct stat st {}; if (::fstat (cur.fd, &st) != 0) return false;
+        Fd up (::openat (cur.fd, "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        if (! up.valid()) return false;
+        struct stat su {}; if (::fstat (up.fd, &su) != 0) return false;
+        if (identityOf (su) == identityOf (st)) return true;      // "/" reached
+        cur = std::move (up);
+    }
+    return false;
 }
 
 bool containedPosix (int dirfd, const FileIdentity& rootId)
@@ -1856,7 +1904,7 @@ WriteResult SafeWriter::replaceOwn (const std::string& rootId, const std::string
 { std::vector<CreatedDir> d; auto r = writeImpl (reg_, rootId, rel, vectorProducer (bytes), {}, true, testHook, &d); recordWrite (rootId, r, d); return r; }
 #endif
 
-bool identityChainReadable (const std::string& path) { return ! ancestorIdentities (path).empty(); }
+bool identityChainProven (const std::string& path) { return identityChainProvenImpl (path); }
 bool insideIdentity (const std::string& path, const FileIdentity& container)
 {
     const auto chain = ancestorIdentities (path);
