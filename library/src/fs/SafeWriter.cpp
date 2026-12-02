@@ -606,7 +606,7 @@ std::string residueText (const std::vector<std::string>& f)
 }
 } // namespace
 
-ReadHandle openReadBeneath (const std::string& rootPath, const FileIdentity& rootId, const std::string& rel)
+ReadHandle openReadBeneath (const std::string& rootPath, const FileIdentity& rootId, const std::string& rel, bool allowRename)
 {
     ReadHandle r;
     std::vector<std::string> comps;
@@ -628,7 +628,7 @@ ReadHandle openReadBeneath (const std::string& rootPath, const FileIdentity& roo
         cur = std::move (next);
     }
     LONG st = 0;
-    Handle f = openRel (cur.h, widen (comps.back()), FILE_READ_DATA | FILE_READ_ATTRIBUTES, kFILE_OPEN, kFILE_NON_DIRECTORY_FILE, FILE_SHARE_READ, &st);
+    Handle f = openRel (cur.h, widen (comps.back()), FILE_READ_DATA | FILE_READ_ATTRIBUTES, kFILE_OPEN, kFILE_NON_DIRECTORY_FILE, FILE_SHARE_READ | (allowRename ? FILE_SHARE_DELETE : 0), &st);
     if (! f.valid())
     {
         r.status = Status::fail (st == (LONG) 0xC0000043 ? "busy" : (st == (LONG) 0xC0000034 || st == (LONG) 0xC000003A) ? "missing"
@@ -684,6 +684,13 @@ SafeWriter::DirResult SafeWriter::makePrivateDir (const std::string& rootId, con
     if (auto s = splitRelativePath (rel, comps); ! s.ok) { d.status = s; return d; }
     OpenedParent parent;
     if (auto s = openParentChain (reg_, *root, comps, true, parent); ! s.ok) { d.status = s; return d; }
+    {   // N18 (ADV18-11): ownership needs stable file identities. FAT/exFAT derive file ids from directory-entry
+        // positions (reused at once) and tunnel creation times, so a foreign object could match a record there:
+        // private (staging / scratch) folders are refused on volumes without persistent file ids.
+        DWORD fsFlags = 0;
+        if (! GetVolumeInformationByHandleW (parent.dir.h, nullptr, 0, nullptr, nullptr, &fsFlags, nullptr, 0) || ! (fsFlags & FILE_SUPPORTS_OPEN_BY_FILE_ID))
+        { d.status = Status::fail ("unstable_file_identities", rel + " (this file system has no persistent file ids, e.g. FAT/exFAT)"); return d; }
+    }
     LONG st = 0;
     Handle h = openRel (parent.dir.h, parent.leaf, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_OWNER | WRITE_DAC,
                         kFILE_CREATE, kFILE_DIRECTORY_FILE, kLockShare, &st);
@@ -700,7 +707,9 @@ SafeWriter::DirResult SafeWriter::makePrivateDir (const std::string& rootId, con
         if (rc != ERROR_SUCCESS) { d.status = Status::fail ("label_failed", std::to_string (rc)); return d; }
     }
     if (! containedWin (parent.dir.h, root->identity)) { deleteByHandle (h.h); d.status = Status::fail ("containment_changed", rel); return d; }
-    openLedger (rootId, rel, d.identity);
+    const std::int64_t born = bornOf (h.h);
+    if (born == 0) { d.status = Status::fail ("creation_time_unavailable", rel); return d; }
+    openLedger (rootId, rel, d.identity, born);
     d.token = randomToken() + randomToken();
     {
         const auto wr = createNew (rootId, rel + "/.sld-owned", std::vector<std::uint8_t> (d.token.begin(), d.token.end()));
@@ -740,6 +749,7 @@ Status SafeWriter::removeOwnedTree (const std::string& rootId, const std::string
     Ledger l; std::string inside;
     const bool haveLedger = findLedger (rootId, rel, l, inside) && inside.empty() && l.owned == expected;
     if (! haveLedger) l.entries.clear();                          // no ownership record: nothing is removed
+    if (haveLedger && (l.ownedBorn == 0 || l.ownedBorn != bornOf (h.h))) return Status::fail ("not_owned", rel + " (identity differs from the ownership record)");
     OwnedWalk w { reg_, l.entries, true, {} };
     if (! walkOwnedWin (w, h.h, "", rel + "/", 0, widen (".sld-owned")))
         return Status::fail ("foreign_residue_retained", residueText (w.foreign));   // marker kept: ownership stays provable
@@ -760,6 +770,45 @@ Status SafeWriter::removeOwnedTree (const std::string& rootId, const std::string
     }
     if (! deleteByHandle (h.h)) return Status::fail ("foreign_residue_retained", rel + " (not empty)");
     dropLedger (rootId, expected);
+    return Status::good();
+}
+
+// N18 (ADV18-6/8): a publication is exactly what the app wrote. After the rename every app-written file of the
+// publication is re-opened at its destination (deny-write while it is read), must still be the recorded object, and
+// must hash to the SHA-256 recorded when the app wrote it; otherwise the publication is moved back.
+std::string hashHandleWin (HANDLE f)
+{
+    sd::Sha256 sha; std::vector<std::uint8_t> buf (1 << 20); LARGE_INTEGER zero {};
+    if (! SetFilePointerEx (f, zero, nullptr, FILE_BEGIN)) return {};
+    for (;;) { DWORD got = 0; if (! ReadFile (f, buf.data(), (DWORD) buf.size(), &got, nullptr)) return {}; if (got == 0) break; sha.update (buf.data(), got); }
+    return sha.finishHex();
+}
+Status contentFileWin (HANDLE parent, const std::wstring& name, const SafeWriter::OwnedEntry& e, const std::string& shown)
+{
+    Handle f = openRel (parent, name, FILE_READ_DATA | FILE_READ_ATTRIBUTES, kFILE_OPEN, kFILE_NON_DIRECTORY_FILE, FILE_SHARE_READ | FILE_SHARE_DELETE);
+    FileIdentity id; DWORD a = 0, l = 0;
+    if (! f.valid() || ! identityOf (f.h, id, &a, &l) || id != e.id || l != 1 || (a & FILE_ATTRIBUTE_REPARSE_POINT)) return Status::fail ("content_changed", shown + " (missing, busy or replaced)");
+    if (e.sha.empty() || hashHandleWin (f.h) != e.sha) return Status::fail ("content_changed", shown + " (bytes differ from what the app wrote and verified)");
+    return Status::good();
+}
+Status contentCheckWin (HANDLE dirRoot, HANDLE fileParent, const std::wstring& fileLeaf, bool isDir, const std::map<std::string, SafeWriter::OwnedEntry>& entries,
+                        const std::string& inside, const std::string& shown)
+{
+    if (! isDir) return contentFileWin (fileParent, fileLeaf, entries.at (inside), shown);
+    const std::string prefix = inside.empty() ? std::string() : inside + "/";
+    for (auto& [k, e] : entries)
+    {
+        if (e.dir || k.size() <= prefix.size() || k.compare (0, prefix.size(), prefix) != 0) continue;
+        std::vector<std::string> parts; { std::string cur; for (char c : k.substr (prefix.size())) { if (c == '/') { parts.push_back (cur); cur.clear(); } else cur += c; } parts.push_back (cur); }
+        std::vector<Handle> chain; HANDLE at = dirRoot;
+        for (size_t i = 0; i + 1 < parts.size(); ++i)
+        {
+            Handle n = openRel (at, widen (parts[i]), FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES, kFILE_OPEN, kFILE_DIRECTORY_FILE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+            if (! n.valid()) return Status::fail ("content_changed", shown + "/" + k.substr (prefix.size()) + " (missing)");
+            at = n.h; chain.push_back (std::move (n));
+        }
+        if (auto st = contentFileWin (at, widen (parts.back()), e, shown + "/" + k.substr (prefix.size())); ! st.ok) return st;
+    }
     return Status::good();
 }
 
@@ -784,6 +833,7 @@ Status SafeWriter::publishOwned (const std::string& rootId, const std::string& f
     const bool isDir = (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
     if (! inside.empty() && (l.entries.at (inside).dir != isDir || (l.entries.at (inside).born == 0 || l.entries.at (inside).born != bornOf (h.h))))
         return Status::fail ("not_owned", fromRel + " (identity differs from the ownership record)");
+    if (inside.empty() && (! isDir || l.ownedBorn == 0 || l.ownedBorn != bornOf (h.h))) return Status::fail ("not_owned", fromRel + " (identity differs from the ownership record)");
     const std::string key = inside.empty() ? std::string() : inside + "/";
     auto validate = [&]() -> Status
     {   // N18 self-review: identity and link count are RE-READ through the handle each time (a link added after the
@@ -814,6 +864,7 @@ Status SafeWriter::publishOwned (const std::string& rootId, const std::string& f
     };
     if (! containedWin (to.dir.h, root->identity)) return back ("containment_changed", toRel + " (after publish)");
     if (auto s = validate(); ! s.ok) return back ("foreign_content", s.detail + " (inserted during publication)");
+    if (auto s = contentCheckWin (h.h, to.dir.h, to.leaf, isDir, l.entries, inside, toRel); ! s.ok) return back ("content_changed", s.detail);
     ledgerMoved (rootId, fromRel, toRel, l, inside);
     return Status::good();
 }
@@ -1221,8 +1272,9 @@ std::string residueTextP (const std::vector<std::string>& f)
 }
 } // namespace
 
-ReadHandle openReadBeneath (const std::string& rootPath, const FileIdentity& rootId, const std::string& rel)
+ReadHandle openReadBeneath (const std::string& rootPath, const FileIdentity& rootId, const std::string& rel, bool allowRename)
 {
+    (void) allowRename;   // POSIX cannot deny writes; nothing to share
     ReadHandle r;
     std::vector<std::string> comps;
     if (auto s = splitRelativePath (rel, comps); ! s.ok) { r.status = s; return r; }
@@ -1294,7 +1346,9 @@ SafeWriter::DirResult SafeWriter::makePrivateDir (const std::string& rootId, con
     if (! h.valid() || ::fstat (h.fd, &st) != 0) { d.status = Status::fail ("create_failed", rel); return d; }
     d.identity = sld::fs::identityOf (st);
     if (! containedPosix (parent.fd, root->identity)) { ::unlinkat (parent.fd, comps.back().c_str(), AT_REMOVEDIR); d.status = Status::fail ("containment_changed", rel); return d; }
-    openLedger (rootId, rel, d.identity);
+    const std::int64_t born = bornOfFd (h.fd);   // N18 (ADV18-1): the owned folder's own creation instant
+    if (born == 0) { d.status = Status::fail ("creation_time_unavailable", rel + " (this file system records no creation time)"); return d; }
+    openLedger (rootId, rel, d.identity, born);
     d.token = randomToken() + randomToken();
     {
         const auto wr = createNew (rootId, rel + "/.sld-owned", std::vector<std::uint8_t> (d.token.begin(), d.token.end()));
@@ -1334,6 +1388,7 @@ Status SafeWriter::removeOwnedTree (const std::string& rootId, const std::string
     Ledger l; std::string inside;
     const bool haveLedger = findLedger (rootId, rel, l, inside) && inside.empty() && l.owned == expected;
     if (! haveLedger) l.entries.clear();                          // no ownership record: nothing is removed
+    if (haveLedger && (l.ownedBorn == 0 || l.ownedBorn != bornOfFd (h.fd))) return Status::fail ("not_owned", rel + " (identity differs from the ownership record)");
     OwnedWalkP w { reg_, l.entries, true, {} };
     if (! walkOwnedP (w, h.fd, "", rel + "/", 0, ".sld-owned"))
         return Status::fail ("foreign_residue_retained", residueTextP (w.foreign));   // marker kept: ownership stays provable
@@ -1349,10 +1404,54 @@ Status SafeWriter::removeOwnedTree (const std::string& rootId, const std::string
                 return Status::fail ("foreign_residue_retained", rel + "/.sld-owned: " + why);
         }
     }
-    struct stat again {};
-    if (::fstatat (parent.fd, comps.back().c_str(), &again, AT_SYMLINK_NOFOLLOW) != 0 || sld::fs::identityOf (again) != expected) return Status::fail ("not_owned", rel);
-    if (::unlinkat (parent.fd, comps.back().c_str(), AT_REMOVEDIR) != 0) return Status::fail ("foreign_residue_retained", rel + " (not empty)");
+    {   // N18 (ADV18-4): the owned folder itself is removed like every other entry: moved to a private name, proved
+        // (identity + creation instant), then removed; anything else is put back and reported
+        h = Fd();
+        std::string why; const OwnedEntry self { expected, true, l.ownedBorn, {} };
+        if (! unlinkVerifiedP (parent.fd, comps.back(), self, why)) return Status::fail ("foreign_residue_retained", rel + " (" + why + ")");
+    }
     dropLedger (rootId, expected);
+    return Status::good();
+}
+
+// N18 (ADV18-6/8): see contentCheckWin. POSIX cannot deny writes while a file is read: a change DURING the final
+// read can go unnoticed (disclosed; Linux is CI-only).
+Status contentFileP (int parentFd, const std::string& name, const SafeWriter::OwnedEntry& e, const std::string& shown)
+{
+    Fd f (::openat (parentFd, name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
+    struct stat st {};
+    if (! f.valid() || ::fstat (f.fd, &st) != 0 || ! S_ISREG (st.st_mode) || identityOf (st) != e.id || st.st_nlink != 1) return Status::fail ("content_changed", shown + " (missing or replaced)");
+    sd::Sha256 sha; std::vector<std::uint8_t> buf (1 << 20);
+    for (;;)
+    {
+        const ssize_t n = ::read (f.fd, buf.data(), buf.size());
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return Status::fail ("content_changed", shown + " (unreadable)");
+        if (n == 0) break;
+        sha.update (buf.data(), (size_t) n);
+    }
+    if (e.sha.empty() || sha.finishHex() != e.sha) return Status::fail ("content_changed", shown + " (bytes differ from what the app wrote and verified)");
+    return Status::good();
+}
+Status contentCheckP (int parentFd, const std::string& leaf, bool isDir, const std::map<std::string, SafeWriter::OwnedEntry>& entries, const std::string& inside, const std::string& shown)
+{
+    if (! isDir) return contentFileP (parentFd, leaf, entries.at (inside), shown);
+    Fd root (::openat (parentFd, leaf.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    if (! root.valid()) return Status::fail ("content_changed", shown + " (missing)");
+    const std::string prefix = inside.empty() ? std::string() : inside + "/";
+    for (auto& [k, e] : entries)
+    {
+        if (e.dir || k.size() <= prefix.size() || k.compare (0, prefix.size(), prefix) != 0) continue;
+        std::vector<std::string> parts; { std::string cur; for (char c : k.substr (prefix.size())) { if (c == '/') { parts.push_back (cur); cur.clear(); } else cur += c; } parts.push_back (cur); }
+        std::vector<Fd> chain; int at = root.fd;
+        for (size_t i = 0; i + 1 < parts.size(); ++i)
+        {
+            Fd n (::openat (at, parts[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+            if (! n.valid()) return Status::fail ("content_changed", shown + "/" + k.substr (prefix.size()) + " (missing)");
+            at = n.fd; chain.push_back (std::move (n));
+        }
+        if (auto st = contentFileP (at, parts.back(), e, shown + "/" + k.substr (prefix.size())); ! st.ok) return st;
+    }
     return Status::good();
 }
 
@@ -1376,6 +1475,7 @@ Status SafeWriter::publishOwned (const std::string& rootId, const std::string& f
     const bool isDir = S_ISDIR (e.st_mode);
     if (! inside.empty() && (l.entries.at (inside).dir != isDir || (l.entries.at (inside).born == 0 || l.entries.at (inside).born != bornAt (from.fd, fc.back().c_str(), 0))))
         return Status::fail ("not_owned", fromRel + " (identity differs from the ownership record)");
+    if (inside.empty() && (! isDir || l.ownedBorn == 0 || l.ownedBorn != bornAt (from.fd, fc.back().c_str(), 0))) return Status::fail ("not_owned", fromRel + " (identity differs from the ownership record)");
     const std::string key = inside.empty() ? std::string() : inside + "/";
     auto validate = [&] (int parentFd, const std::string& leaf, const std::string& shown) -> Status
     {
@@ -1425,6 +1525,7 @@ Status SafeWriter::publishOwned (const std::string& rootId, const std::string& f
     };
     if (! containedPosix (to.fd, root->identity)) return back ("containment_changed", toRel + " (after publish)");
     if (auto s = validate (to.fd, tc.back(), toRel); ! s.ok) return back ("foreign_content", s.detail + " (inserted during publication)");
+    if (auto s = contentCheckP (to.fd, tc.back(), isDir, l.entries, inside, toRel); ! s.ok) return back ("content_changed", s.detail);
     ledgerMoved (rootId, fromRel, toRel, l, inside);
     return Status::good();
 }
@@ -1447,23 +1548,23 @@ bool insideByIdentity (const std::string& path, const std::string& container)
 
 // reads the ownership marker of an owned directory (a small file we wrote; links are refused by the caller's walk)
 // ---- N15 SLD-G1a-021: ownership ledger (in memory, per SafeWriter)
-void SafeWriter::openLedger (const std::string& rootId, const std::string& rel, const FileIdentity& owned) const
+void SafeWriter::openLedger (const std::string& rootId, const std::string& rel, const FileIdentity& owned, std::int64_t ownedBorn) const
 {
     std::lock_guard<std::mutex> g (ledgerMu_);
     ledgers_.erase (std::remove_if (ledgers_.begin(), ledgers_.end(), [&] (const Ledger& l) { return (l.rootId == rootId && l.rel == rel) || l.owned == owned; }), ledgers_.end());
-    ledgers_.push_back ({ rootId, rel, owned, {} });
+    ledgers_.push_back ({ rootId, rel, owned, ownedBorn, {} });
 }
-void SafeWriter::recordCreated (const std::string& rootId, const std::string& rel, const FileIdentity& id, bool dir, std::int64_t born) const
+void SafeWriter::recordCreated (const std::string& rootId, const std::string& rel, const FileIdentity& id, bool dir, std::int64_t born, const std::string& sha) const
 {
     std::lock_guard<std::mutex> g (ledgerMu_);
     for (auto& l : ledgers_)
         if (l.rootId == rootId && rel.size() > l.rel.size() + 1 && rel.compare (0, l.rel.size() + 1, l.rel + "/") == 0)
-            l.entries[rel.substr (l.rel.size() + 1)] = { id, dir, born };
+            l.entries[rel.substr (l.rel.size() + 1)] = { id, dir, born, sha };
 }
 void SafeWriter::recordWrite (const std::string& rootId, const WriteResult& r, const std::vector<CreatedDir>& dirs) const
 {
     for (auto& d : dirs) recordCreated (rootId, d.rel, d.id, true, d.born);   // directories this call created exclusively
-    if (r.status.ok) recordCreated (rootId, r.finalRelPath, r.identity, false, r.born);
+    if (r.status.ok) recordCreated (rootId, r.finalRelPath, r.identity, false, r.born, r.sha256Hex);
 }
 bool SafeWriter::findLedger (const std::string& rootId, const std::string& rel, Ledger& out, std::string& inside) const
 {

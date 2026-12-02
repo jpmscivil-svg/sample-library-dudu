@@ -178,16 +178,19 @@ public:
 
     // an ownership record is the object's identity PLUS its creation instant, both read through the handle of the object
     // the app created: a later object that reuses the same identity number (POSIX inode reuse) never matches it
-    struct OwnedEntry { FileIdentity id; bool dir = false; std::int64_t born = 0; };
-    struct Ledger { std::string rootId, rel; FileIdentity owned; std::map<std::string, OwnedEntry> entries; };
+    // N18: a file record also holds the SHA-256 of the bytes the app wrote (read back after fsync); publication
+    // re-hashes every published file at its destination and moves the publication back if any differs
+    struct OwnedEntry { FileIdentity id; bool dir = false; std::int64_t born = 0; std::string sha; };
+    // N18 (ADV18-1): the owned folder's own creation instant is part of its record too
+    struct Ledger { std::string rootId, rel; FileIdentity owned; std::int64_t ownedBorn = 0; std::map<std::string, OwnedEntry> entries; };
     struct CreatedDir { std::string rel; FileIdentity id; std::int64_t born = 0; };
 
 private:
     const RootRegistry& reg_;
     mutable std::mutex ledgerMu_;
     mutable std::vector<Ledger> ledgers_;
-    void openLedger (const std::string& rootId, const std::string& rel, const FileIdentity& owned) const;
-    void recordCreated (const std::string& rootId, const std::string& rel, const FileIdentity& id, bool dir, std::int64_t born) const;
+    void openLedger (const std::string& rootId, const std::string& rel, const FileIdentity& owned, std::int64_t ownedBorn) const;
+    void recordCreated (const std::string& rootId, const std::string& rel, const FileIdentity& id, bool dir, std::int64_t born, const std::string& sha = {}) const;
     void recordWrite (const std::string& rootId, const WriteResult& r, const std::vector<CreatedDir>& dirs) const;
     // copy of the ledger of `rel` (whole owned dir) or of the ledger containing it; prefix = rel inside the owned dir
     bool findLedger (const std::string& rootId, const std::string& rel, Ledger& out, std::string& inside) const;
@@ -206,7 +209,9 @@ struct ReadHandle
     std::intptr_t native = -1;     // Windows HANDLE / POSIX fd; close with closeReadHandle
     FileIdentity identity;
 };
-ReadHandle openReadBeneath (const std::string& rootPath, const FileIdentity& rootId, const std::string& rel);
+// allowRename (Windows): FILE_SHARE_DELETE is added so the app can rename the file it holds (publication) while
+// writes stay denied; never used for source roots.
+ReadHandle openReadBeneath (const std::string& rootPath, const FileIdentity& rootId, const std::string& rel, bool allowRename = false);
 void closeReadHandle (ReadHandle& h);
 
 // True if directory `path` is `container` or lies inside it, decided by IDENTITY along the real ancestor chain (links,

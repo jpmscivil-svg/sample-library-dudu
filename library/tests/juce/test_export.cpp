@@ -506,7 +506,7 @@ TEST (Export, N17_023_OccupiedStagedTargetIsNeverOverwritten)
     for (auto& i : r.issues) sldt::note ("issue", i.where + " " + i.code + " " + i.detail.substr (0, 120));
     noteRetained (r);
     expectIntact (foreign, "foreign_kit");
-    if (r.ok) { std::vector<sd::MonolithEntry> es; juce::StringArray pr; CHECK (sd::validateMonolith (jf (W.exp1 / "Occupied.dudukitz"), es, pr)); }
+    CHECK (! r.ok); CHECK (! fsys::exists (W.exp1 / "Occupied.dudukitz"));   // exclusive creation refuses the taken name
 }
 
 // the app's archive is replaced by a foreign file after it was written: never published, the foreign file never deleted
@@ -602,4 +602,173 @@ TEST (Export, N17_023_ArchiveBytesEqualThePinnedCoreWriter)
     sldt::note ("sizes", std::to_string (a.size()) + " / " + std::to_string (b.size()));
     CHECK (! a.empty()); CHECK (a == b);
     sldt::note ("copied_shared", std::to_string (r.copied) + " / " + std::to_string (r.shared));
+}
+
+// ================================================================================================= ADV18 (N18 review)
+// Independent adversarial review of d6d383b. A test that demonstrates a counterexample FAILS against d6d383b.
+namespace
+{
+std::string adv18Bytes (const fsys::path& p) { std::ifstream f (p, std::ios::binary); return std::string ((std::istreambuf_iterator<char> (f)), {}); }
+void adv18Notes (const kit::ExportResult& r, const std::string& tag)
+{
+    for (auto& i : r.issues) sldt::note (tag + "_issue", i.where + " " + i.code + " " + i.detail.substr (0, 160));
+    for (auto& i : r.retained) sldt::note (tag + "_retained", i.where + " " + i.code + " " + i.detail.substr (0, 160));
+}
+// G6 oracle: if an archive was published it must be exactly the verified bytes and accepted by the pinned validator
+void expectPublishedIsVerified (const kit::ExportResult& r, const fsys::path& pub, const std::string& verified)
+{
+    sldt::note ("export", r.ok ? "ok (published)" : "refused");
+    if (! fsys::exists (pub)) { CHECK (! r.ok); return; }
+    const auto got = adv18Bytes (pub);
+    std::vector<sd::MonolithEntry> es; juce::StringArray pr;
+    const bool core = sd::validateMonolith (jf (pub), es, pr);
+    sldt::note ("published_vs_verified_bytes", std::to_string (got.size()) + " / " + std::to_string (verified.size()) + (got == verified ? " (equal)" : " (DIFFERENT)"));
+    sldt::note ("pinned_core_validator_on_published", core ? "accepted" : "REJECTED: " + pr.joinIntoString ("; ").toStdString());
+    CHECK (got == verified);
+    CHECK (core);
+}
+} // namespace
+
+// ADV18-6 (G6). The verified archive is released before publication: the held read handle is CLOSED ("publication
+// needs the file un-held") and publishOwned re-checks identity and link count only - never the bytes. A change of the
+// staged archive between its verification and the rename is published. Windows: between closeReadHandle(ah) and
+// publishOwned's open nothing denies writing; publishOwned's own handle shares READ|WRITE.
+TEST (Export, ADV18_ArchiveChangedAfterVerificationIsPublished)
+{
+    World W ("x-adv18-postverify");
+    auto B = buildKit (W);
+    kit::Exporter x (W.reg, *W.w, *W.pool, "data");
+    fsys::path stagedDir; std::string verified;
+    x.testHook = [&] (const std::string& stage, const std::string& abs)
+    {
+        if (stage == "staged") stagedDir = fsys::path (abs);
+        if (stage == "scratch") verified = adv18Bytes (stagedDir / "kit.dudukitz");      // after the hash re-check
+    };
+    W.w->testHook = [&] (const std::string& at)
+    {
+        if (at != "publish_validated" || stagedDir.empty()) return;
+        std::ofstream o (stagedDir / "kit.dudukitz", std::ios::binary | std::ios::app); o << "BYTES APPENDED AFTER VERIFICATION";
+    };
+    auto r = x.monolith (B.kit, "exp1", "PostVerify.dudukitz");
+    W.w->testHook = nullptr;
+    adv18Notes (r, "monolith");
+    expectPublishedIsVerified (r, W.exp1 / "PostVerify.dudukitz", verified);
+}
+
+// ADV18-7 (G6, POSIX; on Windows the held handle denies writing in this window). Extraction reads only the entries
+// listed by the earlier path-based validateMonolith; bytes changed after the hash re-check outside those entries
+// (here: appended) are never seen and are published.
+TEST (Export, ADV18_ArchiveChangedDuringExtractionIsPublished)
+{
+    World W ("x-adv18-extract");
+    auto B = buildKit (W);
+    kit::Exporter x (W.reg, *W.w, *W.pool, "data");
+    fsys::path stagedDir; std::string verified;
+    x.testHook = [&] (const std::string& stage, const std::string& abs)
+    {
+        if (stage == "staged") stagedDir = fsys::path (abs);
+        if (stage == "scratch")
+        {
+            verified = adv18Bytes (stagedDir / "kit.dudukitz");
+            std::ofstream o (stagedDir / "kit.dudukitz", std::ios::binary | std::ios::app); o << "TRAILING";
+        }
+    };
+    auto r = x.monolith (B.kit, "exp1", "Extract.dudukitz");
+    adv18Notes (r, "monolith");
+    expectPublishedIsVerified (r, W.exp1 / "Extract.dudukitz", verified);
+}
+
+// ADV18-8. Same gap for the collected folder: the staged samples are verified (worker ContentHash + PcmId), then
+// publishOwned validates names/identities only; a sample changed in place before the rename is published.
+TEST (Export, ADV18_CollectedSampleChangedAfterVerificationIsPublished)
+{
+    World W ("x-adv18-collected");
+    auto B = buildKit (W);
+    kit::Exporter x (W.reg, *W.w, *W.pool, "data");
+    fsys::path stageAbs; fsys::path changed;
+    x.testHook = [&] (const std::string& stage, const std::string& abs) { if (stage == "staged") stageAbs = fsys::path (abs); };
+    W.w->testHook = [&] (const std::string& at)
+    {
+        if (at != "publish_validated" || stageAbs.empty() || ! changed.empty()) return;
+        for (auto& e : fsys::recursive_directory_iterator (stageAbs))
+            if (e.path().extension() == ".wav") { changed = e.path().filename(); std::fstream f (e.path(), std::ios::in | std::ios::out | std::ios::binary); f.seekp (300); f.put ('\x5a'); f.put ('\x5a'); break; }
+    };
+    auto r = x.collected (B.kit, "exp1", "Collected");
+    W.w->testHook = nullptr;
+    adv18Notes (r, "collected");
+    sldt::note ("changed_in_staging", changed.string());
+    if (r.ok)
+    {
+        sd::LoadReport lr; auto k2 = sd::kitFromJson (jf (W.exp1 / "Collected" / "Asset Test Kit.dudukit").loadFileAsString(), lr);
+        int bad = 0;
+        for (int p = 0; p < sd::kMaxPads; ++p)
+            for (size_t l = 0; l < k2.pads[(size_t) p].layers.size(); ++l)
+            {
+                const auto f = jf (W.exp1 / "Collected").getChildFile (k2.pads[(size_t) p].layers[l].sample.relPath);
+                if (sd::fileSha256 (f) != B.kit.pads[(size_t) p].layers[l].sample.fileHash) { ++bad; sldt::note ("published_hash_mismatch", f.getFullPathName().toStdString()); }
+            }
+        sldt::note ("published_layers_not_matching_their_recorded_hash", std::to_string (bad));
+        CHECK_EQ (bad, 0);
+    }
+}
+
+// held (G6): a source changed in place between the planning pass and the streaming pass WITH the same size and the
+// same CRC-32 (5-byte XOR with the CRC generator) passes the producer's size/CRC check; the extraction re-verification
+// (ContentHash) must refuse it and nothing is published
+TEST (Export, ADV18_SourceChangedWithSameCrcBetweenPassesIsNotPublished)
+{
+    World W ("x-adv18-crc");
+    auto B = buildKit (W);
+    kit::Exporter x (W.reg, *W.w, *W.pool, "data");
+    bool armed = false, done = false;
+    const auto kick = W.src / "Kicks" / "kick.wav";
+    x.testHook = [&] (const std::string& stage, const std::string&) { if (stage == "validated") armed = true; };
+    W.w->testHook = [&] (const std::string& at)
+    {
+        if (! armed || done || at != "after_first_chunk") return;
+        done = true;                                       // the archive stream has started; kick.wav is streamed next
+        const std::uint8_t pat[5] = { 0x41, 0x06, 0x71, 0xDB, 0x01 };
+        std::fstream f (kick, std::ios::in | std::ios::out | std::ios::binary);
+        for (int i = 0; i < 5; ++i) { f.seekg (2000 + i); const int c = f.get(); f.seekp (2000 + i); f.put ((char) (c ^ pat[i])); }
+    };
+    const auto before = sd::fileSha256 (jf (kick));
+    auto r = x.monolith (B.kit, "exp1", "SameCrc.dudukitz");
+    W.w->testHook = nullptr;
+    adv18Notes (r, "monolith");
+    sldt::note ("source_changed", sd::fileSha256 (jf (kick)) != before ? "yes (same size, same CRC-32)" : "no");
+    CHECK (done);
+    CHECK (! r.ok);
+    CHECK (! fsys::exists (W.exp1 / "SameCrc.dudukitz"));
+}
+
+// held (G6): duplicate samples (dedup), case-insensitive name collisions, a stem that already looks like a collision
+// suffix, a stem with a trailing space and characters the core strips: the library archive equals the pinned core writer's
+TEST (Export, ADV18_ArchiveEqualsCoreWithDuplicatesAndNameCollisions)
+{
+    World W ("x-adv18-names");
+    const double r = 48000;
+    const std::vector<fsys::path> files = { W.src / "A" / "kick.wav", W.src / "B" / "kick.wav", W.src / "C" / "KICK.wav",
+                                            W.src / "D" / "x .wav", W.src / "E" / "a#b,c;d.wav", W.src / "F" / "kick-2.wav" };
+    // (a reserved Windows name such as CON.wav is refused earlier by the library's path rules: not reachable here)
+    for (size_t i = 0; i < files.size(); ++i) sldj::writeAudio (jf (files[i]), { sldj::noise (3000, (unsigned) (21 + i)) }, r, 16);
+    sd::Kit k = sd::Kit::makeDefault(); k.name = "Names";
+    for (auto& p : k.pads) { p.used = false; p.layers.clear(); }
+    for (size_t i = 0; i <= files.size(); ++i)
+    {
+        auto& p = k.pads[i]; p.used = true; p.notes = { { 36 + (int) i, 0 } };
+        sd::Layer l; l.sample.absPath = jf (files[i == files.size() ? 0 : i]).getFullPathName(); p.layers = { l };   // last pad: duplicate
+    }
+    CHECK (identifyKit (W, k));
+    kit::Exporter x (W.reg, *W.w, *W.pool, "data");
+    auto res = x.monolith (k, "exp1", "Names.dudukitz");
+    adv18Notes (res, "monolith");
+    CHECK (res.ok);
+    fsys::create_directories (W.base / "CoreOut");
+    juce::String err; CHECK (sd::writeMonolith (k, jf (W.base / "CoreOut" / "Core.dudukitz"), err));
+    const auto a = adv18Bytes (W.exp1 / "Names.dudukitz"), b = adv18Bytes (W.base / "CoreOut" / "Core.dudukitz");
+    std::vector<sd::MonolithEntry> es; juce::StringArray pr; sd::validateMonolith (jf (W.exp1 / "Names.dudukitz"), es, pr);
+    std::string names; for (auto& e : es) names += e.name.toStdString() + " ";
+    sldt::note ("entries", names);
+    sldt::note ("copied_shared", std::to_string (res.copied) + " / " + std::to_string (res.shared));
+    CHECK (! a.empty()); CHECK (a == b);
 }

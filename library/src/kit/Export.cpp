@@ -584,18 +584,20 @@ void Exporter::monolithImpl (const sd::Kit& kit, const std::string& exportRootId
     // 2. the very object we created (held open by handle, deny-write on Windows) is validated by the pinned core
     //    validator (read-only) and re-read: its bytes must be those written, every entry is extracted exclusively into
     //    a private scratch folder of the data root and re-verified (ContentHash + PcmId) layer by layer
-    fs::ReadHandle ah = fs::openReadBeneath (er->path, er->identity, stagedRel);
+    fs::ReadHandle ah = fs::openReadBeneath (er->path, er->identity, stagedRel, true);   // held (deny-write) through publication
     struct Closer { fs::ReadHandle& h; ~Closer() { if (h.status.ok) fs::closeReadHandle (h); } } closer { ah };
     if (! ah.status.ok || ah.identity != wr.identity) { res.issues.push_back ({ "monolith", "staged_archive_replaced", ah.status.error }); return; }
     const juce::File staged (j (absPathIn (reg_, exportRootId, stagedRel)));
     std::vector<sd::MonolithEntry> entries; juce::StringArray problems;
     if (! sd::validateMonolith (staged, entries, problems)) { res.issues.push_back ({ "monolith", "archive_invalid", u (problems.joinIntoString ("; ")) }); return; }
     { fs::FileIdentity now; if (! w_.identityOf (exportRootId, stagedRel, now).ok || now != wr.identity) { res.issues.push_back ({ "monolith", "staged_archive_replaced", stagedRel }); return; } }
+    auto unchanged = [&]() -> bool   // the held object still has exactly the bytes the app wrote
     {
         sd::Sha256 sha; std::vector<std::uint8_t> buf (1 << 20); std::uint64_t off = 0;
-        for (;;) { const auto n = readAt (ah, off, buf.data(), buf.size()); if (n < 0) { res.issues.push_back ({ "monolith", "staged_read_failed", "" }); return; } if (n == 0) break; sha.update (buf.data(), (size_t) n); off += (std::uint64_t) n; }
-        if (sha.finishHex() != wr.sha256Hex) { res.issues.push_back ({ "monolith", "staged_archive_changed", "" }); return; }
-    }
+        for (;;) { const auto n = readAt (ah, off, buf.data(), buf.size()); if (n < 0) return false; if (n == 0) break; sha.update (buf.data(), (size_t) n); off += (std::uint64_t) n; }
+        return sha.finishHex() == wr.sha256Hex;
+    };
+    if (! unchanged()) { res.issues.push_back ({ "monolith", "staged_archive_changed", "" }); return; }
     Staging verify (w_, data_, &res.retained);
     if (! verify.d.status.ok) { res.issues.push_back ({ "scratch", verify.d.status.error, verify.d.status.detail }); return; }
     if (testHook) testHook ("scratch", verify.d.absPath);
@@ -649,9 +651,12 @@ void Exporter::monolithImpl (const sd::Kit& kit, const std::string& exportRootId
             }
         verifyStaged (kit, reopened, juce::File(), verify.d.absPath, pool_, reg_, res.issues);
         if (! res.issues.empty()) return;
+        // N18 (ADV18-7): what was extracted and verified was still the app's bytes
+        if (! unchanged()) { res.issues.push_back ({ "monolith", "staged_archive_changed", "during verification" }); return; }
     }
-    // 3. publish exactly the object we created, with one no-replace rename
-    if (ah.status.ok) { fs::closeReadHandle (ah); ah.status.ok = false; }   // publication needs the file un-held
+    // 3. publish exactly the object we created, with one no-replace rename. The read handle stays open (Windows:
+    //    deny-write, rename allowed); publishOwned re-hashes the file at its destination against the bytes recorded
+    //    when the app wrote it and moves it back otherwise (N18, ADV18-6).
     lock.reset();
     if (auto s2 = w_.publishOwned (exportRootId, stagedRel, fileRel, wr.identity); ! s2.ok) { res.issues.push_back ({ "publish", s2.error, s2.detail }); return; }
     res.mainRel = fileRel; res.mainAbs = absPathIn (reg_, exportRootId, fileRel);

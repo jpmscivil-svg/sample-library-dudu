@@ -37,7 +37,21 @@ const std::string kExe = SLD_TEST_WORKER_EXE;
 std::string s8 (const fsys::path& p) { const auto u = p.u8string(); return std::string (u.begin(), u.end()); }
 std::string bytesOf (const fsys::path& p) { std::ifstream f (p, std::ios::binary); return std::string ((std::istreambuf_iterator<char> (f)), {}); }
 void writeFile (const fsys::path& p, const std::string& bytes) { fsys::create_directories (p.parent_path()); std::ofstream (p, std::ios::binary | std::ios::trunc) << bytes; }
-void copyDir (const fsys::path& from, const fsys::path& to) { fsys::create_directories (to.parent_path()); fsys::copy (from, to, fsys::copy_options::recursive); }
+// N18: the "-shm" WAL index is not durable state (SQLite rebuilds it) and is byte-range locked by a live connection on
+// Windows, so a crash-state copy leaves it out (the original copied it and could not run on Windows)
+void copyDir (const fsys::path& from, const fsys::path& to)
+{
+    fsys::create_directories (to);
+    for (auto& e : fsys::recursive_directory_iterator (from))
+    {
+        const auto rel = fsys::relative (e.path(), from);
+        if (e.is_directory()) { fsys::create_directories (to / rel); continue; }
+        const auto n = e.path().filename().string();
+        if (n.size() > 4 && n.compare (n.size() - 4, 4, "-shm") == 0) continue;
+        fsys::create_directories ((to / rel).parent_path());
+        fsys::copy_file (e.path(), to / rel);
+    }
+}
 
 using Tree = std::map<std::string, std::tuple<int, std::uintmax_t, std::string>>;
 Tree tree (const fsys::path& root)

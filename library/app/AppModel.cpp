@@ -81,7 +81,9 @@ bool AppModel::open (const std::string& dataDir, const std::string& exePath, std
         // image; every record is copied a few times during startup): at most 100000 roots, 4 MiB of text, 128 KiB per path
         {
             std::vector<store::Row> sz;
-            auto qs = ro.query ("SELECT count(*), coalesce(sum(length(CAST(id AS BLOB)) + length(CAST(path AS BLOB)) + length(CAST(kind AS BLOB))), 0),"
+            // N18 (ADV18-5): every column that is read counts, the identity columns included
+            const std::string idCols = hasId ? " + coalesce(length(CAST(fs_volume AS BLOB)), 0) + coalesce(length(CAST(fs_id_hi AS BLOB)), 0) + coalesce(length(CAST(fs_id_lo AS BLOB)), 0)" : "";
+            auto qs = ro.query ("SELECT count(*), coalesce(sum(coalesce(length(CAST(id AS BLOB)), 0) + coalesce(length(CAST(path AS BLOB)), 0) + coalesce(length(CAST(kind AS BLOB)), 0)" + idCols + "), 0),"
                                 " coalesce(max(length(CAST(path AS BLOB))), 0) FROM roots", {}, sz);
             auto num = [&] (size_t i) { return sz.size() == 1 && sz[0].size() == 3 && std::holds_alternative<std::int64_t> (sz[0][i]) ? std::get<std::int64_t> (sz[0][i]) : -1; };
             if (! qs.ok || num (0) < 0 || num (1) < 0 || num (2) < 0) { error = "saved roots unreadable: " + qs.message; return false; }
