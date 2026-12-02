@@ -315,14 +315,14 @@ Status checkWritableVolume (const std::string& path)
 Status RootRegistry::add (const std::string& id, const std::string& path, RootKind kind)
 {
     if (find (id)) return Status::fail ("duplicate_id", id);
-    if (isWritable (kind) && kind != RootKind::Data)
-        if (auto v = checkWritableVolume (path); ! v.ok) return v;
     Handle h = openRootDir (path);
     if (! h.valid()) return Status::fail ("open_failed", path);
     DWORD attrs = 0; FileIdentity ident;
     if (! identityOf (h.h, ident, &attrs)) return Status::fail ("identity_failed", path);
     if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) return Status::fail ("reparse_point", path);
     if (! (attrs & FILE_ATTRIBUTE_DIRECTORY)) return Status::fail ("not_directory", path);
+    if (isWritable (kind) && kind != RootKind::Data)                 // N19 §6 D (registration modifies nothing)
+        if (auto v = checkWritableVolume (path); ! v.ok) return v;
     Root r { id, path, kind, ident };
     // disjointness: compare by identity along the ancestor chains (catches junction/symlink/subst aliases) and by
     // final normalised path (catches different spellings of the same location)
@@ -1198,13 +1198,13 @@ Status checkWritableVolume (const std::string& path)
 Status RootRegistry::add (const std::string& id, const std::string& path, RootKind kind)
 {
     if (find (id)) return Status::fail ("duplicate_id", id);
-    if (isWritable (kind) && kind != RootKind::Data)
-        if (auto v = checkWritableVolume (path); ! v.ok) return v;
     struct stat lst {};
     if (::lstat (path.c_str(), &lst) != 0) return Status::fail ("open_failed", path);
     if (S_ISLNK (lst.st_mode)) return Status::fail ("reparse_point", path);
     Fd h = openRootDir (path);
     if (! h.valid()) return Status::fail (errno == ENOTDIR ? "not_directory" : "open_failed", path);
+    if (isWritable (kind) && kind != RootKind::Data)                 // N19 §6 D (registration modifies nothing)
+        if (auto v = checkWritableVolume (path); ! v.ok) return v;
     struct stat st {}; ::fstat (h.fd, &st);
     const Root r { id, path, kind, identityOf (st) };
     const auto mine = ancestorIdentities (path);

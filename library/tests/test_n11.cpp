@@ -1,6 +1,12 @@
 // N11 SLD-G1a-017 / 018: protected identities (online, offline, replaced) are one authoritative protection set that
 // every write checks at its real destination; the bootstrap sees every COMMITTED root (WAL included) or fails closed.
 #include "T.h"
+#ifdef _WIN32
+ #ifndef NOMINMAX
+  #define NOMINMAX
+ #endif
+ #include <windows.h>
+#endif
 #include "AppModel.h"
 #include "fs/SafeWriter.h"
 #include "store/Db.h"
@@ -29,7 +35,25 @@ Tree tree (const fsys::path& root)
         const auto st = it->symlink_status (ec);
         const int type = fsys::is_symlink (st) ? 2 : fsys::is_directory (st) ? 1 : 0;
         const auto size = type == 0 ? it->file_size (ec) : 0;
+#ifdef _WIN32
+        // N19 §6 B (documented resolution; see N19.B): the object's OWN record (a handle opened for attributes only),
+        // not std::filesystem's view, which comes from the parent directory's index and is updated lazily by NTFS
+        // (the controlled trace saw it refresh with and without any app operation, never with a USN record or an own-
+        // record change). Stricter than before: LastWrite AND ChangeTime AND attributes.
+        long long mt = 0;
+        if (type != 2)
+        {
+            HANDLE h = CreateFileW (it->path().wstring().c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            FILE_BASIC_INFO b {};
+            if (h != INVALID_HANDLE_VALUE && GetFileInformationByHandleEx (h, FileBasicInfo, &b, sizeof b))
+                mt = b.LastWriteTime.QuadPart ^ (b.ChangeTime.QuadPart * 31) ^ ((long long) b.FileAttributes << 48);
+            else mt = -1;
+            if (h != INVALID_HANDLE_VALUE) CloseHandle (h);
+        }
+#else
         const auto mt = type == 2 ? 0 : (long long) std::chrono::duration_cast<std::chrono::nanoseconds> (it->last_write_time (ec).time_since_epoch()).count();
+#endif
         t[s8 (fsys::relative (it->path(), root))] = { type, size, mt };
         if (type == 2) it.disable_recursion_pending();
     }
