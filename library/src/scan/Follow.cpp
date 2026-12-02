@@ -61,6 +61,8 @@ store::DbResult restore (store::Db& db, const std::string& loc, const mj::Value&
                              { back (c.get ("collection_id")), loc, back (c.get ("added_at")), back (c.get ("collection_id")) }); ! r.ok) return r;
     for (auto& t : p.get ("tags").a)
         if (auto r = db.run ("INSERT OR IGNORE INTO item_tags (tag_id, scope, key) SELECT ?, 'location', ? WHERE EXISTS (SELECT 1 FROM tags WHERE id = ?)", { back (t), loc, back (t) }); ! r.ok) return r;
+    // N20 R6: a replaced offer carries its uncertain rows nested; accepting the offer restores them as well
+    if (const auto& u = p.get ("uncertain"); u.type == mj::Type::Object) return restore (db, loc, u);
     return {};
 }
 store::DbResult offer (store::Db& db, const std::string& loc, const std::string& reason, const Value& oldHash, const Value& oldPcm, const mj::Value& payload)
@@ -68,40 +70,28 @@ store::DbResult offer (store::Db& db, const std::string& loc, const std::string&
     return db.run ("INSERT INTO reattach_offers (location, reason, old_content_hash, old_pcm_id, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)",
                    { loc, reason, oldHash, oldPcm, mj::write (payload), wallMs() });
 }
-// N20 R5-02: split the data at a replaced location. Rows the OWNER changed after the new file appeared there (more than
-// kAfterMs after its change time - the slack absorbs coarse file-system clocks) were made on the new file: they stay.
-// The rest is the departed item's: removed here and returned in `departed` (to be offered).
-constexpr std::int64_t kAfterMs = 20;
-store::DbResult takeDeparted (store::Db& db, const std::string& loc, const Value& newSince, const mj::Value& all, mj::Value& departed, bool& any)
+// N20 R6-01/02/06 (replaces R5-02's time split): ALL of a replaced location's data leaves the location (nothing is
+// ever kept on the new file by a guess). It is split by certainty, using only this machine's clock: rows the owner last
+// changed BEFORE the library last checked the departed item there (oldCheckedAt) certainly belong to it; rows changed
+// since - or rows of a location never checked (0/NULL) when an edit record exists - are "uncertain" (they may have been
+// made on the new file). Rows with no edit record (made before the edit log existed, restored, or moved here by the app)
+// count as certain. The favourite/protected row is one unit: if it changed since the check, all of it is uncertain.
+store::DbResult takeDeparted (store::Db& db, const std::string& loc, const Value& oldCheckedAt, const mj::Value& all, mj::Value& certain, mj::Value& uncertain, bool& anyUncertain)
 {
-    departed = mj::Value::object(); any = false;
-    if (isNull (newSince)) { departed = all; any = true; return remove (db, loc); }        // unknown: all of it (as before)
-    const std::int64_t since = asInt (newSince) + kAfterMs;
-    auto after = [&] (const char* kind, std::int64_t ref) -> bool
+    certain = mj::Value::object(); uncertain = mj::Value::object(); anyUncertain = false;
+    const std::int64_t checked = isNull (oldCheckedAt) ? 0 : asInt (oldCheckedAt);
+    auto since = [&] (const char* kind, std::int64_t ref) -> bool
     {
-        return db.scalarInt ("SELECT count(*) FROM location_edits WHERE location = ? AND kind = ? AND ref = ? AND deleted = 0 AND at > ?", { loc, std::string (kind), ref, since }).value_or (0) > 0;
+        return db.scalarInt ("SELECT count(*) FROM location_edits WHERE location = ? AND kind = ? AND ref = ? AND deleted = 0 AND at >= ?", { loc, std::string (kind), ref, checked }).value_or (1) > 0;
     };
     const auto& lu = all.get ("location_user");
-    if (lu.type == mj::Type::Object && ! after ("user", 0))
-    {
-        departed.set ("location_user", lu); any = true;
-        if (auto r = db.run ("DELETE FROM location_user WHERE location = ?", { loc }); ! r.ok) return r;
-    }
-    mj::Value ca = mj::Value::array(), ta = mj::Value::array();
-    for (auto& c : all.get ("collections").a)
-        if (! after ("collection", c.get ("collection_id").i))
-        {
-            ca.a.push_back (c); any = true;
-            if (auto r = db.run ("DELETE FROM collection_items WHERE scope = 'location' AND key = ? AND collection_id = ?", { loc, c.get ("collection_id").i }); ! r.ok) return r;
-        }
-    for (auto& t : all.get ("tags").a)
-        if (! after ("tag", t.i))
-        {
-            ta.a.push_back (t); any = true;
-            if (auto r = db.run ("DELETE FROM item_tags WHERE scope = 'location' AND key = ? AND tag_id = ?", { loc, t.i }); ! r.ok) return r;
-        }
-    departed.set ("collections", ca); departed.set ("tags", ta);
-    return {};
+    if (lu.type == mj::Type::Object) { if (since ("user", 0)) { uncertain.set ("location_user", lu); anyUncertain = true; } else certain.set ("location_user", lu); }
+    mj::Value cc = mj::Value::array(), uc = mj::Value::array(), ct = mj::Value::array(), ut = mj::Value::array();
+    for (auto& c : all.get ("collections").a) (since ("collection", c.get ("collection_id").i) ? (anyUncertain = true, uc) : cc).a.push_back (c);
+    for (auto& t : all.get ("tags").a) (since ("tag", t.i) ? (anyUncertain = true, ut) : ct).a.push_back (t);
+    certain.set ("collections", cc); certain.set ("tags", ct);
+    uncertain.set ("collections", uc); uncertain.set ("tags", ut);
+    return remove (db, loc);
 }
 } // namespace
 
@@ -130,7 +120,7 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Index& idx, Follow
   // that, which blocked every root behind one interrupted scan, and let a replaced file keep the old item's data while
   // the scan was open). A replaced event that later turns out to be a move is continued by a separate 'moved' event that
   // names it (from_event) and takes the data from the replaced offer.
-  const std::string cols = "SELECT id, kind, root_id, rel_path, from_root_id, from_rel_path, old_content_hash, old_pcm_id, scan_root, generation, from_event, new_since FROM index_events";
+  const std::string cols = "SELECT id, kind, root_id, rel_path, from_root_id, from_rel_path, old_content_hash, old_pcm_id, scan_root, generation, from_event, old_checked_at FROM index_events";
   for (;;)
   {
     std::vector<Row> ev;
@@ -156,10 +146,10 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Index& idx, Follow
         if (auto r = collect (u, to, data, any); ! r.ok) return r;
         ++out.replaced;
         if (! any) continue;
-        mj::Value departed; bool anyDeparted = false;
-        if (auto r = takeDeparted (u, to, e[11], data, departed, anyDeparted); ! r.ok) return r;
-        if (! anyDeparted) continue;                                  // everything there was made on the new file
-        data = std::move (departed);
+        mj::Value certain, uncertain; bool anyUncertain = false;
+        if (auto r = takeDeparted (u, to, e[11], data, certain, uncertain, anyUncertain); ! r.ok) return r;
+        data = std::move (certain);
+        if (anyUncertain) data.set ("uncertain", uncertain);
         // N20 R4-01: the offer names the event that made it; a later move of this departed item takes exactly this offer
         data.set ("source_event", mj::Value::string (std::to_string (*inst) + ":" + std::to_string (asInt (e[0]))));
         if (auto r = offer (u, to, "replaced", e[6], e[7], data); ! r.ok) return r;
@@ -178,7 +168,7 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Index& idx, Follow
         ++out.offers;
     }
     // 2. moved, all at once (N20 R2-01: swaps and chains): every source is taken first, then every target is filled
-    struct Move { std::string from, to; mj::Value data; bool any = false; const Row* e = nullptr; std::int64_t offerId = 0; };
+    struct Move { std::string from, to; mj::Value data, uncertain; bool any = false, anyUncertain = false; const Row* e = nullptr; std::int64_t offerId = 0; };
     std::vector<Move> moves;
     for (auto& e : ev)
     {
@@ -198,6 +188,15 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Index& idx, Follow
                 if (! mj::parse (asText (x[1]), pl, perr)) continue;                 // unreadable: never taken
                 if (pl.get ("source_event").type != mj::Type::String || pl.get ("source_event").s != want) continue;
                 m.data = pl; m.any = true; m.offerId = asInt (x[0]);
+                // N20 R6: only the CERTAIN rows follow the departed item; the uncertain ones (changed since the last
+                // check - possibly made on the new file) are offered at its new location, never applied by a guess
+                if (const auto& un = pl.get ("uncertain"); un.type == mj::Type::Object)
+                {
+                    m.uncertain = un; m.anyUncertain = true;
+                    mj::Value rest = mj::Value::object();
+                    for (auto& kv : pl.o) if (kv.first != "uncertain") rest.o.push_back (kv);
+                    m.data = std::move (rest);
+                }
                 break;
             }
         }
@@ -214,6 +213,13 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Index& idx, Follow
     {
         ++out.moved;
         if (! m.any) continue;
+        if (m.anyUncertain)
+        {
+            if (auto r = offer (u, m.to, "edited_since_last_check (from " + m.from + "; may belong to the file now there)", (*m.e)[6], (*m.e)[7], m.uncertain); ! r.ok) return r;
+            ++out.offers;
+            const auto& d = m.data;
+            if (d.get ("location_user").type != mj::Type::Object && d.get ("collections").a.empty() && d.get ("tags").a.empty()) continue;   // nothing certain
+        }
         mj::Value existing; bool anyExisting = false;
         if (auto r = collect (u, m.to, existing, anyExisting); ! r.ok) return r;
         if (anyExisting)

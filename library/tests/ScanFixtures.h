@@ -59,7 +59,7 @@ struct FakeIdentifier : scan::Identifier
         r.id = h.identity; r.size = off;
         r.mtimeNs = before.mtimeNs;
 #ifdef _WIN32
-        { FILE_BASIC_INFO b {}; if (GetFileInformationByHandleEx ((HANDLE) h.native, FileBasicInfo, &b, sizeof b)) r.ctimeNs = (b.ChangeTime.QuadPart - 116444736000000000LL) * 100; }
+        { FILE_BASIC_INFO b {}; if (GetFileInformationByHandleEx ((HANDLE) h.native, FileBasicInfo, &b, sizeof b)) r.ctimeNs = plat::fileTimeToUnixNs (b.ChangeTime.QuadPart); }
         { FILE_STANDARD_INFO si {}; if (GetFileInformationByHandleEx ((HANDLE) h.native, FileStandardInfo, &si, sizeof si)) r.links = si.NumberOfLinks; }
 #else
         { struct stat st {}; if (::fstat ((int) h.native, &st) == 0) { r.ctimeNs = (std::int64_t) st.st_ctim.tv_sec * 1000000000LL + st.st_ctim.tv_nsec; r.links = (std::uint64_t) st.st_nlink; } }

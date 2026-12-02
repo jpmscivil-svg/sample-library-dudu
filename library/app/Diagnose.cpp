@@ -156,23 +156,25 @@ Diagnosis diagnose (const std::string& dataDir, int verifyBackups)
     std::vector<fsys::path> backups;
     for (auto& e : fsys::directory_iterator (dir / "backups", ec)) if (e.path().extension() == ".json") backups.push_back (e.path());
     std::sort (backups.begin(), backups.end(), [] (const fsys::path& a, const fsys::path& b) { return a.filename() > b.filename(); });
-    mj::Value ba = mj::Value::array(); std::string goodBackup;
+    mj::Value ba = mj::Value::array(); std::string goodBackup, newerUnverified;
     for (size_t i = 0; i < backups.size() && i < 50; ++i)
     {
         mj::Value o = mj::Value::object(); o.set ("file", str (s8 (backups[i]))); o.set ("bytes", mj::Value::integer (sizeOr (backups[i])));
         if ((int) i < verifyBackups)
         {
-            // N20 R5-08/R5-03: verification needs about 13.5x the backup's size (parsed JSON + an in-memory store; measured
-            // +564 MB for a 41.7 MB backup). The diagnostic verifies backups up to 48 MiB, which stays within the 800 MB
-            // budget; a larger one is reported as such - not as "unreadable" - and `--recover` (a separate, explicit run
-            // that accepts up to RestoreLimits.maxBytes) verifies it before restoring.
-            constexpr std::int64_t kVerifyInDiagnoseMax = (std::int64_t) 48 << 20;
+            // N20 R5-08/R6-05: in-memory verification needs about 2.3x the backup's size since the import is streamed
+            // (measured +96 MB for a 41.7 MB backup). The diagnostic verifies backups up to 256 MiB (~600 MB, within the
+            // 800 MB budget); a larger one is reported as such - not as "unreadable" - and `--recover` (up to
+            // RestoreLimits.maxBytes) verifies it before writing.
+            constexpr std::int64_t kVerifyInDiagnoseMax = (std::int64_t) 256 << 20;
             std::string json, verdict = "unreadable";
             const auto bytes = sizeOr (backups[i]);
-            if (bytes > kVerifyInDiagnoseMax) verdict = "not_verified_here: " + std::to_string (bytes >> 20) + " MiB is above the diagnostic's 48 MiB verification limit (use --recover, which verifies it first)";
+            if (bytes > kVerifyInDiagnoseMax) verdict = "not_verified_here: " + std::to_string (bytes >> 20) + " MiB is above the diagnostic's 256 MiB verification limit (use --recover, which verifies it first)";
             else if (readSmall (backups[i], json, (std::uint64_t) kVerifyInDiagnoseMax)) verdict = verifyBackup (json, savedRootPaths (json));
             o.set ("restore_check", str (verdict));
             if (verdict == "verified" && goodBackup.empty()) goodBackup = s8 (backups[i]);
+            // N20 R6-04: a NEWER backup that was only too large to verify here must not be passed over silently
+            if (verdict.rfind ("not_verified_here", 0) == 0 && goodBackup.empty() && newerUnverified.empty()) newerUnverified = s8 (backups[i]);
         }
         ba.a.push_back (o);
     }
@@ -183,10 +185,13 @@ Diagnosis diagnose (const std::string& dataDir, int verifyBackups)
     else
     {
         d.advice.push_back ("Nothing in this folder was changed by this check, and the app will not repair it automatically.");
+        if (! okU && ! newerUnverified.empty())
+            d.advice.push_back ("The NEWEST backup could not be verified by this check only because of its size; it is the one to restore first: SampleLibraryDudu --recover \""
+                                + newerUnverified + "\" \"<new empty folder>\" (the recovery verifies it before writing anything). Use an older verified backup only if that fails - it lacks your later changes.");
         if (! okU && ! goodBackup.empty())
             d.advice.push_back ("Your user data can be restored from the newest verified backup into a NEW folder: SampleLibraryDudu --recover \"" + goodBackup
                                 + "\" \"<new data folder>\" - then start the app with --data \"<new data folder>\". Sources are re-checked by identity; the index is rebuilt by indexing.");
-        else if (! okU) d.advice.push_back ("No verified backup was found. Keep this folder as it is and ask for help before changing anything in it.");
+        else if (! okU && newerUnverified.empty()) d.advice.push_back ("No verified backup was found. Keep this folder as it is and ask for help before changing anything in it.");
         if (okU && ! okI) d.advice.push_back ("Only the index is affected. User data is intact. The index can be rebuilt from your sources by restoring the newest verified backup into a new folder (as above) and indexing again.");
         d.advice.push_back ("Keep the original folder until the restored library has been checked.");
     }
@@ -202,17 +207,17 @@ namespace
 struct SavedRoot { std::string path; bool haveId = false; fs::FileIdentity id; };
 std::vector<SavedRoot> savedRoots (const std::string& json)
 {
-    std::vector<SavedRoot> out; mj::Value v; std::string e;
-    if (! mj::parse (json, v, e, 64)) return out;
-    const auto& t = v.get ("tables").get ("roots");
+    // N20 R6-05: only the roots table is read (the whole-document parse was most of recover's memory)
+    std::vector<SavedRoot> out; std::vector<std::string> cols; std::vector<mj::Value> rows;
+    if (! store::UserData::backupTable (json, "roots", cols, rows).ok) return out;
     int cp = -1, cv = -1, ch = -1, cl = -1;
-    for (size_t i = 0; i < t.get ("columns").a.size(); ++i)
+    for (size_t i = 0; i < cols.size(); ++i)
     {
-        const auto& n = t.get ("columns").a[i].s;
+        const auto& n = cols[i];
         if (n == "path") cp = (int) i; else if (n == "fs_volume") cv = (int) i; else if (n == "fs_id_hi") ch = (int) i; else if (n == "fs_id_lo") cl = (int) i;
     }
     if (cp < 0) return out;
-    for (auto& r : t.get ("rows").a)
+    for (auto& r : rows)
     {
         SavedRoot sr;
         if ((size_t) cp < r.a.size() && r.a[(size_t) cp].type == mj::Type::String) sr.path = r.a[(size_t) cp].s;
@@ -263,12 +268,14 @@ RecoverResult recoverInto (const std::string& backupFile, const std::string& new
     std::string json;
     // N20 R5-08: the same size limit as the restore itself (it was 64 MiB here vs 512 MiB in RestoreLimits)
     if (! readSmall (p8 (backupFile), json, store::RestoreLimits().maxBytes)) { r.error = "backup_unreadable"; r.detail = backupFile; return r; }
-    const auto roots = savedRootPaths (json);
+    const auto saved = savedRoots (json);                       // parsed once (each parse builds the whole tree)
     {   // the target (or, before it exists, its parent) lies in a saved root - by path or by identity (N20 R2-03)
         std::string which;
-        if (insideSavedRoot (where, savedRoots (json), which)) { r.error = "target_inside_saved_root"; r.detail = newDataDirN + " / " + which; return r; }
+        if (insideSavedRoot (where, saved, which)) { r.error = "target_inside_saved_root"; r.detail = newDataDirN + " / " + which; return r; }
     }
-    if (const auto v = verifyBackup (json, roots); v != "verified") { r.error = "backup_rejected"; r.detail = v; return r; }
+    // N20 R6-05: no separate in-memory verification first (that held a second full copy: +1045 MB for a 71.5 MB backup).
+    // The import below verifies every table against the manifest and the restored content again before it commits;
+    // on any failure it rolls back and only what this call created is removed.
     if (! existed) { fsys::create_directory (dst, ec); if (ec) { r.error = "create_failed"; r.detail = ec.message(); return r; } }
     auto undo = [&]
     {
@@ -281,7 +288,11 @@ RecoverResult recoverInto (const std::string& backupFile, const std::string& new
         {   // N20 R5-09: re-proven AFTER the folder exists and is registered (pinned by identity from here on): a parent
             // swapped between the first check and the creation is caught here, and nothing is written into it
             std::string which;
-            if (insideSavedRoot (newDataDirN, savedRoots (json), which)) { r.error = "target_inside_saved_root"; r.detail = newDataDirN + " / " + which; undo(); return r; }
+            if (insideSavedRoot (newDataDirN, saved, which)) { r.error = "target_inside_saved_root"; r.detail = newDataDirN + " / " + which; undo(); return r; }
+            // N20 R6-07: and the path still leads to exactly the folder the registry pinned (the store is opened by that
+            // identity); a swap between this check and the open is refused by the store's own identity validation
+            const auto* pinned = reg.find ("data");
+            if (! pinned || ! fs::insideIdentity (newDataDirN, pinned->identity)) { r.error = "target_changed"; r.detail = newDataDirN; undo(); return r; }
         }
         store::UserData u;
         if (auto o = u.open (reg, "data"); ! o.ok) { r.error = "store_create_failed"; r.detail = o.message; }

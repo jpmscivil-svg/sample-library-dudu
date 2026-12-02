@@ -11,7 +11,16 @@ def git(*a): subprocess.run(["git", "-C", work] + list(a), check=True, env=env, 
 git("init", "-q"); git("remote", "add", "origin", man["source"])
 git("-c", "protocol.version=2", "fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", man["commit"])
 paths = ["LICENSE"] + [e["rel"] for e in man["entries"]]
-subprocess.run(["git", "-C", work, "checkout", "-q", man["commit"], "--"] + paths, check=True, env=env)
+# N20: the checkout lazily fetches the listed blobs; a transient network failure there failed a Windows CI run, so it is
+# retried (3 attempts). Integrity is unaffected: every file's SHA-256 is verified below either way.
+import time
+for attempt in range(3):
+    r = subprocess.run(["git", "-C", work, "checkout", "-q", man["commit"], "--"] + paths, env=env)
+    if r.returncode == 0: break
+    print(f"checkout attempt {attempt + 1} failed (exit {r.returncode}); retrying", flush=True)
+    time.sleep(15 * (attempt + 1))
+else:
+    sys.exit("checkout of the listed files failed 3 times")
 bad = 0
 def sha(p): return hashlib.sha256(open(p, "rb").read()).hexdigest()
 if sha(os.path.join(work, "LICENSE")) != man["licence_file_sha256"]: print("LICENSE differs"); bad += 1

@@ -1,5 +1,7 @@
 #include "SafeWriter.h"
+#include "util/Platform.h"
 #include <sstream>
+#include <map>
 #include <fstream>
 #include <cstring>
 #include <filesystem>
@@ -785,7 +787,7 @@ DirListing listBeneath (const std::string& rootPath, const FileIdentity& rootId,
         cur = std::move (next);
     }
     if (! sld::fs::identityOf (cur.h, r.dirId)) { r.status = Status::fail ("list_failed", relDir); return r; }
-    const auto toNs = [] (LARGE_INTEGER t) { return (t.QuadPart - 116444736000000000LL) * 100; };
+    const auto toNs = [] (LARGE_INTEGER t) { return plat::fileTimeToUnixNs (t.QuadPart); };
     std::vector<std::uint8_t> buf (64 * 1024);
     bool extd = true, first = true;
     for (;;)
@@ -1174,12 +1176,14 @@ std::vector<FileIdentity> ancestorIdentities (const std::string& path)
 bool mountRootIsWhole (const std::string& path)
 {
 #ifdef __linux__
+    // N20 R6-03: EVERY mount the ".." walk crosses (the mount containing each ancestor of the location) must mount a
+    // whole filesystem (root "/") that is mounted nowhere else (its device appears once in mountinfo). A filesystem that
+    // is also mounted inside a source (bind or second mount) would otherwise be reachable from outside it.
     char real[PATH_MAX];
     if (! ::realpath (path.c_str(), real)) return false;
     const std::string target (real);
     std::ifstream mi ("/proc/self/mountinfo");
     if (! mi) return false;
-    std::string line, bestMount, bestRoot; bool any = false;
     auto unescape = [] (const std::string& x)
     {   // mountinfo escapes space, tab, newline and backslash as \ooo
         std::string o;
@@ -1189,15 +1193,38 @@ bool mountRootIsWhole (const std::string& path)
             else o += x[i];
         return o;
     };
+    struct M { std::string dev, root, mnt; };
+    std::vector<M> ms; std::map<std::string, int> devCount;
+    std::string line;
     while (std::getline (mi, line))
     {
-        std::istringstream ls (line); std::string id, parent, devno, root, mnt;
-        if (! (ls >> id >> parent >> devno >> root >> mnt)) continue;
-        root = unescape (root); mnt = unescape (mnt);
-        const bool contains = mnt == "/" || target == mnt || (target.size() > mnt.size() && target.compare (0, mnt.size(), mnt) == 0 && target[mnt.size()] == '/');
-        if (contains && (! any || mnt.size() >= bestMount.size())) { bestMount = mnt; bestRoot = root; any = true; }   // later lines win ties (over-mounts)
+        std::istringstream ls (line); std::string id, parent; M m;
+        if (! (ls >> id >> parent >> m.dev >> m.root >> m.mnt)) continue;
+        m.root = unescape (m.root); m.mnt = unescape (m.mnt);
+        ++devCount[m.dev]; ms.push_back (m);
     }
-    return any && bestRoot == "/";
+    if (ms.empty()) return false;
+    auto containing = [&] (const std::string& p) -> const M*
+    {
+        const M* best = nullptr;
+        for (auto& m : ms)
+        {
+            const bool c = m.mnt == "/" || p == m.mnt || (p.size() > m.mnt.size() && p.compare (0, m.mnt.size(), m.mnt) == 0 && p[m.mnt.size()] == '/');
+            if (c && (! best || m.mnt.size() >= best->mnt.size())) best = &m;   // later lines win ties (over-mounts)
+        }
+        return best;
+    };
+    if (const M* r = containing ("/"); ! r || r->root != "/" || devCount[r->dev] != 1) return false;
+    for (size_t at = 0;;)
+    {   // "/" (above), then each longer prefix up to the location itself
+        const auto cut = target.find ('/', at + 1);
+        const std::string prefix = target.substr (0, cut == std::string::npos ? target.size() : std::max<size_t> (cut, 1));
+        const M* m = containing (prefix);
+        if (! m || m->root != "/" || devCount[m->dev] != 1) return false;
+        if (cut == std::string::npos) break;
+        at = cut;
+    }
+    return true;
 #else
     (void) path; return true;
 #endif

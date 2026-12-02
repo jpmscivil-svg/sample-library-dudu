@@ -61,7 +61,7 @@ FileStat statNoFollow (const std::string& path)
     std::memcpy (&lo, id.FileId.Identifier, 8); std::memcpy (&hi, id.FileId.Identifier + 8, 8);
     st.idHigh = hi; st.idLow = lo;
     st.size = (std::uint64_t) stdi.EndOfFile.QuadPart;
-    st.mtimeNs = (basic.LastWriteTime.QuadPart - 116444736000000000LL) * 100;
+    st.mtimeNs = fileTimeToUnixNs (basic.LastWriteTime.QuadPart);
     st.links = stdi.NumberOfLinks;
     return st;
 }

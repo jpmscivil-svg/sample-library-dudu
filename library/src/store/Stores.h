@@ -5,6 +5,7 @@
 // Rolling JSON backups cover ALL user-data tables, carry a schema version and a SHA-256 manifest, and restore into a
 // fresh database (T-L10). Schema changes go through numbered, transactional migrations.
 #pragma once
+#include "util/MiniJson.h"
 #include "Db.h"
 #include <functional>
 
@@ -23,7 +24,7 @@ const std::vector<std::string>& userDataTables();     // every table that holds 
 
 struct RestoreLimits
 {
-    std::size_t maxBytes = 512u << 20;             // backup file
+    std::size_t maxBytes = 448u << 20;             // backup file. N20 R6-05: restore needs ~1.7x this (streamed): within 800 MB
     std::uint64_t maxRowsPerTable = 20'000'000, maxRowsTotal = 50'000'000;
     std::size_t maxValueBytes = 1u << 20;          // one text value
 };
@@ -42,6 +43,8 @@ public:
     DbResult exportJson (std::string& out);
     // Restore into an EMPTY database at the same schema version; verifies the manifest first; all-or-nothing.
     DbResult importJson (const std::string& json, const RestoreLimits& lim = {});
+    // N20 R6-05: one table of a backup (column names + rows), read without parsing the whole document
+    static DbResult backupTable (const std::string& json, const std::string& table, std::vector<std::string>& columns, std::vector<mj::Value>& rows);
     // Writes a new backup file data/backups/userdata-<stamp>.json via SafeWriter (never overwrites).
     DbResult writeBackup (const fs::SafeWriter& w, const std::string& dataRootId, const std::string& stamp, std::string& outRel);
     // Deterministic digest of all user-data rows (used by tests to prove nothing was lost or changed).

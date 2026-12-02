@@ -207,8 +207,8 @@ ScanReport Scanner::scanRoot (const std::string& rootId, const ScanOptions& opt)
                 if (src.event)
                 {   // the departed item of a replaced location is this one. N20 R3-01/R3-02: the replaced event stays (it may
                     // already be applied: the data is then an offer); a new move names it and takes its data from that offer
-                    if (auto r = db.run ("INSERT INTO index_events (kind, root_id, rel_path, from_root_id, from_rel_path, old_content_hash, old_pcm_id, new_content_hash, new_pcm_id, generation, at, old_vol, old_hi, old_lo, scan_root, from_event, new_since)"
-                                         " SELECT 'moved', ?, ?, root_id, rel_path, old_content_hash, old_pcm_id, ?, ?, ?, ?, old_vol, old_hi, old_lo, ?, id, new_since FROM index_events WHERE id = ?",
+                    if (auto r = db.run ("INSERT INTO index_events (kind, root_id, rel_path, from_root_id, from_rel_path, old_content_hash, old_pcm_id, new_content_hash, new_pcm_id, generation, at, old_vol, old_hi, old_lo, scan_root, from_event, old_checked_at)"
+                                         " SELECT 'moved', ?, ?, root_id, rel_path, old_content_hash, old_pcm_id, ?, ?, ?, ?, old_vol, old_hi, old_lo, ?, id, old_checked_at FROM index_events WHERE id = ?",
                                          { x.root, x.rel, x.hash, textOrNull (x.pcm), G, wallMs(), rootId, src.id }); ! r.ok) return storeFail (r, "moves");
                 }
                 else
@@ -364,12 +364,15 @@ ScanReport Scanner::scanRoot (const std::string& rootId, const ScanOptions& opt)
                 if (replaced)
                 {
                     const auto oldId = hadVerified ? prev->second.lvId : prev->second.id;
-                    // N20 R5-02: new_since = when the new file appeared there (its change time; the read's own when known)
-                    const std::int64_t sinceMs = (v.verified && res[k].ctimeNs ? res[k].ctimeNs : e.ctimeNs) / 1000000;
-                    if (auto r = db.run ("INSERT INTO index_events (kind, root_id, rel_path, old_content_hash, old_pcm_id, new_content_hash, new_pcm_id, generation, at, old_vol, old_hi, old_lo, scan_root, new_since)"
+                    // N20 R6-01/02: old_checked_at = when this library last checked the departed item here (the start of the
+                    // scan that last saw it present; 0 = unknown, e.g. it was missing/busy since) - this machine's clock
+                    std::int64_t checkedAt = 0;
+                    if (prev->second.state == "present")
+                        checkedAt = db.scalarInt ("SELECT coalesce (started_at, 0) FROM generations WHERE root_id = ? AND generation = ?", { rootId, prev->second.generation }).value_or (0);
+                    if (auto r = db.run ("INSERT INTO index_events (kind, root_id, rel_path, old_content_hash, old_pcm_id, new_content_hash, new_pcm_id, generation, at, old_vol, old_hi, old_lo, scan_root, old_checked_at)"
                                          " SELECT 'replaced', ?, ?, lv_hash, lv_pcm, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM files WHERE id = ?",
                                          { rootId, join (D, e.name), res[k].contentHash, res[k].pcmId, G, wallMs(), i64 (oldId.volume), i64 (oldId.idHigh), i64 (oldId.idLow), rootId,
-                                           sinceMs > 0 ? Value { sinceMs } : Value {}, prev->second.rowId }); ! r.ok)
+                                           checkedAt, prev->second.rowId }); ! r.ok)
                         return storeFail (r, "event");
                 }
                 // a candidate move target (N20 R1-02/03): a location new to the index, one that was missing or moved
@@ -417,8 +420,10 @@ ScanReport Scanner::scanRoot (const std::string& rootId, const ScanOptions& opt)
             // (a time-only trigger let the WAL grow with the write speed: 80 MB on a fast CI runner). N20 R2-07: the
             // checkpoint waits only briefly for active readers (Discover) and otherwise gives up until the next time; it
             // waits longer (1 s) only while the WAL is already large, so the scan is held 50 ms normally, 1 s at worst.
+            // (N20 R6 CI: only when there is something to fold back - above 1 MB - so a scan that writes little does not
+            // pay an fsync every 250 ms)
             if (const auto now = wallMs(), wb = db.walBytes();
-                now - lastCheckpointMs >= 250 || (wb > ((std::int64_t) 8 << 20) && now - lastCheckpointMs >= 50))
+                (wb > ((std::int64_t) 1 << 20) && now - lastCheckpointMs >= 250) || (wb > ((std::int64_t) 8 << 20) && now - lastCheckpointMs >= 50))
             {
                 db.checkpointBounded (wb > ((std::int64_t) 16 << 20) ? 1000 : 50);
                 lastCheckpointMs = wallMs();

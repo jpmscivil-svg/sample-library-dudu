@@ -61,6 +61,10 @@ TEST (ReviewR2, RenameAwayThenNewFileAtOldNameDataFollows)
     writeFile (W.base / "Src" / "kick.wav", "KICK-ORIGINAL-TAKE");
     CHECK (W.scan().completed);
     W.give ("src:kick.wav");
+    // N20 R6 (test adapted, disclosed): the library checks the files once after the owner's edits, before they change on
+    // disk. Edits made since the last check are uncertain (the file may already have been replaced) and are OFFERED, not
+    // followed - see ReviewR6.UncheckedEditsAreOfferedAtTheMovedItem for that case.
+    std::this_thread::sleep_for (std::chrono::milliseconds (5)); CHECK (W.scan().completed);
     fsys::rename (W.base / "Src" / "kick.wav", W.base / "Src" / "kick_old.wav");
     writeFile (W.base / "Src" / "kick.wav", "KICK-NEW-TAKE-DIFFERENT-BYTES");
     const auto r = W.scan(); CHECK (r.completed);
@@ -79,6 +83,10 @@ TEST (ReviewR2, SwapNamesDataFollowsBoth)
     CHECK (W.scan().completed);
     CHECK (W.ud.db().run ("INSERT INTO location_user (location, favourite, protected, updated_at) VALUES ('src:a.wav', 1, 0, 1)", {}).ok);
     CHECK (W.ud.db().run ("INSERT INTO location_user (location, favourite, protected, updated_at) VALUES ('src:b.wav', 0, 1, 1)", {}).ok);
+    // N20 R6 (test adapted, disclosed): the library checks the files once after the owner's edits, before they change on
+    // disk. Edits made since the last check are uncertain (the file may already have been replaced) and are OFFERED, not
+    // followed - see ReviewR6.UncheckedEditsAreOfferedAtTheMovedItem for that case.
+    std::this_thread::sleep_for (std::chrono::milliseconds (5)); CHECK (W.scan().completed);
     fsys::rename (W.base / "Src" / "a.wav", W.base / "Src" / "t.tmp");
     fsys::rename (W.base / "Src" / "b.wav", W.base / "Src" / "a.wav");
     fsys::rename (W.base / "Src" / "t.tmp", W.base / "Src" / "b.wav");
@@ -100,6 +108,10 @@ TEST (ReviewR2, ChainedRenamesDataFollows)
     writeFile (W.base / "Src" / "b.wav", "BBBBBBBB-content");
     CHECK (W.scan().completed);
     W.give ("src:b.wav");
+    // N20 R6 (test adapted, disclosed): the library checks the files once after the owner's edits, before they change on
+    // disk. Edits made since the last check are uncertain (the file may already have been replaced) and are OFFERED, not
+    // followed - see ReviewR6.UncheckedEditsAreOfferedAtTheMovedItem for that case.
+    std::this_thread::sleep_for (std::chrono::milliseconds (5)); CHECK (W.scan().completed);
     fsys::rename (W.base / "Src" / "b.wav", W.base / "Src" / "c.wav");
     fsys::rename (W.base / "Src" / "a.wav", W.base / "Src" / "b.wav");
     const auto r = W.scan(); CHECK (r.completed);

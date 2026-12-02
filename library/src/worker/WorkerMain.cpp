@@ -482,8 +482,8 @@ void opIdentify (std::int64_t id, const mj::Value& req)
     r.set ("root_id", req.get ("root_id"));
     mj::Value fs = metaJson (before);
 #ifdef _WIN32
-    fs.set ("mtime_ns", mj::Value::integer ((before.mtime - 116444736000000000LL) * 100));
-    fs.set ("ctime_ns", mj::Value::integer ((before.ctime - 116444736000000000LL) * 100));
+    fs.set ("mtime_ns", mj::Value::integer (plat::fileTimeToUnixNs ((std::int64_t) before.mtime)));
+    fs.set ("ctime_ns", mj::Value::integer (plat::fileTimeToUnixNs ((std::int64_t) before.ctime)));
 #else
     fs.set ("mtime_ns", mj::Value::integer (before.mtime));
     fs.set ("ctime_ns", mj::Value::integer (before.ctime));
@@ -550,7 +550,7 @@ void opAuditionDecode (std::int64_t id, const mj::Value& req)
     r.set ("root_id", req.get ("root_id"));
     mj::Value fs = metaJson (before);
 #ifdef _WIN32
-    fs.set ("mtime_ns", mj::Value::integer ((before.mtime - 116444736000000000LL) * 100));
+    fs.set ("mtime_ns", mj::Value::integer (plat::fileTimeToUnixNs ((std::int64_t) before.mtime)));
 #else
     fs.set ("mtime_ns", mj::Value::integer (before.mtime));
 #endif

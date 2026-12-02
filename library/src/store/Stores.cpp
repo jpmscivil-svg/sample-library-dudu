@@ -244,6 +244,13 @@ CREATE INDEX index_events_scan ON index_events (scan_root, generation, kind);
 -- N20 R5-02: a replaced event records when the NEW file appeared at the location (its change time, ms): user-data rows
 -- the owner changed after that were made on the new file and stay with it; a continuing move copies the value.
 ALTER TABLE index_events ADD COLUMN new_since INTEGER;
+)SQL" },
+        { 12, R"SQL(
+-- N20 R6-01/02/06: new_since (the writer's clock) is NOT evidence of which file an edit was meant for, and is no longer
+-- used (kept NULL). Instead a replaced event records old_checked_at: when THIS library last checked the departed item
+-- at that location (the start of that scan; this machine's clock, like the owner-edit log). Rows the owner last changed
+-- before that certainly belong to the departed item; rows changed since are uncertain - offered, never guessed.
+ALTER TABLE index_events ADD COLUMN old_checked_at INTEGER;
 )SQL" } };
     return steps;
 }
@@ -377,11 +384,13 @@ DbResult streamTable (Db& db, const std::string& t, TableHasher& th)
     std::vector<std::string> cols;
     { std::vector<Row> none; if (auto r = db.query ("SELECT * FROM " + t + " LIMIT 0", {}, none, &cols); ! r.ok) return r; }
     th.begin (cols);
-    std::int64_t after = std::numeric_limits<std::int64_t>::min();
+    std::int64_t after = std::numeric_limits<std::int64_t>::min(); bool first = true;
     for (;;)
     {
         std::vector<Row> page;
-        if (auto r = db.query ("SELECT rowid, * FROM " + t + " WHERE rowid > ? ORDER BY rowid LIMIT 4096", { after }, page); ! r.ok) return r;
+        // N20 R6-09: the first page includes the lowest possible rowid (INT64_MIN), later pages continue after the last
+        if (auto r = db.query ("SELECT rowid, * FROM " + t + (first ? " WHERE rowid >= ?" : " WHERE rowid > ?") + " ORDER BY rowid LIMIT 4096", { after }, page); ! r.ok) return r;
+        first = false;
         if (page.empty()) break;
         for (auto& row : page) th.row (row, 1);
         after = std::get<std::int64_t> (page.back()[0]);
@@ -445,55 +454,178 @@ bool typeOk (const std::string& declared, const mj::Value& v)
 // store and schema version, contain no duplicate or unknown keys, and stay within size limits. The manifest detects
 // accidental damage only (it is not an authenticity check); after the inserts the restored tables are hashed again
 // and must equal the manifest before the transaction commits.
+namespace
+{
+// N20 R6-05: a strict scanner over the backup text. The document is never parsed as a whole (that tree was ~11x the
+// backup's size); objects are walked key by key with spans, and each ROW is parsed on its own. Same strictness as the
+// whole-document parse: unknown, missing or duplicate keys, trailing commas and trailing text are refused.
+struct JScan
+{
+    const std::string& t; size_t i = 0; std::string err;
+    explicit JScan (const std::string& s, size_t at = 0) : t (s), i (at) {}
+    bool fail (const std::string& m) { if (err.empty()) err = m + " at " + std::to_string (i); return false; }
+    void ws() { while (i < t.size() && (t[i] == ' ' || t[i] == '\n' || t[i] == '\r' || t[i] == '\t')) ++i; }
+    bool skipString()
+    {
+        if (i >= t.size() || t[i] != '"') return fail ("string expected");
+        for (++i; i < t.size(); ++i) { if (t[i] == '\\') { ++i; continue; } if (t[i] == '"') { ++i; return true; } }
+        return fail ("unterminated string");
+    }
+    bool skipValue (int depth = 0)
+    {
+        ws();
+        if (depth > 64) return fail ("too deep");
+        if (i >= t.size()) return fail ("value expected");
+        const char c = t[i];
+        if (c == '"') return skipString();
+        if (c == '{' || c == '[')
+        {
+            const char close = c == '{' ? '}' : ']'; ++i; ws();
+            if (i < t.size() && t[i] == close) { ++i; return true; }
+            for (;;)
+            {
+                if (c == '{') { ws(); if (! skipString()) return false; ws(); if (i >= t.size() || t[i] != ':') return fail ("':' expected"); ++i; }
+                if (! skipValue (depth + 1)) return false;
+                ws();
+                if (i < t.size() && t[i] == ',') { ++i; continue; }
+                if (i < t.size() && t[i] == close) { ++i; return true; }
+                return fail ("',' or close expected");
+            }
+        }
+        const size_t b = i;
+        while (i < t.size() && t[i] != ',' && t[i] != '}' && t[i] != ']' && t[i] != ' ' && t[i] != '\n' && t[i] != '\r' && t[i] != '\t') ++i;
+        return i > b ? true : fail ("value expected");
+    }
+    // the members of the object starting at i: key -> [begin, end) of its value; duplicate keys refused
+    bool members (std::vector<std::pair<std::string, std::pair<size_t, size_t>>>& out)
+    {
+        ws(); if (i >= t.size() || t[i] != '{') return fail ("object expected");
+        ++i; ws();
+        if (i < t.size() && t[i] == '}') { ++i; return true; }
+        for (;;)
+        {
+            ws(); const size_t kb = i; if (! skipString()) return false;
+            mj::Value k; std::string e; if (! mj::parse (t.substr (kb, i - kb), k, e) || k.type != mj::Type::String) return fail ("bad key");
+            for (auto& m : out) if (m.first == k.s) return fail ("duplicate key " + k.s);
+            ws(); if (i >= t.size() || t[i] != ':') return fail ("':' expected"); ++i; ws();
+            const size_t vb = i; if (! skipValue()) return false;
+            out.push_back ({ k.s, { vb, i } });
+            ws();
+            if (i < t.size() && t[i] == ',') { ++i; continue; }
+            if (i < t.size() && t[i] == '}') { ++i; return true; }
+            return fail ("',' or '}' expected");
+        }
+    }
+    // each element of the array spanning [b, e), as its own text
+    template <class F> bool elements (size_t b, size_t e, F&& each)
+    {
+        i = b; ws(); if (i >= e || t[i] != '[') return fail ("array expected");
+        ++i; ws();
+        if (i < e && t[i] == ']') { ++i; return true; }
+        for (;;)
+        {
+            ws(); const size_t vb = i; if (! skipValue()) return false;
+            if (! each (vb, i)) return false;
+            ws();
+            if (i < e && t[i] == ',') { ++i; continue; }
+            if (i < e && t[i] == ']') { ++i; return true; }
+            return fail ("',' or ']' expected");
+        }
+    }
+};
+using Spans = std::vector<std::pair<std::string, std::pair<size_t, size_t>>>;
+const std::pair<size_t, size_t>* spanOf (const Spans& s, const std::string& k) { for (auto& x : s) if (x.first == k) return &x.second; return nullptr; }
+} // namespace
+
+DbResult UserData::backupTable (const std::string& json, const std::string& table, std::vector<std::string>& columns, std::vector<mj::Value>& rows)
+{
+    columns.clear(); rows.clear();
+    JScan top (json); Spans keys;
+    if (! top.members (keys)) return { false, 0, "backup_parse_error: " + top.err };
+    const auto* ts = spanOf (keys, "tables"); if (! ts) return { false, 0, "not_a_backup" };
+    JScan tj (json, ts->first); Spans tables; if (! tj.members (tables)) return { false, 0, "backup_parse_error: " + tj.err };
+    const auto* t = spanOf (tables, table); if (! t) return { false, 0, "no_such_table: " + table };
+    JScan pj (json, t->first); Spans parts; if (! pj.members (parts)) return { false, 0, "backup_parse_error: " + pj.err };
+    const auto* c = spanOf (parts, "columns"); const auto* r = spanOf (parts, "rows");
+    mj::Value jc; std::string e;
+    if (! c || ! r || ! mj::parse (json.substr (c->first, c->second - c->first), jc, e) || jc.type != mj::Type::Array) return { false, 0, "bad_table: " + table };
+    for (auto& x : jc.a) columns.push_back (x.s);
+    std::string bad; JScan rs (json);
+    if (! rs.elements (r->first, r->second, [&] (size_t b, size_t en) { mj::Value v; std::string pe; if (! mj::parse (json.substr (b, en - b), v, pe)) { bad = pe; return false; } rows.push_back (std::move (v)); return true; }))
+        return { false, 0, "backup_parse_error: " + (bad.empty() ? rs.err : bad) };
+    return {};
+}
+
 DbResult UserData::importJson (const std::string& json, const RestoreLimits& lim)
 {
     if (json.size() > lim.maxBytes) return { false, 0, "backup_too_large" };
-    mj::Value root; std::string err;
-    if (! mj::parse (json, root, err)) return { false, 0, "backup_parse_error: " + err };
-    if (root.type != mj::Type::Object) return { false, 0, "not_a_backup" };
-    for (auto& kv : root.o)
+    JScan top (json);
+    Spans keys;
+    if (! top.members (keys)) return { false, 0, "backup_parse_error: " + top.err };
+    top.ws(); if (top.i != json.size()) return { false, 0, "backup_parse_error: trailing text" };
+    for (auto& kv : keys)
         if (kv.first != "format" && kv.first != "store" && kv.first != "schema_version" && kv.first != "tables" && kv.first != "manifest")
             return { false, 0, "unknown_key: " + kv.first };
-    if (root.get ("format").s != "sld-userdata-backup") return { false, 0, "not_a_backup" };
-    if (root.get ("store").s != "userdata") return { false, 0, "wrong_store" };
+    auto small = [&] (const char* k, mj::Value& v) -> bool
+    {
+        const auto* sp = spanOf (keys, k); std::string e;
+        return sp && mj::parse (json.substr (sp->first, sp->second - sp->first), v, e);
+    };
+    mj::Value format, store, ver, manifest;
+    if (! small ("format", format) || format.s != "sld-userdata-backup") return { false, 0, "not_a_backup" };
+    if (! small ("store", store) || store.s != "userdata") return { false, 0, "wrong_store" };
     // N20 R4-03: versions from kSameTablesSince on differ only by indexes - their backups have this exact table layout
     constexpr int kSameTablesSince = 4;
-    if (root.get ("schema_version").type != mj::Type::Int || root.get ("schema_version").i > version_
-        || root.get ("schema_version").i < std::min (version_, kSameTablesSince)) return { false, 0, "schema_version_mismatch" };
-    const auto& tables = root.get ("tables"); const auto& manifest = root.get ("manifest");
+    if (! small ("schema_version", ver) || ver.type != mj::Type::Int || ver.i > version_ || ver.i < std::min (version_, kSameTablesSince))
+        return { false, 0, "schema_version_mismatch" };
+    if (! small ("manifest", manifest)) manifest = mj::Value();
+    const auto* tablesSpan = spanOf (keys, "tables");
+    Spans tables;
+    if (tablesSpan) { JScan ts (json, tablesSpan->first); if (! ts.members (tables)) return { false, 0, "backup_parse_error: " + ts.err }; }
     const auto& names = userDataTables();
-    if (tables.type != mj::Type::Object || manifest.type != mj::Type::Object || tables.o.size() != names.size() || manifest.o.size() != names.size())
+    if (! tablesSpan || manifest.type != mj::Type::Object || tables.size() != names.size() || manifest.o.size() != names.size())
         return { false, 0, "table_set_mismatch" };
     std::uint64_t totalRows = 0;
     std::vector<std::vector<ColInfo>> schema;
+    std::vector<std::pair<size_t, size_t>> rowSpans;
     for (const auto& t : names)
     {
-        const auto& jt = tables.get (t);
-        if (jt.type != mj::Type::Object || jt.o.size() != 2) return { false, 0, "bad_table: " + t };
-        const auto& jc = jt.get ("columns"); const auto& jr = jt.get ("rows");
-        if (jc.type != mj::Type::Array || jr.type != mj::Type::Array) return { false, 0, "bad_table: " + t };
+        const auto* tsp = spanOf (tables, t);
+        if (! tsp) return { false, 0, "table_set_mismatch" };
+        JScan tj (json, tsp->first); Spans parts;
+        if (! tj.members (parts) || parts.size() != 2) return { false, 0, "bad_table: " + t };
+        const auto* csp = spanOf (parts, "columns"); const auto* rsp = spanOf (parts, "rows");
+        mj::Value jc; std::string e;
+        if (! csp || ! rsp || ! mj::parse (json.substr (csp->first, csp->second - csp->first), jc, e) || jc.type != mj::Type::Array) return { false, 0, "bad_table: " + t };
         auto cols = tableColumns (db_, t);
         if (cols.empty() || jc.a.size() != cols.size()) return { false, 0, "column_mismatch: " + t };
         for (size_t i = 0; i < cols.size(); ++i)
             if (jc.a[i].type != mj::Type::String || jc.a[i].s != cols[i].name) return { false, 0, "column_mismatch: " + t };
-        totalRows += jr.a.size();
-        if (jr.a.size() > lim.maxRowsPerTable || totalRows > lim.maxRowsTotal) return { false, 0, "too_many_rows: " + t };
         std::vector<std::string> cn; for (auto& c : cols) cn.push_back (c.name);
         TableHasher th; th.begin (cn);                                     // N20 R5-03: hashed row by row, no copies
-        for (auto& rr : jr.a)
+        std::uint64_t n = 0; std::string bad;
+        JScan rs (json);
+        const bool ok = rs.elements (rsp->first, rsp->second, [&] (size_t b, size_t en) -> bool
         {
-            if (rr.type != mj::Type::Array || rr.a.size() != cols.size()) return { false, 0, "row_shape: " + t };
+            mj::Value rr; std::string pe;
+            if (! mj::parse (json.substr (b, en - b), rr, pe)) { bad = "backup_parse_error: " + pe; return false; }
+            if (rr.type != mj::Type::Array || rr.a.size() != cols.size()) { bad = "row_shape: " + t; return false; }
             Row row;
             for (size_t i = 0; i < cols.size(); ++i)
             {
-                if (! typeOk (cols[i].type, rr.a[i])) return { false, 0, "value_type: " + t + "." + cols[i].name };
-                if (rr.a[i].type == mj::Type::String && rr.a[i].s.size() > lim.maxValueBytes) return { false, 0, "value_too_large: " + t };
+                if (! typeOk (cols[i].type, rr.a[i])) { bad = "value_type: " + t + "." + cols[i].name; return false; }
+                if (rr.a[i].type == mj::Type::String && rr.a[i].s.size() > lim.maxValueBytes) { bad = "value_too_large: " + t; return false; }
                 row.push_back (fromJson (rr.a[i]));
             }
             th.row (row);
-        }
+            ++n; ++totalRows;
+            if (n > lim.maxRowsPerTable || totalRows > lim.maxRowsTotal) { bad = "too_many_rows: " + t; return false; }
+            return true;
+        });
+        if (! ok) return { false, 0, bad.empty() ? "backup_parse_error: " + rs.err : bad };
         if (manifest.get (t).type != mj::Type::String || th.finish() != manifest.get (t).s) return { false, 0, "manifest_mismatch: " + t };
         schema.push_back (std::move (cols));
+        rowSpans.push_back (*rsp);
     }
     Db::Tx tx (db_);
     if (! tx.active()) return { false, tx.beginResult().code, "restore_begin_failed: " + tx.beginResult().message };
@@ -511,10 +643,17 @@ DbResult UserData::importJson (const std::string& json, const RestoreLimits& lim
         if (t == "meta") { if (auto r = db_.exec ("DELETE FROM meta"); ! r.ok) return r; }
         std::string colList, qs;
         for (size_t i = 0; i < schema[ti].size(); ++i) { colList += (i ? "," : "") + std::string ("\"") + schema[ti][i].name + "\""; qs += i ? ",?" : "?"; }
-        for (auto& rr : tables.get (t).get ("rows").a)
-        {
-            Row row; for (auto& v : rr.a) row.push_back (fromJson (v));
-            if (auto r = db_.run ("INSERT INTO " + t + " (" + colList + ") VALUES (" + qs + ")", row); ! r.ok) return r;   // Tx rolls back
+        {   // N20 R6-05: the rows are parsed again one at a time (already validated above)
+            DbResult failed; JScan rs (json);
+            const bool ok = rs.elements (rowSpans[ti].first, rowSpans[ti].second, [&] (size_t b, size_t en) -> bool
+            {
+                mj::Value rr; std::string pe;
+                if (! mj::parse (json.substr (b, en - b), rr, pe)) { failed = { false, 0, "backup_parse_error: " + pe }; return false; }
+                Row row; for (auto& v : rr.a) row.push_back (fromJson (v));
+                if (auto r = db_.run ("INSERT INTO " + t + " (" + colList + ") VALUES (" + qs + ")", row); ! r.ok) { failed = r; return false; }   // Tx rolls back
+                return true;
+            });
+            if (! ok) return failed.ok ? DbResult { false, 0, "backup_parse_error: " + rs.err } : failed;
         }
     }
     // the restored content must hash to the manifest before anything is committed

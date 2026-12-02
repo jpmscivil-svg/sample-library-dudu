@@ -120,6 +120,8 @@ TEST (ReviewR4, FollowOfReplacedThenMovedIsQuadraticInOffers)
         for (int i = 0; i < n; ++i) writeFile (W.base / "Src" / "Kit" / ("s" + std::to_string (i) + ".wav"), "OLD" + std::to_string (i));
         CHECK (W.scan().completed); W.follow();
         { store::Db::Tx tx (W.ud.db()); for (int i = 0; i < n; ++i) W.give ("src:Kit/s" + std::to_string (i) + ".wav"); CHECK (tx.commit().ok); }
+        // N20 R6 (adapted, disclosed): one check after the edits, so the favourites certainly belong to the old files
+        std::this_thread::sleep_for (std::chrono::milliseconds (5)); CHECK (W.scan().completed);
         fsys::rename (W.base / "Src" / "Kit", W.base / "Src" / "Kit_old");
         for (int i = 0; i < n; ++i) writeFile (W.base / "Src" / "Kit" / ("s" + std::to_string (i) + ".wav"), "NEW" + std::to_string (i));
         const auto r = W.scan(); CHECK (r.completed); CHECK_EQ (r.moved, (std::int64_t) n);
@@ -269,8 +271,12 @@ TEST (ReviewR4, EditOnNotYetReadReplacementIsOfferedAway)
     const auto newTagOnFile = W.ud.db().scalarInt ("SELECT count(*) FROM item_tags WHERE key = ? AND tag_id = 2", { k }).value_or (-1);
     sldt::note ("state", std::string ("first: ") + (r1.cancelled ? "cancelled" : "other") + " (replaced seen: " + seen + "); second: " + (r2.completed ? "completed" : "other")
                          + "; " + k + ": owner's tag still on the file=" + std::to_string (newTagOnFile) + "; offers: " + W.offerList());
-    // N20 R5-02: the reviewer's original expectation is restored - the edit made on the new file stays on it
-    CHECK_EQ (newTagOnFile, (std::int64_t) 1);
+    // N20 R6 (expectation changed again, disclosed): R5-02 kept this edit on the new file by comparing times from two
+    // different clocks - R6-01/02 showed that misattributes old data. The edit was made after the library last checked
+    // the file, so which file it was meant for is not known: it is OFFERED (with the departed item's data), never
+    // silently kept on the new file and never lost.
+    CHECK_EQ (newTagOnFile, (std::int64_t) 0);
+    CHECK (W.offerList().find (k + "/replaced") != std::string::npos);
 }
 
 #ifndef _WIN32
