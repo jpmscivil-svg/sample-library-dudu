@@ -25,7 +25,7 @@ gate("L-P7 WAL+SHM peak while indexing (bytes)", b["LP7_wal_shm_peak_while_index
 gate("L-P8 UI process (MB)", b["LP8_ui_peak_rss_mb"], "<= 800", b["LP8_ui_peak_rss_mb"] <= 800)
 gate("audition cache budget (bytes)", b["audition_cache_budget"], "== 256 MB", b["audition_cache_budget"] == 256 << 20 and b["audition_cache_bytes"] <= b["audition_cache_budget"])
 gate("worker peak (MB, every worker of the run incl. large files)", b["worker_peak_mb"], "<= 512", 0 < b["worker_peak_mb"] <= 512)
-if "worker_peak_rss_mb" in b: report("worker peak RSS of reaped children (MB, POSIX)", b["worker_peak_rss_mb"])
+if "worker_peak_rss_mb" in b: report("reaped children ru_maxrss (MB, POSIX; NOT worker memory: Linux keeps the fork-time high-water mark across exec, so it includes the parent pages shared at fork)", b["worker_peak_rss_mb"])
 gate("worker cap", b["worker_cap"], "== 2", b["worker_cap"] == 2)
 gate("L-P12 cancel takes effect (a running scan stops)", b["LP12_cancel_was_running"], "true", b["LP12_cancel_was_running"] is True)
 report("L-P12 cancel signalled (ms; an atomic flag)", b["LP12_cancel_signalled_ms"])

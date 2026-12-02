@@ -27,12 +27,15 @@ void Cache::put (const std::string& h, std::int64_t start, ChunkPtr c)
     if (! c || h.empty()) return;
     std::lock_guard<std::mutex> g (m_);
     const Key k { h, start };
-    if (const auto it = map_.find (k); it != map_.end()) { bytes_ -= it->second->second->bytes(); lru_.erase (it->second); map_.erase (it); }
-    if (c->bytes() > budget_) return;                     // never holds more than its budget, even for one chunk
-    lru_.emplace_front (k, std::move (c)); map_[k] = lru_.begin(); bytes_ += lru_.front().second->bytes();
+    // N20 R1-16/R2-08: an entry costs its samples, its key twice (list + map) and the node/control-block overhead
+    auto cost = [] (const Key& key, const ChunkPtr& x) { return x->bytes() + 2 * key.first.size() + kEntryOverhead; };
+    if (const auto it = map_.find (k); it != map_.end()) { bytes_ -= cost (it->first, it->second->second); lru_.erase (it->second); map_.erase (it); }
+    if (cost (k, c) > budget_) return;                    // never holds more than its budget, even for one chunk
+    const auto add = cost (k, c);
+    lru_.emplace_front (k, std::move (c)); map_[k] = lru_.begin(); bytes_ += add;
     while (bytes_ > budget_ && ! lru_.empty())
     {
-        bytes_ -= lru_.back().second->bytes(); map_.erase (lru_.back().first); lru_.pop_back(); ++stats_.evictions;
+        bytes_ -= cost (lru_.back().first, lru_.back().second); map_.erase (lru_.back().first); lru_.pop_back(); ++stats_.evictions;
     }
 }
 

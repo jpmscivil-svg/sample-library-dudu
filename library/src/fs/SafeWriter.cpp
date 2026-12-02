@@ -1104,8 +1104,20 @@ struct Fd
 };
 FileIdentity identityOf (const struct stat& st) { FileIdentity id; id.volume = (std::uint64_t) st.st_dev; id.idLow = (std::uint64_t) st.st_ino; return id; }
 
+// N20 R2-13: read-only directory opens beneath a root, without updating access times where permitted
+Fd openDirNoAtime (int at, const char* name)
+{
+#ifdef O_NOATIME
+    { Fd f (::openat (at, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_NOATIME)); if (f.valid() || errno != EPERM) return f; }
+#endif
+    return Fd (::openat (at, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+}
+
 Fd openRootDir (const std::string& path)
 {
+#ifdef O_NOATIME   // N20 R2-13: opening/listing a root never updates its access time where the kernel allows it
+    { Fd f (::open (path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_NOATIME)); if (f.valid() || errno != EPERM) return f; }
+#endif
     return Fd (::open (path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
 }
 
@@ -1514,7 +1526,7 @@ ReadHandle openReadBeneath (const std::string& rootPath, const FileIdentity& roo
     if (identityOf (st) != rootId) { r.status = Status::fail ("root_swapped", rootPath); return r; }
     for (size_t i = 0; i + 1 < comps.size(); ++i)
     {
-        Fd next (::openat (cur.fd, comps[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        Fd next (openDirNoAtime (cur.fd, comps[i].c_str()));
         if (! next.valid()) { r.status = Status::fail (errno == ENOENT ? "missing" : (errno == ELOOP || errno == ENOTDIR) ? "link" : "open_failed", comps[i]); return r; }
         cur = std::move (next);
     }
@@ -1550,7 +1562,7 @@ DirListing listBeneath (const std::string& rootPath, const FileIdentity& rootId,
     if (identityOf (st) != rootId) { r.status = Status::fail ("root_swapped", rootPath); return r; }
     for (const auto& c : comps)
     {
-        Fd next (::openat (cur.fd, c.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        Fd next (openDirNoAtime (cur.fd, c.c_str()));
         if (! next.valid()) { r.status = Status::fail (errno == ENOENT ? "missing" : errno == ELOOP ? "link" : errno == ENOTDIR ? "not_a_directory" : "open_failed", c); return r; }
         cur = std::move (next);
     }
@@ -1843,6 +1855,12 @@ WriteResult SafeWriter::createNewStream (const std::string& rootId, const std::s
 WriteResult SafeWriter::replaceOwn (const std::string& rootId, const std::string& rel, const std::vector<std::uint8_t>& bytes) const
 { std::vector<CreatedDir> d; auto r = writeImpl (reg_, rootId, rel, vectorProducer (bytes), {}, true, testHook, &d); recordWrite (rootId, r, d); return r; }
 #endif
+
+bool insideIdentity (const std::string& path, const FileIdentity& container)
+{
+    const auto chain = ancestorIdentities (path);
+    return std::find (chain.begin(), chain.end(), container) != chain.end();
+}
 
 bool insideByIdentity (const std::string& path, const std::string& container)
 {

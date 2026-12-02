@@ -255,4 +255,6 @@ void closeReadHandle (ReadHandle& h);
 // True if directory `path` is `container` or lies inside it, decided by IDENTITY along the real ancestor chain (links,
 // junctions and subst drives resolve to the real location). Used e.g. to keep the assets root out of the app folder.
 bool insideByIdentity (const std::string& path, const std::string& container);
+// N20 R2-03: is `path` (or a folder above it) the folder with this identity - wherever that folder is now
+bool insideIdentity (const std::string& path, const FileIdentity& container);
 } // namespace sld::fs

@@ -128,10 +128,16 @@ bool AppModel::open (const std::string& dataDir, const std::string& exePath, std
             if (s.ok && haveSaved && reg_.find (id)->identity != saved)
             {   // a different folder now sits at the saved path
                 if (protectedKind)
-                {   // conservative: protect BOTH the new folder at the path and the old identity (it may reappear)
+                {   // conservative: protect BOTH the new folder at the path and the old identity (it may reappear). N20
+                    // R2-04: the new folder is NOT the saved source - it is protected offline, never scanned or listed
+                    // under the old id (the owner adds it again if it is a library to index)
+                    const auto now = reg_.find (id)->identity;
+                    reg_.remove (id);
+                    if (auto o = reg_.addOffline (id + "-at-path", path, kindFrom (kind), now); ! o.ok)
+                    { error = "protection unresolved for saved " + kind + " root " + path + ": " + o.error + " " + o.detail; return false; }
                     if (auto o = reg_.addOffline (id + "-previous", path, kindFrom (kind), saved); ! o.ok)
                     { error = "protection unresolved for saved " + kind + " root " + path + ": " + o.error + " " + o.detail; return false; }
-                    failed_.push_back ({ id, path, kind, "replaced by another folder (both protected)" });
+                    failed_.push_back ({ id, path, kind, "replaced by another folder (both protected; not indexed)" });
                     continue;
                 }
                 reg_.remove (id);
@@ -197,6 +203,22 @@ bool AppModel::open (const std::string& dataDir, const std::string& exePath, std
         if (root.kind != fs::RootKind::Data)
             ud_.db().run ("UPDATE roots SET fs_volume=?, fs_id_hi=?, fs_id_lo=? WHERE id=? AND fs_volume IS NULL",
                           { (std::int64_t) root.identity.volume, (std::int64_t) root.identity.idHigh, (std::int64_t) root.identity.idLow, root.id });
+    // N20 R2-10: at startup too, a saved source whose folder now sits on another volume (GUID) with the same serial
+    // number and file id is a possible sector clone - kept protected, never used as the saved source
+    {
+        std::vector<fs::Root> online (reg_.roots().begin(), reg_.roots().end());
+        for (auto& root : online)
+        {
+            if (root.kind != fs::RootKind::Source || root.volumeGuid.empty()) continue;
+            std::vector<store::Row> g; ud_.db().query ("SELECT volume_guid FROM roots WHERE id = ?", { root.id }, g);
+            const std::string saved = ! g.empty() && std::holds_alternative<std::string> (g[0][0]) ? std::get<std::string> (g[0][0]) : std::string();
+            if (saved.empty() || saved == root.volumeGuid) continue;
+            reg_.remove (root.id);
+            if (auto o = reg_.addOffline (root.id, root.path, root.kind, root.identity); ! o.ok)
+            { error = "protection unresolved for saved source " + root.path + ": " + o.error + " " + o.detail; return false; }
+            failed_.push_back ({ root.id, root.path, "source", "possible clone: same identity on another volume (protected; not used)" });
+        }
+    }
     for (auto& root : reg_.roots())                                                        // N20 R1-08 backfill
         if (root.kind != fs::RootKind::Data && ! root.volumeGuid.empty())
             ud_.db().run ("UPDATE roots SET volume_guid = ? WHERE id = ? AND volume_guid IS NULL", { root.volumeGuid, root.id });
@@ -292,7 +314,8 @@ fs::Status AppModel::addSource (const std::string& path, SameAs choice)
     std::vector<fs::Root> off = reg_.offline();
     for (const auto& o : off)
     {
-        if (o.identity != ident || o.kind != fs::RootKind::Source || (o.id.size() >= 9 && o.id.compare (o.id.size() - 9, 9, "-previous") == 0)) continue;
+        auto endsWith = [&] (const char* suf) { const std::string x (suf); return o.id.size() >= x.size() && o.id.compare (o.id.size() - x.size(), x.size(), x) == 0; };
+        if (o.identity != ident || o.kind != fs::RootKind::Source || endsWith ("-previous") || endsWith ("-at-path")) continue;   // not saved sources
         {   // N20 R1-08: a sector clone keeps the serial number and file ids but not the volume GUID - asked, never merged
             std::vector<store::Row> g; ud_.db().query ("SELECT volume_guid FROM roots WHERE id = ?", { o.id }, g);
             const std::string saved = ! g.empty() && std::holds_alternative<std::string> (g[0][0]) ? std::get<std::string> (g[0][0]) : std::string();
@@ -486,6 +509,10 @@ bool AppModel::auditionItem (std::int64_t fileRowId, audition::Item& it, std::st
     it.size = (std::uint64_t) std::get<std::int64_t> (x[6]); it.mtimeNs = std::get<std::int64_t> (x[7]);
     const auto* root = reg_.find (it.rootId);
     if (! root) { error = "root_offline"; return false; }
+    {   // N20 R2-14: a source unplugged during the session is reported offline, not as a failed decode
+        const auto st = plat::statNoFollow (root->path);
+        if (! st.ok || fs::FileIdentity { st.volume, st.idHigh, st.idLow } != root->identity) { error = "root_offline"; return false; }
+    }
     it.rootPath = root->path; it.rootIdentity = root->identity;
     if (it.contentHash.empty()) { error = "no_content_identity"; return false; }
     return true;
@@ -499,10 +526,19 @@ namespace
 std::string normRel (const std::string& rel)
 {
     std::string out, comp;
-    auto flush = [&] { if (! comp.empty() && comp != ".") out += (out.empty() ? "" : "/") + comp; comp.clear(); };
+    bool bad = false;
+    auto flush = [&]
+    {
+#ifdef _WIN32
+        while (! comp.empty() && (comp.back() == '.' || comp.back() == ' ') && comp != "." && comp != "..") comp.pop_back();   // NTFS drops them
+#endif
+        if (comp == "..") bad = true;                                        // N20 R2-16: never resolved, refused
+        else if (! comp.empty() && comp != ".") out += (out.empty() ? "" : "/") + comp;
+        comp.clear();
+    };
     for (char c : rel) { if (c == '/' || c == '\\') flush(); else comp += c; }
     flush();
-    return out;
+    return bad ? std::string() : out;
 }
 std::string relKey (const std::string& rel)
 {
@@ -529,6 +565,7 @@ AppModel::PublicationStatus AppModel::publicationStatus (const std::string& root
 {
     PublicationStatus st;
     const auto k = relKey (rel);
+    if (k.empty()) { st.invalid = true; st.reason = "unresolvable path (not used as an export)"; return st; }   // N20 R2-16
     std::vector<store::Row> rows;
     // the path itself or anything inside a recorded folder (keys are normalised the same way)
     ud_.db().query ("SELECT abs_path, reason FROM invalid_publications WHERE root_id = ? AND (rel = ? OR substr (?, 1, length (rel) + 1) = rel || '/') ORDER BY id DESC LIMIT 1",

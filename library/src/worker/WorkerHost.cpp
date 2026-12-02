@@ -208,6 +208,11 @@ std::unique_ptr<Worker> Worker::spawn (const std::string& exe, const std::string
     int toChild[2], fromChild[2];
     if (pipe2 (toChild, O_CLOEXEC) != 0) { error = "pipe_failed"; return nullptr; }
     if (pipe2 (fromChild, O_CLOEXEC) != 0) { ::close (toChild[0]); ::close (toChild[1]); error = "pipe_failed"; return nullptr; }
+    // N20: the spawn returns only once the child has EXEC'd. Before exec the child still carries a copy of this
+    // process's memory; sampling it then would count the UI's memory against the worker's 512 MB limit (and a large UI
+    // could get a valid file quarantined as "over limit"). The close-on-exec pipe reads EOF exactly when exec succeeds.
+    int execPipe[2];
+    if (pipe2 (execPipe, O_CLOEXEC) != 0) { for (int f : { toChild[0], toChild[1], fromChild[0], fromChild[1] }) ::close (f); error = "pipe_failed"; return nullptr; }
     std::vector<std::string> args { exe, "--worker", role };
     if (! scratch.empty()) { args.push_back ("--scratch"); args.push_back (scratch); }
     std::vector<char*> argv; for (auto& a : args) argv.push_back (a.data()); argv.push_back (nullptr);
@@ -224,12 +229,25 @@ std::unique_ptr<Worker> Worker::spawn (const std::string& exe, const std::string
         prctl (PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
         if (lowerPriority) setpriority (PRIO_PROCESS, 0, 10);
         if (dup2 (toChild[0], 0) < 0 || dup2 (fromChild[1], 1) < 0) _exit (71);
-        for (int fd = 3; fd < 1024; ++fd) ::close (fd);   // only stdin/stdout (IPC) and stderr survive
+        for (int fd = 3; fd < 1024; ++fd) if (fd != execPipe[1]) ::close (fd);   // only stdin/stdout (IPC), stderr and the exec pipe survive
         execv (exe.c_str(), argv.data());
+        { const char failed = 1; ssize_t ignored = ::write (execPipe[1], &failed, 1); (void) ignored; }
         _exit (72);
     }
+    ::close (execPipe[1]);
     });
-    if (pid < 0) { ::close (toChild[0]); ::close (toChild[1]); ::close (fromChild[0]); ::close (fromChild[1]); error = "fork_failed"; return nullptr; }
+    if (pid < 0) { for (int f : { toChild[0], toChild[1], fromChild[0], fromChild[1], execPipe[0] }) ::close (f); error = "fork_failed"; return nullptr; }
+    {
+        char b = 0; ssize_t n;
+        do n = ::read (execPipe[0], &b, 1); while (n < 0 && errno == EINTR);
+        ::close (execPipe[0]);
+        if (n != 0)
+        {   // exec failed (or could not be confirmed): the child is reaped, nothing is used
+            ::kill (pid, SIGKILL); int st = 0; waitpid (pid, &st, 0);
+            for (int f : { toChild[0], toChild[1], fromChild[0], fromChild[1] }) ::close (f);
+            error = "exec_failed"; return nullptr;
+        }
+    }
     ::close (toChild[0]); ::close (fromChild[1]);
     w->pid_ = pid; w->toChild_ = toChild[1]; w->fromChild_ = fromChild[0];
     w->reader_ = std::thread ([p = w.get()] { p->readerLoop(); });
@@ -454,7 +472,9 @@ void WorkerPool::reapLocked()
 {
     for (auto it = workers_.begin(); it != workers_.end();)
     {
-        if (! it->leased && ! it->w->alive()) { it->w.reset(); cleanup (*it); it = workers_.erase (it); }
+        // N20 R2-05: only lease-made workers are reaped here; a get()-made worker may still be in its caller's hands
+        // (the caller retires it, as Dispatcher and the exporter do on a failed call)
+        if (it->viaLease && ! it->leased && ! it->w->alive()) { it->w.reset(); cleanup (*it); it = workers_.erase (it); }
         else ++it;
     }
 }
@@ -522,7 +542,10 @@ WorkerPool::Lease WorkerPool::lease (const std::string& role, std::string& error
         const bool yield = ! priority && priorityWaiting_ > 0;
         // N20 R1-17: shortly after an audition, other roles never take (or evict for) the last free slot, so the next
         // audition is not stuck behind a long hash; the total cap never grows
-        const bool reserve = ! priority && auditionUsedAt_ >= 0 && plat::nowMs() - auditionUsedAt_ < 30000;
+        // N20 R2-06: the reserve never outlasts a waiter's own deadline (it may delay a scan, never make a file fail)
+        const auto msLeft = std::chrono::duration_cast<std::chrono::milliseconds> (deadline - std::chrono::steady_clock::now()).count();
+        const bool reserve = ! priority && auditionUsedAt_ >= 0 && plat::nowMs() - auditionUsedAt_ < 30000
+                             && msLeft > 30000 - (plat::nowMs() - auditionUsedAt_);
         int othersInUse = 0; for (auto& s : workers_) othersInUse += s.w->role() != "audition" && (s.leased || ! s.viaLease);
         const bool capForOthers = reserve && othersInUse >= max_ - 1;
         if (priority) auditionUsedAt_ = plat::nowMs();
@@ -557,6 +580,11 @@ WorkerPool::Lease WorkerPool::lease (const std::string& role, std::string& error
             workers_.push_back (std::move (slot));
             Lease l; l.pool_ = this; l.w_ = workers_.back().w.get(); l.serial_ = workers_.back().serial; return l;
         }
+        // N20 R2-06: a waiter held back only by the audition reserve wakes when the reserve ends (it may then retire the
+        // idle audition worker), instead of waiting out its whole deadline
+        const auto reserveEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds (std::max<std::int64_t> (1, 30000 - (plat::nowMs() - auditionUsedAt_)));
+        const auto until = capForOthers && reserveEnd < deadline ? reserveEnd : deadline;
+        if (waitMs > 0 && until < deadline) { cv_.wait_until (g, until); continue; }
         if (waitMs <= 0 || cv_.wait_until (g, deadline) == std::cv_status::timeout)
         {
             error = "worker_cap_reached";

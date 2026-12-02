@@ -147,6 +147,8 @@ TEST (N19, C_FailedPublicationIsRecordedWithItsPathAndNeverAValidExport)
     // N20 R1-09: other spellings of the same location
     CHECK (m.publicationStatus (rootId, "./KitA").invalid); CHECK (m.publicationStatus (rootId, "KitA/").invalid);
     CHECK (m.publicationStatus (rootId, "KitA\\Samples").invalid); CHECK (m.publicationStatus (rootId, "KitA//Samples/x.wav").invalid);
+    CHECK (m.publicationStatus (rootId, "Other/../KitA").invalid);                   // ".." is never resolved: refused as invalid
+    CHECK (! m.recordFailedPublication (rootId, "../outside", "x").ok);
 #ifdef _WIN32
     CHECK (m.publicationStatus (rootId, "kita/samples").invalid);
 #endif

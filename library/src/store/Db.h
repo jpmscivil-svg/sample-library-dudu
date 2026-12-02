@@ -64,6 +64,8 @@ public:
     // N11 SLD-G1a-018: TRUNCATE checkpoint with its real outcome (sqlite3_wal_checkpoint_v2), not only a return code.
     struct Checkpoint { int rc = 0; int busy = 0; int logFrames = -1; int checkpointed = -1; bool complete() const { return rc == 0 && busy == 0 && logFrames == checkpointed; } };
     Checkpoint checkpoint();
+    Checkpoint checkpointBounded (int waitMs); // N20 R2-07: waits at most waitMs for readers, then gives up (BUSY)
+    static constexpr int kBusyTimeoutMs = 5000;
     // Re-checks the database files and their directory (no links, single link, same location). Fail closed on error.
     DbResult verifyFiles() const;
     void close();

@@ -191,7 +191,7 @@ TEST (ReviewR1, UnchangedRescanScalesLinearly)
         CHECK (r.completed); CHECK_EQ (r.unchanged, (std::int64_t) dirs * perDir);
         return ms;
     };
-    const double small = run (200, 25, "r1-06a"), big = run (800, 25, "r1-06b");
-    sldt::note ("unchanged_rescan_ms", "5000 files/200 dirs=" + std::to_string (small) + " 20000 files/800 dirs=" + std::to_string (big) + " ratio=" + std::to_string (big / small));
-    CHECK (big / small < 8.0);                                       // linear would be ~4
+    const double smallRun = run (200, 25, "r1-06a"), big = run (800, 25, "r1-06b");
+    sldt::note ("unchanged_rescan_ms", "5000 files/200 dirs=" + std::to_string (smallRun) + " 20000 files/800 dirs=" + std::to_string (big) + " ratio=" + std::to_string (big / smallRun));
+    CHECK (big / smallRun < 8.0);                                       // linear would be ~4
 }

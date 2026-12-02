@@ -299,6 +299,8 @@ TEST (Scan, TL09_KillAtEveryPointResumesToTheUninterruptedState)
                 || (std::uint64_t) std::get<std::int64_t> (row[3]) != st.idLow || (std::uint64_t) std::get<std::int64_t> (row[4]) != st.size || std::get<std::int64_t> (row[5]) != st.mtimeNs)
             { ++fsMismatches; break; }
         }
+        // N20 R2-11: the last-verified ids that move pairing uses are those of the file actually there
+        if (W.idx.db().scalarInt ("SELECT count(*) FROM files WHERE state = 'present' AND NOT (lv_vol = fs_volume AND lv_hi = fs_id_hi AND lv_lo = fs_id_lo)").value_or (-1) != 0) ++fsMismatches;
         std::vector<store::Row> ic; W.idx.db().query ("PRAGMA integrity_check", {}, ic);
         if (ic.size() != 1 || ! std::holds_alternative<std::string> (ic[0][0]) || std::get<std::string> (ic[0][0]) != "ok") ++integrityFailures;
     }
@@ -363,6 +365,9 @@ TEST (Scan, TL09_SecondGenerationKillAtEveryPoint)
         scan::ScanReport r; r.completed = true;
         if (open) r = sc.scanRoot ("src", { 2, 2 });
         if (! r.completed || scan::stateDigest (W.idx, "src", false) != ref) { ++mismatches; if (firstMismatch.empty()) firstMismatch = "k=" + std::to_string (k); }
+        // N20 R2-11: last-verified ids of present rows are the actual files' ids
+        if (W.idx.db().scalarInt ("SELECT count(*) FROM files WHERE state = 'present' AND NOT (lv_vol = fs_volume AND lv_hi = fs_id_hi AND lv_lo = fs_id_lo)").value_or (-1) != 0)
+        { ++mismatches; if (firstMismatch.empty()) firstMismatch = "k=" + std::to_string (k) + " lv ids"; }
     }
     sldt::note ("mismatches", std::to_string (mismatches) + (firstMismatch.empty() ? "" : " first: " + firstMismatch));
     CHECK_EQ (reached, points);

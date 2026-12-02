@@ -155,7 +155,7 @@ TEST (Audition, NonFiniteAndHotSamplesNeverReachTheSpeaker)
 
 TEST (Audition, CacheIsBoundedLeastRecentlyUsedFirstOut)
 {
-    audition::Cache c (3 * (sizeof (audition::Chunk) + 4000 * sizeof (float) + 1 + 256) + 10);   // chunk + key + per-entry overhead
+    audition::Cache c (3 * (sizeof (audition::Chunk) + 4000 * sizeof (float) + 2 + 256) + 10);   // chunk + key (twice) + per-entry overhead
     auto mk = [] { auto x = std::make_shared<audition::Chunk>(); x->pcm.assign (4000, 0.1f); return x; };
     c.put ("a", 0, mk()); c.put ("b", 0, mk()); c.put ("c", 0, mk());
     CHECK (c.get ("a", 0) != nullptr);                                           // a is now the most recent

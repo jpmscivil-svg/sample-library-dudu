@@ -1,5 +1,6 @@
 // L0b WP3: see Follow.h
 #include "Follow.h"
+#include <algorithm>
 #include "util/MiniJson.h"
 #include <chrono>
 
@@ -10,6 +11,7 @@ namespace
 using store::Row;
 using store::Value;
 std::int64_t asInt (const Value& v) { return std::holds_alternative<std::int64_t> (v) ? std::get<std::int64_t> (v) : 0; }
+bool isNull (const Value& v) { return std::holds_alternative<std::monostate> (v); }
 std::string asText (const Value& v) { return std::holds_alternative<std::string> (v) ? std::get<std::string> (v) : std::string(); }
 std::int64_t wallMs() { return (std::int64_t) std::chrono::duration_cast<std::chrono::milliseconds> (std::chrono::system_clock::now().time_since_epoch()).count(); }
 mj::Value val (const Value& v)
@@ -87,44 +89,80 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Index& idx, Follow
         const auto v = asText (st[0][0]); const auto c = v.find (':');
         if (c != std::string::npos && v.substr (0, c) == std::to_string (*inst)) last = std::stoll (v.substr (c + 1));
     }
-  // N20 R1-13: bounded chunks, each in its own transaction with its own exactly-once marker
+  // N20 R1-13: bounded chunks, each in its own transaction with its own exactly-once marker. N20 R2-01: only events of
+  // COMPLETED scans are applied (a scan's replaced events may still become moves when it completes) - the chunk stops
+  // at the first event of an unfinished scan - and a scan's events are never split across chunks.
+  auto scanComplete = [&] (const Row& e) -> bool
+  {
+      const auto root = isNull (e[8]) ? asText (e[2]) : asText (e[8]);
+      return ix.scalarInt ("SELECT count(*) FROM generations WHERE root_id = ? AND generation = ? AND completed_at IS NOT NULL", { root, asInt (e[9]) }).value_or (0) > 0;
+  };
+  const std::string cols = "SELECT id, kind, root_id, rel_path, from_root_id, from_rel_path, old_content_hash, old_pcm_id, scan_root, generation FROM index_events";
   for (;;)
   {
     std::vector<Row> ev;
-    if (auto r = ix.query ("SELECT id, kind, root_id, rel_path, from_root_id, from_rel_path, old_content_hash, old_pcm_id FROM index_events WHERE id > ? ORDER BY id LIMIT 2000", { last }, ev); ! r.ok) return r;
+    if (auto r = ix.query (cols + " WHERE id > ? ORDER BY id LIMIT 2000", { last }, ev); ! r.ok) return r;
+    if (! ev.empty())
+    {   // extend to the end of the last scan's events
+        const auto& t = ev.back();
+        std::vector<Row> more;
+        if (auto r = ix.query (cols + " WHERE id > ? AND coalesce (scan_root, root_id) = ? AND generation = ? ORDER BY id", { asInt (t[0]), isNull (t[8]) ? asText (t[2]) : asText (t[8]), asInt (t[9]) }, more); ! r.ok) return r;
+        ev.insert (ev.end(), more.begin(), more.end());
+        std::sort (ev.begin(), ev.end(), [] (const Row& x, const Row& y) { return asInt (x[0]) < asInt (y[0]); });
+    }
+    size_t n = 0; while (n < ev.size() && scanComplete (ev[n])) ++n;   // the applicable prefix
+    ev.resize (n);
     if (ev.empty()) return {};
     store::Db::Tx tx (u);
     if (! tx.active()) return tx.beginResult();
+    // 1. replaced: the departed item's location data is offered
     for (auto& e : ev)
     {
-        const auto kind = asText (e[1]);
+        if (asText (e[1]) != "replaced") continue;
         const std::string to = asText (e[2]) + ":" + asText (e[3]);
-        if (kind == "moved")
-        {
-            const std::string from = asText (e[4]) + ":" + asText (e[5]);
-            mj::Value moving, existing; bool anyMoving = false, anyExisting = false;
-            if (auto r = collect (u, from, moving, anyMoving); ! r.ok) return r;
-            if (! anyMoving) { ++out.moved; continue; }
-            if (auto r = collect (u, to, existing, anyExisting); ! r.ok) return r;
-            if (auto r = remove (u, from); ! r.ok) return r;
-            if (anyExisting)
-            {   // the target has its own location data: nothing is overwritten
-                if (auto r = offer (u, to, "move_conflict (from " + from + ")", e[6], e[7], moving); ! r.ok) return r;
-                ++out.conflicts; ++out.offers;
-            }
-            else if (auto r = restore (u, to, moving); ! r.ok) return r;
-            ++out.moved;
+        mj::Value data; bool any = false;
+        if (auto r = collect (u, to, data, any); ! r.ok) return r;
+        ++out.replaced;
+        if (! any) continue;
+        if (auto r = remove (u, to); ! r.ok) return r;
+        if (auto r = offer (u, to, "replaced", e[6], e[7], data); ! r.ok) return r;
+        ++out.offers;
+    }
+    // 1b. ambiguous (N20 R2-09): the data of each candidate source is offered at the new location
+    for (auto& e : ev)
+    {
+        if (asText (e[1]) != "ambiguous") continue;
+        const std::string from = asText (e[4]) + ":" + asText (e[5]), to = asText (e[2]) + ":" + asText (e[3]);
+        mj::Value data; bool any = false;
+        if (auto r = collect (u, from, data, any); ! r.ok) return r;
+        if (! any) continue;
+        if (auto r = remove (u, from); ! r.ok) return r;
+        if (auto r = offer (u, to, "ambiguous_move (from " + from + "; several names of one file)", e[6], e[7], data); ! r.ok) return r;
+        ++out.offers;
+    }
+    // 2. moved, all at once (N20 R2-01: swaps and chains): every source is taken first, then every target is filled
+    struct Move { std::string from, to; mj::Value data; bool any = false; const Row* e = nullptr; };
+    std::vector<Move> moves;
+    for (auto& e : ev)
+    {
+        if (asText (e[1]) != "moved") continue;
+        Move m; m.from = asText (e[4]) + ":" + asText (e[5]); m.to = asText (e[2]) + ":" + asText (e[3]); m.e = &e;
+        if (auto r = collect (u, m.from, m.data, m.any); ! r.ok) return r;
+        moves.push_back (std::move (m));
+    }
+    for (auto& m : moves) if (m.any) if (auto r = remove (u, m.from); ! r.ok) return r;
+    for (auto& m : moves)
+    {
+        ++out.moved;
+        if (! m.any) continue;
+        mj::Value existing; bool anyExisting = false;
+        if (auto r = collect (u, m.to, existing, anyExisting); ! r.ok) return r;
+        if (anyExisting)
+        {   // the target has its own location data: nothing is overwritten
+            if (auto r = offer (u, m.to, "move_conflict (from " + m.from + ")", (*m.e)[6], (*m.e)[7], m.data); ! r.ok) return r;
+            ++out.conflicts; ++out.offers;
         }
-        else if (kind == "replaced")
-        {
-            mj::Value data; bool any = false;
-            if (auto r = collect (u, to, data, any); ! r.ok) return r;
-            ++out.replaced;
-            if (! any) continue;
-            if (auto r = remove (u, to); ! r.ok) return r;
-            if (auto r = offer (u, to, "replaced", e[6], e[7], data); ! r.ok) return r;
-            ++out.offers;
-        }
+        else if (auto r = restore (u, m.to, m.data); ! r.ok) return r;
     }
     const std::string mark = std::to_string (*inst) + ":" + std::to_string (asInt (ev.back()[0]));
     if (auto r = u.run ("INSERT INTO settings (key, value) VALUES ('index_events_applied', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", { mark }); ! r.ok) return r;

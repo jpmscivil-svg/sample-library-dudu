@@ -173,6 +173,20 @@ ALTER TABLE files ADD COLUMN links INTEGER NOT NULL DEFAULT 1;
 UPDATE files SET lv_hash = content_hash, lv_pcm = pcm_id, lv_vol = fs_volume, lv_hi = fs_id_hi, lv_lo = fs_id_lo
   WHERE state IN ('present', 'missing', 'moved') AND content_hash IS NOT NULL;
 CREATE INDEX files_lv ON files (lv_vol, lv_hi, lv_lo);
+)SQL" },
+        { 9, R"SQL(
+-- N20 R2-01/R2-02: a replaced event records the file id of the item that left the location (so the item can be found
+-- again at a new location in the same scan: rename-away + reuse, swaps, chains), and which scan (root + generation)
+-- produced it (events are applied only once their scan has completed, and a scan's events are applied together).
+-- 'ambiguous' (N20 R2-09): an item that could have come from several missing names of one file; its data is offered.
+CREATE TABLE index_events_v9 (id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('moved','replaced','ambiguous')),
+  root_id TEXT NOT NULL, rel_path TEXT NOT NULL, from_root_id TEXT, from_rel_path TEXT,
+  old_content_hash TEXT, old_pcm_id TEXT, new_content_hash TEXT, new_pcm_id TEXT, generation INTEGER NOT NULL, at INTEGER NOT NULL,
+  old_vol INTEGER, old_hi INTEGER, old_lo INTEGER, scan_root TEXT);
+INSERT INTO index_events_v9 (id, kind, root_id, rel_path, from_root_id, from_rel_path, old_content_hash, old_pcm_id, new_content_hash, new_pcm_id, generation, at, scan_root)
+  SELECT id, kind, root_id, rel_path, from_root_id, from_rel_path, old_content_hash, old_pcm_id, new_content_hash, new_pcm_id, generation, at, root_id FROM index_events;
+DROP TABLE index_events;
+ALTER TABLE index_events_v9 RENAME TO index_events;
 )SQL" } };
     return steps;
 }

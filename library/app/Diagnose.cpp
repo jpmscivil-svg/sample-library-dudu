@@ -22,6 +22,7 @@ namespace
 fsys::path p8 (const std::string& s) { return fsys::path (std::u8string (s.begin(), s.end())); }
 std::string s8 (const fsys::path& p) { const auto u = p.u8string(); return std::string (u.begin(), u.end()); }
 mj::Value str (const std::string& s) { return mj::Value::string (s); }
+struct SavedRoot;
 std::vector<std::string> savedRootPaths (const std::string& json);
 std::string verifyBackup (const std::string& json, const std::vector<std::string>& roots);
 std::int64_t sizeOr (const fsys::path& p, std::int64_t none = -1) { std::error_code ec; const auto n = fsys::file_size (p, ec); return ec ? none : (std::int64_t) n; }
@@ -187,24 +188,45 @@ Diagnosis diagnose (const std::string& dataDir, int verifyBackups)
 
 namespace
 {
-// the root paths a backup records (every kind)
-std::vector<std::string> savedRootPaths (const std::string& json)
+// the roots a backup records (every kind): path and, when recorded, identity (volume + file id)
+struct SavedRoot { std::string path; bool haveId = false; fs::FileIdentity id; };
+std::vector<SavedRoot> savedRoots (const std::string& json)
 {
-    std::vector<std::string> out; mj::Value v; std::string e;
+    std::vector<SavedRoot> out; mj::Value v; std::string e;
     if (! mj::parse (json, v, e, 64)) return out;
     const auto& t = v.get ("tables").get ("roots");
-    int col = -1;
-    for (size_t i = 0; i < t.get ("columns").a.size(); ++i) if (t.get ("columns").a[i].s == "path") col = (int) i;
-    if (col < 0) return out;
-    for (auto& r : t.get ("rows").a) if ((size_t) col < r.a.size() && r.a[(size_t) col].type == mj::Type::String) out.push_back (r.a[(size_t) col].s);
+    int cp = -1, cv = -1, ch = -1, cl = -1;
+    for (size_t i = 0; i < t.get ("columns").a.size(); ++i)
+    {
+        const auto& n = t.get ("columns").a[i].s;
+        if (n == "path") cp = (int) i; else if (n == "fs_volume") cv = (int) i; else if (n == "fs_id_hi") ch = (int) i; else if (n == "fs_id_lo") cl = (int) i;
+    }
+    if (cp < 0) return out;
+    for (auto& r : t.get ("rows").a)
+    {
+        SavedRoot sr;
+        if ((size_t) cp < r.a.size() && r.a[(size_t) cp].type == mj::Type::String) sr.path = r.a[(size_t) cp].s;
+        if (cv >= 0 && ch >= 0 && cl >= 0 && (size_t) std::max ({ cv, ch, cl }) < r.a.size() && r.a[(size_t) cv].type == mj::Type::Int)
+        { sr.haveId = true; sr.id = { (std::uint64_t) r.a[(size_t) cv].i, (std::uint64_t) r.a[(size_t) ch].i, (std::uint64_t) r.a[(size_t) cl].i }; }
+        out.push_back (sr);
+    }
     return out;
 }
+std::vector<std::string> savedRootPaths (const std::string& json) { std::vector<std::string> p; for (auto& r : savedRoots (json)) p.push_back (r.path); return p; }
+// N20 R2-03: inside a saved root by its recorded path OR by its identity (renamed folder, other drive letter)
+bool insideSavedRoot (const std::string& path, const std::vector<SavedRoot>& roots, std::string& which)
+{
+    for (auto& r : roots)
+        if ((! r.path.empty() && fs::insideByIdentity (path, r.path)) || (r.haveId && fs::insideIdentity (path, r.id))) { which = r.path; return true; }
+    return false;
+}
 // a backup is verified by a restore into a throw-away folder that is NOT inside any root it records
-std::string verifyBackup (const std::string& json, const std::vector<std::string>& roots)
+std::string verifyBackup (const std::string& json, const std::vector<std::string>&)
 {
     std::error_code ec;
     const auto tmp = fsys::temp_directory_path (ec) / ("sld-verify-" + std::to_string (std::chrono::steady_clock::now().time_since_epoch().count()));
-    for (auto& r : roots) if (fs::insideByIdentity (s8 (tmp.parent_path()), r)) return "verification folder would be inside saved root " + r;
+    std::string which;
+    if (insideSavedRoot (s8 (tmp.parent_path()), savedRoots (json), which)) return "verification folder would be inside saved root " + which;
     fsys::create_directories (tmp, ec);
     std::string verdict = "unverified";
     {
@@ -235,9 +257,10 @@ RecoverResult recoverInto (const std::string& backupFile, const std::string& new
     std::string json;
     if (! readSmall (p8 (backupFile), json, 64ull << 20)) { r.error = "backup_unreadable"; r.detail = backupFile; return r; }
     const auto roots = savedRootPaths (json);
-    for (auto& root : roots)
-        if (fs::insideByIdentity (where, root))                        // the target (or, before it exists, its parent) lies in a saved root
-        { r.error = "target_inside_saved_root"; r.detail = newDataDir + " / " + root; return r; }
+    {   // the target (or, before it exists, its parent) lies in a saved root - by path or by identity (N20 R2-03)
+        std::string which;
+        if (insideSavedRoot (where, savedRoots (json), which)) { r.error = "target_inside_saved_root"; r.detail = newDataDir + " / " + which; return r; }
+    }
     if (const auto v = verifyBackup (json, roots); v != "verified") { r.error = "backup_rejected"; r.detail = v; return r; }
     if (! existed) { fsys::create_directory (dst, ec); if (ec) { r.error = "create_failed"; r.detail = ec.message(); return r; } }
     auto undo = [&]

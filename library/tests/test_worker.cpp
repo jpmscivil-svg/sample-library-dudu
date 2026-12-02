@@ -13,6 +13,8 @@
   #define NOMINMAX
  #endif
  #include <windows.h>
+#else
+ #include <unistd.h>
 #endif
 
 namespace fsys = std::filesystem;
@@ -475,4 +477,37 @@ TEST (Worker, L0b_WorkerOutlivesTheThreadThatSpawnedIt)
         sldt::note ("call", std::string (r.kind == CallResult::Ok ? "ok" : "not ok: ") + r.detail);
         CHECK (r.kind == CallResult::Ok);
     }
+}
+
+// N20 (found while making the worker-peak figure honest): before exec, a forked worker still carries a copy of the
+// parent's memory. Sampling it then charged the UI's memory to the worker's 512 MB limit: with a large UI, a valid file
+// could be quarantined as "over limit". The spawn must return only after exec: the process it hands back is already the
+// worker image, never a copy of this one. Checked directly (/proc/<pid>/exe) right after each spawn, with a large heap.
+TEST (Worker, N20_SpawnReturnsOnlyAfterExec)
+{
+#ifdef _WIN32
+    sldt::skip ("POSIX fork/exec");
+#else
+    std::vector<char> big ((size_t) 600 << 20);
+    for (size_t i = 0; i < big.size(); i += 4096) big[i] = (char) (i >> 12);              // resident in THIS process
+    const std::string workerReal = std::filesystem::canonical (kTestWorker).string();
+    int preExec = 0, bigChild = 0;
+    for (int i = 0; i < 20; ++i)
+    {
+        std::string err; WorkerLimits lim;
+        auto w = Worker::spawn (kTestWorker, "scan", lim, "", err);
+        CHECK ((bool) w); if (! w) break;
+        char buf[4096]; const ssize_t n = ::readlink (("/proc/" + std::to_string (w->pid()) + "/exe").c_str(), buf, sizeof buf - 1);
+        const std::string exe = n > 0 ? std::string (buf, (size_t) n) : std::string();
+        if (exe != workerReal) ++preExec;
+        std::ifstream st ("/proc/" + std::to_string (w->pid()) + "/status"); std::string line;
+        while (std::getline (st, line)) if (line.rfind ("VmRSS:", 0) == 0 && std::stoll (line.substr (6)) > 256 * 1024) ++bigChild;
+        w->kill();
+    }
+    sldt::note ("spawns_seen_before_exec", std::to_string (preExec));
+    sldt::note ("children_over_256MB_rss", std::to_string (bigChild));
+    sldt::note ("parent_heap", std::to_string (big.size()) + " bytes touched (" + std::to_string ((int) big[8192]) + ")");
+    CHECK_EQ (preExec, 0);
+    CHECK_EQ (bigChild, 0);
+#endif
 }

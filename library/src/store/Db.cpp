@@ -120,7 +120,7 @@ DbResult Db::open (const fs::RootRegistry& reg, const std::string& rootId, const
     path_ = p;
     reg_ = &reg; rootId_ = rootId; rel_ = relPath;
     sqlite3_extended_result_codes (db_, 1);
-    sqlite3_busy_timeout (db_, 5000);
+    sqlite3_busy_timeout (db_, kBusyTimeoutMs);
     int persist = 1; sqlite3_file_control (db_, "main", SQLITE_FCNTL_PERSIST_WAL, &persist);
     // temp files in memory only; WAL for crash safety; full sync; foreign keys on; no extensions
     // journal_size_limit=0 (N15 SLD-G1a-022): when SQLite restarts the WAL it truncates it, so a healthy WAL never
@@ -405,6 +405,21 @@ StoreLock::~StoreLock()
 #else
     if (native_ >= 0) ::close ((int) native_);
 #endif
+}
+
+// N20 R2-07: never waits - with a reader active the attempt is BUSY at once and simply skipped
+Db::Checkpoint Db::checkpointBounded (int waitMs)
+{
+    // A TRUNCATE checkpoint can reset the WAL only in a moment with no reader on an old snapshot. With no wait at all
+    // (R2-07 first attempt) a steady stream of Discover queries meant that moment was never caught and the WAL grew to
+    // 228 MB at 100k files; an unbounded wait would stall the scan behind readers. A short bounded wait catches a gap.
+    Checkpoint c;
+    if (! db_) { c.rc = SQLITE_MISUSE; return c; }
+    sqlite3_busy_timeout (db_, waitMs < 0 ? 0 : waitMs);
+    c.rc = sqlite3_wal_checkpoint_v2 (db_, "main", SQLITE_CHECKPOINT_TRUNCATE, &c.logFrames, &c.checkpointed);
+    sqlite3_busy_timeout (db_, kBusyTimeoutMs);
+    if (c.rc == SQLITE_BUSY) { c.busy = 1; c.rc = SQLITE_OK; }
+    return c;
 }
 
 Db::Checkpoint Db::checkpoint()
