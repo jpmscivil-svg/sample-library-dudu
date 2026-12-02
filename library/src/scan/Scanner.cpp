@@ -128,6 +128,9 @@ ScanReport Scanner::scanRoot (const std::string& rootId, const ScanOptions& opt)
                 if (auto r = db.run ("UPDATE files SET new_location = 0 WHERE id = ?", { xid }); ! r.ok) return storeFail (r, "moves");
                 ++rep.moved;
             }
+            // W4: candidates of this root inserted before this generation stop being move targets (they had one full
+            // generation of their own root in which a matching disappearance could be seen)
+            if (auto r = db.run ("UPDATE files SET new_location = 0 WHERE root_id = ? AND new_location = 1 AND born_gen < ?", { rootId, G }); ! r.ok) return storeFail (r, "expire");
             if (auto r = db.run ("UPDATE generations SET completed_at = ? WHERE root_id = ? AND generation = ?", { wallMs(), rootId, G }); ! r.ok) return storeFail (r, "complete");
             if (auto r = tx.commit(); ! r.ok) return storeFail (r, "commit");
             rep.completed = true;
@@ -238,10 +241,10 @@ ScanReport Scanner::scanRoot (const std::string& rootId, const ScanOptions& opt)
                                          { rootId, join (D, e.name), res[k].contentHash, res[k].pcmId, G, wallMs(), prev->second.rowId }); ! r.ok) return storeFail (r, "event");
                 const Row row { rootId, join (D, e.name), D, i64 (e.id.volume), i64 (e.id.idHigh), i64 (e.id.idLow), i64 (e.size), e.mtimeNs, e.ctimeNs,
                                 (std::int64_t) (e.weakId ? 1 : 0), keepContent ? textOrNull (res[k].contentHash) : Value {}, v.verified ? textOrNull (res[k].pcmId) : Value {},
-                                keepContent ? textOrNull (res[k].format) : Value {}, G, v.state, textOrNull (v.detail), (std::int64_t) (prev == known.end() ? 1 : 0),
-                                v.verified ? Value { (std::int64_t) store::factsFlags (res[k].factsJson) } : Value {} };
-                if (auto r = db.run ("INSERT INTO files (root_id, rel_path, dir_rel, fs_volume, fs_id_hi, fs_id_lo, size, mtime_ns, ctime_ns, weak_id, content_hash, pcm_id, format, generation, state, detail, new_location, facts_flags)"
-                                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                                keepContent ? textOrNull (res[k].format) : Value {}, G, v.state, textOrNull (v.detail), (std::int64_t) (prev == known.end() && res[k].links <= 1 ? 1 : 0),
+                                v.verified ? Value { (std::int64_t) store::factsFlags (res[k].factsJson) } : Value {}, G };
+                if (auto r = db.run ("INSERT INTO files (root_id, rel_path, dir_rel, fs_volume, fs_id_hi, fs_id_lo, size, mtime_ns, ctime_ns, weak_id, content_hash, pcm_id, format, generation, state, detail, new_location, facts_flags, born_gen)"
+                                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                                      " ON CONFLICT (root_id, rel_path) DO UPDATE SET dir_rel = excluded.dir_rel, fs_volume = excluded.fs_volume, fs_id_hi = excluded.fs_id_hi,"
                                      " fs_id_lo = excluded.fs_id_lo, size = excluded.size, mtime_ns = excluded.mtime_ns, ctime_ns = excluded.ctime_ns, weak_id = excluded.weak_id,"
                                      " content_hash = excluded.content_hash, pcm_id = excluded.pcm_id, format = excluded.format, generation = excluded.generation,"

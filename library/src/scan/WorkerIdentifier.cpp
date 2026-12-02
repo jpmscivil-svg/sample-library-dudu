@@ -45,6 +45,7 @@ IdentifyResult WorkerIdentifier::identify (const IdentifyRequest& q)
     r.id = { (std::uint64_t) fs.get ("volume").i, (std::uint64_t) fs.get ("id_hi").i, (std::uint64_t) fs.get ("id_lo").i };
     r.size = (std::uint64_t) fs.get ("size").i;
     r.mtimeNs = fs.get ("mtime_ns").i;
+    r.links = fs.get ("links").type == mj::Type::Int && fs.get ("links").i > 0 ? (std::uint64_t) fs.get ("links").i : 1;
     r.stable = v.get ("stable").type == mj::Type::Bool && v.get ("stable").b;
     r.contentHash = v.get ("content_hash").s;
     r.format = v.get ("format").s;

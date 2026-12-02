@@ -150,6 +150,14 @@ UPDATE files SET facts_flags = (SELECT
   FROM container_facts c WHERE c.content_hash = files.content_hash);
 CREATE TABLE dup_pcm (pcm_id TEXT PRIMARY KEY) WITHOUT ROWID;
 INSERT INTO dup_pcm SELECT pcm_id FROM files WHERE state = 'present' AND pcm_id IS NOT NULL GROUP BY pcm_id HAVING count(*) > 1;
+)SQL" },
+        { 7, R"SQL(
+-- L0b W4: the generation in which a row was inserted. new_location ("a candidate move target") expires once the row's
+-- own root completes a later generation, so a long-standing name of a file never becomes the target of a "move" when
+-- another name (hard link) of the same file disappears.
+ALTER TABLE files ADD COLUMN born_gen INTEGER;
+UPDATE files SET born_gen = generation;
+UPDATE files SET new_location = 0;
 )SQL" } };
     return steps;
 }

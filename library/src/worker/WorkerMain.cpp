@@ -65,7 +65,7 @@ struct SourceFile
     int fd = -1;
 #endif
     std::string error;   // "busy", "not_found", "link", "not_regular", "open_failed"
-    struct Meta { std::uint64_t volume = 0, idHi = 0, idLo = 0, size = 0; std::int64_t mtime = 0, ctime = 0; bool ok = false; };
+    struct Meta { std::uint64_t volume = 0, idHi = 0, idLo = 0, size = 0, links = 0; std::int64_t mtime = 0, ctime = 0; bool ok = false; };
 
     // N09 SLD-G1a-008: {root, root_id:{volume,id_hi,id_lo}, rel}; opened beneath the root by handles, no link
     // anywhere, deny-write; this ONE handle serves every pass (admission, hash, decode) of the request.
@@ -92,10 +92,10 @@ struct SourceFile
         if (! GetFileInformationByHandleEx (h, FileIdInfo, &id, sizeof id) || ! GetFileInformationByHandleEx (h, FileBasicInfo, &b, sizeof b)
             || ! GetFileInformationByHandleEx (h, FileStandardInfo, &s, sizeof s)) return m;
         m.volume = id.VolumeSerialNumber; std::memcpy (&m.idLo, id.FileId.Identifier, 8); std::memcpy (&m.idHi, id.FileId.Identifier + 8, 8);
-        m.size = (std::uint64_t) s.EndOfFile.QuadPart; m.mtime = b.LastWriteTime.QuadPart; m.ctime = b.ChangeTime.QuadPart;
+        m.size = (std::uint64_t) s.EndOfFile.QuadPart; m.mtime = b.LastWriteTime.QuadPart; m.ctime = b.ChangeTime.QuadPart; m.links = s.NumberOfLinks;
 #else
         struct stat st {}; if (fstat (fd, &st) != 0) return m;
-        m.volume = (std::uint64_t) st.st_dev; m.idLo = (std::uint64_t) st.st_ino; m.size = (std::uint64_t) st.st_size;
+        m.volume = (std::uint64_t) st.st_dev; m.idLo = (std::uint64_t) st.st_ino; m.size = (std::uint64_t) st.st_size; m.links = (std::uint64_t) st.st_nlink;
         m.mtime = (std::int64_t) st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
         m.ctime = (std::int64_t) st.st_ctim.tv_sec * 1000000000LL + st.st_ctim.tv_nsec;
 #endif
@@ -142,6 +142,7 @@ mj::Value metaJson (const SourceFile::Meta& m)
     v.set ("volume", mj::Value::integer ((std::int64_t) m.volume)); v.set ("id_hi", mj::Value::integer ((std::int64_t) m.idHi));
     v.set ("id_lo", mj::Value::integer ((std::int64_t) m.idLo)); v.set ("size", mj::Value::integer ((std::int64_t) m.size));
     v.set ("mtime", mj::Value::integer (m.mtime));
+    v.set ("links", mj::Value::integer ((std::int64_t) m.links));   // L0b W4: names of the same file (hard links)
     return v;
 }
 bool sameMeta (const SourceFile::Meta& a, const SourceFile::Meta& b)
