@@ -207,8 +207,8 @@ ScanReport Scanner::scanRoot (const std::string& rootId, const ScanOptions& opt)
                 if (src.event)
                 {   // the departed item of a replaced location is this one. N20 R3-01/R3-02: the replaced event stays (it may
                     // already be applied: the data is then an offer); a new move names it and takes its data from that offer
-                    if (auto r = db.run ("INSERT INTO index_events (kind, root_id, rel_path, from_root_id, from_rel_path, old_content_hash, old_pcm_id, new_content_hash, new_pcm_id, generation, at, old_vol, old_hi, old_lo, scan_root, from_event)"
-                                         " SELECT 'moved', ?, ?, root_id, rel_path, old_content_hash, old_pcm_id, ?, ?, ?, ?, old_vol, old_hi, old_lo, ?, id FROM index_events WHERE id = ?",
+                    if (auto r = db.run ("INSERT INTO index_events (kind, root_id, rel_path, from_root_id, from_rel_path, old_content_hash, old_pcm_id, new_content_hash, new_pcm_id, generation, at, old_vol, old_hi, old_lo, scan_root, from_event, new_since)"
+                                         " SELECT 'moved', ?, ?, root_id, rel_path, old_content_hash, old_pcm_id, ?, ?, ?, ?, old_vol, old_hi, old_lo, ?, id, new_since FROM index_events WHERE id = ?",
                                          { x.root, x.rel, x.hash, textOrNull (x.pcm), G, wallMs(), rootId, src.id }); ! r.ok) return storeFail (r, "moves");
                 }
                 else
@@ -364,9 +364,12 @@ ScanReport Scanner::scanRoot (const std::string& rootId, const ScanOptions& opt)
                 if (replaced)
                 {
                     const auto oldId = hadVerified ? prev->second.lvId : prev->second.id;
-                    if (auto r = db.run ("INSERT INTO index_events (kind, root_id, rel_path, old_content_hash, old_pcm_id, new_content_hash, new_pcm_id, generation, at, old_vol, old_hi, old_lo, scan_root)"
-                                         " SELECT 'replaced', ?, ?, lv_hash, lv_pcm, ?, ?, ?, ?, ?, ?, ?, ? FROM files WHERE id = ?",
-                                         { rootId, join (D, e.name), res[k].contentHash, res[k].pcmId, G, wallMs(), i64 (oldId.volume), i64 (oldId.idHigh), i64 (oldId.idLow), rootId, prev->second.rowId }); ! r.ok)
+                    // N20 R5-02: new_since = when the new file appeared there (its change time; the read's own when known)
+                    const std::int64_t sinceMs = (v.verified && res[k].ctimeNs ? res[k].ctimeNs : e.ctimeNs) / 1000000;
+                    if (auto r = db.run ("INSERT INTO index_events (kind, root_id, rel_path, old_content_hash, old_pcm_id, new_content_hash, new_pcm_id, generation, at, old_vol, old_hi, old_lo, scan_root, new_since)"
+                                         " SELECT 'replaced', ?, ?, lv_hash, lv_pcm, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM files WHERE id = ?",
+                                         { rootId, join (D, e.name), res[k].contentHash, res[k].pcmId, G, wallMs(), i64 (oldId.volume), i64 (oldId.idHigh), i64 (oldId.idLow), rootId,
+                                           sinceMs > 0 ? Value { sinceMs } : Value {}, prev->second.rowId }); ! r.ok)
                         return storeFail (r, "event");
                 }
                 // a candidate move target (N20 R1-02/03): a location new to the index, one that was missing or moved

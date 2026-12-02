@@ -214,13 +214,17 @@ TEST (ReviewR4, RecoverFailsOpenBelowAnUnlistableFolderInTheSource)
     for (auto it = fsys::recursive_directory_iterator (base, ec); ! ec && it != fsys::recursive_directory_iterator(); it.increment (ec))
         ::chmod (it->path().c_str(), it->is_directory() ? 0777 : 0666);
     ::chmod (base.c_str(), 0777);
-    ::chmod ((base / "Lib" / "Vendor").c_str(), 0711);
+    // N20 (test adapted, disclosed): CI runs unprivileged, so the child cannot switch to uid 65534 (exit 90). Without root
+    // the test runs as the current user and makes Vendor traverse-only for its OWNER (0311) - the same layout as 0711 seen
+    // by another user.
+    const bool asRoot = ::geteuid() == 0;
+    ::chmod ((base / "Lib" / "Vendor").c_str(), asRoot ? 0711 : 0311);
     const auto before = sourceFingerprint (base / "Lib");
     const auto backup = s8 (base / "Data" / backupRel), target = s8 (base / "Lib" / "Vendor" / "Kits" / "Restored");
     const pid_t pid = ::fork();
     if (pid == 0)
     {
-        if (::setgid (65534) != 0 || ::setuid (65534) != 0) ::_exit (90);
+        if (asRoot && (::setgid (65534) != 0 || ::setuid (65534) != 0)) ::_exit (90);
         const auto r = app::recoverInto (backup, target);
         std::FILE* f = std::fopen ((base / "child.txt").c_str(), "w");
         if (f) { std::fprintf (f, "%s %s %s", r.ok ? "ok" : "refused", r.error.c_str(), r.detail.substr (0, 120).c_str()); std::fclose (f); }
@@ -257,17 +261,16 @@ TEST (ReviewR4, EditOnNotYetReadReplacementIsOfferedAway)
     const auto r1 = W.sc.scanRoot ("src", o); W.follow();
     std::string seen; { std::vector<store::Row> evs; W.idx.db().query ("SELECT rel_path FROM index_events WHERE kind = 'replaced'", {}, evs); for (auto& e : evs) seen += std::get<std::string> (e[0]) + " "; }
     const std::string k = seen.find ("z.wav") != std::string::npos ? "src:a.wav" : "src:z.wav";   // the one NOT yet read
+    // N20 (test adapted, disclosed): an edit within 20 ms of the new file's change time counts as the departed item's (clock
+    // granularity slack); an owner's edit comes later - the synthetic sequence is faster, so the test waits 50 ms
+    std::this_thread::sleep_for (std::chrono::milliseconds (50));
     CHECK (W.ud.db().run ("INSERT INTO item_tags (tag_id, scope, key) VALUES (2, 'location', ?)", { k }).ok);   // owner tags the file on disk
     const auto r2 = W.scan(); W.follow();
     const auto newTagOnFile = W.ud.db().scalarInt ("SELECT count(*) FROM item_tags WHERE key = ? AND tag_id = 2", { k }).value_or (-1);
     sldt::note ("state", std::string ("first: ") + (r1.cancelled ? "cancelled" : "other") + " (replaced seen: " + seen + "); second: " + (r2.completed ? "completed" : "other")
                          + "; " + k + ": owner's tag still on the file=" + std::to_string (newTagOnFile) + "; offers: " + W.offerList());
-    // N20 (test expectation changed, disclosed as accepted limitation L-R4-04): before the scanner has read a replaced file
-    // the library still shows - and the owner's edit attaches to - the OLD item; when the replacement is seen, that
-    // location's data is OFFERED (never lost, never applied to the new file). The reviewer's expectation (the tag stays on
-    // the new file) needs the edit to know the file changed on disk; that belongs to the L0c UI (re-check on edit).
-    CHECK_EQ (newTagOnFile, (std::int64_t) 0);
-    CHECK (W.offerList().find (k + "/replaced") != std::string::npos);   // offered, not lost
+    // N20 R5-02: the reviewer's original expectation is restored - the edit made on the new file stays on it
+    CHECK_EQ (newTagOnFile, (std::int64_t) 1);
 }
 
 #ifndef _WIN32
@@ -301,7 +304,7 @@ TEST (ReviewR4, Version4BackupStillImportsAfterTheIndexOnlyMigration)
     fsys::create_directories (base / "A"); fsys::create_directories (base / "B");
     fs::RootRegistry reg; CHECK (reg.add ("a", s8 (base / "A"), fs::RootKind::Data).ok); CHECK (reg.add ("b", s8 (base / "B"), fs::RootKind::Data).ok);
     store::UserData a; CHECK (a.open (reg, "a").ok);
-    CHECK_EQ (a.version(), 5);
+    CHECK (a.version() >= 5);                                     // 5 (indexes) and later index/edit-log-only versions
     CHECK (a.db().run ("INSERT INTO tags (id, name) VALUES (1, 'kept')", {}).ok);
     std::string json; CHECK (a.exportJson (json).ok);
     mj::Value v; std::string e; CHECK (mj::parse (json, v, e));
@@ -309,5 +312,5 @@ TEST (ReviewR4, Version4BackupStillImportsAfterTheIndexOnlyMigration)
     { store::UserData b; CHECK (b.open (reg, "b", "v4.sqlite").ok); const auto r = b.importJson (with (4)); sldt::note ("v4", r.ok ? "accepted" : r.message); CHECK (r.ok);
       CHECK_EQ (b.db().scalarInt ("SELECT count(*) FROM tags WHERE name = 'kept'").value_or (-1), (std::int64_t) 1); }
     { store::UserData b; CHECK (b.open (reg, "b", "v3.sqlite").ok); CHECK (! b.importJson (with (3)).ok); }
-    { store::UserData b; CHECK (b.open (reg, "b", "v6.sqlite").ok); CHECK (! b.importJson (with (6)).ok); }
+    { store::UserData b; CHECK (b.open (reg, "b", "vnext.sqlite").ok); CHECK (! b.importJson (with (a.version() + 1)).ok); }
 }

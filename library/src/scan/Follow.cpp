@@ -68,6 +68,41 @@ store::DbResult offer (store::Db& db, const std::string& loc, const std::string&
     return db.run ("INSERT INTO reattach_offers (location, reason, old_content_hash, old_pcm_id, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)",
                    { loc, reason, oldHash, oldPcm, mj::write (payload), wallMs() });
 }
+// N20 R5-02: split the data at a replaced location. Rows the OWNER changed after the new file appeared there (more than
+// kAfterMs after its change time - the slack absorbs coarse file-system clocks) were made on the new file: they stay.
+// The rest is the departed item's: removed here and returned in `departed` (to be offered).
+constexpr std::int64_t kAfterMs = 20;
+store::DbResult takeDeparted (store::Db& db, const std::string& loc, const Value& newSince, const mj::Value& all, mj::Value& departed, bool& any)
+{
+    departed = mj::Value::object(); any = false;
+    if (isNull (newSince)) { departed = all; any = true; return remove (db, loc); }        // unknown: all of it (as before)
+    const std::int64_t since = asInt (newSince) + kAfterMs;
+    auto after = [&] (const char* kind, std::int64_t ref) -> bool
+    {
+        return db.scalarInt ("SELECT count(*) FROM location_edits WHERE location = ? AND kind = ? AND ref = ? AND deleted = 0 AND at > ?", { loc, std::string (kind), ref, since }).value_or (0) > 0;
+    };
+    const auto& lu = all.get ("location_user");
+    if (lu.type == mj::Type::Object && ! after ("user", 0))
+    {
+        departed.set ("location_user", lu); any = true;
+        if (auto r = db.run ("DELETE FROM location_user WHERE location = ?", { loc }); ! r.ok) return r;
+    }
+    mj::Value ca = mj::Value::array(), ta = mj::Value::array();
+    for (auto& c : all.get ("collections").a)
+        if (! after ("collection", c.get ("collection_id").i))
+        {
+            ca.a.push_back (c); any = true;
+            if (auto r = db.run ("DELETE FROM collection_items WHERE scope = 'location' AND key = ? AND collection_id = ?", { loc, c.get ("collection_id").i }); ! r.ok) return r;
+        }
+    for (auto& t : all.get ("tags").a)
+        if (! after ("tag", t.i))
+        {
+            ta.a.push_back (t); any = true;
+            if (auto r = db.run ("DELETE FROM item_tags WHERE scope = 'location' AND key = ? AND tag_id = ?", { loc, t.i }); ! r.ok) return r;
+        }
+    departed.set ("collections", ca); departed.set ("tags", ta);
+    return {};
+}
 } // namespace
 
 store::DbResult applyIndexEvents (store::UserData& ud, store::Index& idx, FollowReport& out)
@@ -95,7 +130,7 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Index& idx, Follow
   // that, which blocked every root behind one interrupted scan, and let a replaced file keep the old item's data while
   // the scan was open). A replaced event that later turns out to be a move is continued by a separate 'moved' event that
   // names it (from_event) and takes the data from the replaced offer.
-  const std::string cols = "SELECT id, kind, root_id, rel_path, from_root_id, from_rel_path, old_content_hash, old_pcm_id, scan_root, generation, from_event FROM index_events";
+  const std::string cols = "SELECT id, kind, root_id, rel_path, from_root_id, from_rel_path, old_content_hash, old_pcm_id, scan_root, generation, from_event, new_since FROM index_events";
   for (;;)
   {
     std::vector<Row> ev;
@@ -110,6 +145,8 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Index& idx, Follow
     }
     store::Db::Tx tx (u);
     if (! tx.active()) return tx.beginResult();
+    // N20 R5-02: the app's own writes are not owner edits (transaction-local: removed before the commit below)
+    if (auto r = u.run ("INSERT INTO settings (key, value) VALUES ('system_write', '1') ON CONFLICT (key) DO UPDATE SET value = '1'", {}); ! r.ok) return r;
     // 1. replaced: the departed item's location data is offered
     for (auto& e : ev)
     {
@@ -119,7 +156,10 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Index& idx, Follow
         if (auto r = collect (u, to, data, any); ! r.ok) return r;
         ++out.replaced;
         if (! any) continue;
-        if (auto r = remove (u, to); ! r.ok) return r;
+        mj::Value departed; bool anyDeparted = false;
+        if (auto r = takeDeparted (u, to, e[11], data, departed, anyDeparted); ! r.ok) return r;
+        if (! anyDeparted) continue;                                  // everything there was made on the new file
+        data = std::move (departed);
         // N20 R4-01: the offer names the event that made it; a later move of this departed item takes exactly this offer
         data.set ("source_event", mj::Value::string (std::to_string (*inst) + ":" + std::to_string (asInt (e[0]))));
         if (auto r = offer (u, to, "replaced", e[6], e[7], data); ! r.ok) return r;
@@ -185,6 +225,7 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Index& idx, Follow
     }
     const std::string mark = std::to_string (*inst) + ":" + std::to_string (asInt (ev.back()[0]));
     if (auto r = u.run ("INSERT INTO settings (key, value) VALUES ('index_events_applied', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", { mark }); ! r.ok) return r;
+    if (auto r = u.run ("DELETE FROM settings WHERE key = 'system_write'", {}); ! r.ok) return r;
     if (auto r = tx.commit(); ! r.ok) return r;
     last = asInt (ev.back()[0]);
   }

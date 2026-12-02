@@ -516,9 +516,9 @@ Worker* WorkerPool::get (const std::string& role, std::string& error)
                 // quarantined as its crash). The object is parked, not freed: a caller may still hold its pointer.
                 s.w->kill();                                                     // reaps the process (N20 R4-06)
                 deadIdle_.push_back (std::move (s.w)); cleanup (s); workers_.erase (it);
-                // N20 R4-06: bounded. A caller holds a get() pointer only for the duration of its own call sequence; after
-                // 16 later idle deaths the oldest parked object is certainly no longer in anyone's hands
-                if (deadIdle_.size() > 16) deadIdle_.erase (deadIdle_.begin());
+                // N20 R5-05: never freed while the pool lives (R4-06's cap could free an object still in a caller's hands).
+                // The process is gone (killed and reaped above); what stays per idle death is the object, its two pipe
+                // handles and its finished reader thread - bounded by the number of idle worker deaths in a session.
                 break;                                                           // a fresh one is made below
             }
             return s.w.get();

@@ -439,6 +439,7 @@ TEST (N19, E_CompetingFirstTimeOpensFromTwoProcesses)
     sldt::note ("rounds", "one_session=" + std::to_string (oneOk) + " (of which two sessions one after the other=" + std::to_string (sequential) + ") both_at_once="
                           + std::to_string (bothOk) + " none=" + std::to_string (noneOk));
     CHECK_EQ (bothOk, 0); CHECK_EQ (noneOk, 0);
+    CHECK (8 - sequential >= 1);        // N20 R5 NIT: at least one round really competed (not vacuous)
 }
 
 // N20 R1-12: a cancel stays in force across roots until the next indexing begins

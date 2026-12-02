@@ -1,4 +1,6 @@
 #include "SafeWriter.h"
+#include <sstream>
+#include <fstream>
 #include <cstring>
 #include <filesystem>
 #include <memory>
@@ -1165,6 +1167,42 @@ std::vector<FileIdentity> ancestorIdentities (const std::string& path)
     }
     return out;
 }
+// N20 R5-01: ".." walks the MOUNT tree. A bind mount of a folder from inside a source shows that folder elsewhere, and a
+// walk from there never passes the source root. So a location is provable only if the mount that contains it mounts a
+// whole filesystem (mountinfo root "/"); a bind of a sub-tree (root other than "/") - or no readable mountinfo - is not.
+// (Fails closed also for e.g. btrfs sub-volume mounts: Linux is CI-only; the product target is Windows.)
+bool mountRootIsWhole (const std::string& path)
+{
+#ifdef __linux__
+    char real[PATH_MAX];
+    if (! ::realpath (path.c_str(), real)) return false;
+    const std::string target (real);
+    std::ifstream mi ("/proc/self/mountinfo");
+    if (! mi) return false;
+    std::string line, bestMount, bestRoot; bool any = false;
+    auto unescape = [] (const std::string& x)
+    {   // mountinfo escapes space, tab, newline and backslash as \ooo
+        std::string o;
+        for (size_t i = 0; i < x.size(); ++i)
+            if (x[i] == '\\' && i + 3 < x.size() && std::isdigit ((unsigned char) x[i + 1]))
+            { o += (char) std::stoi (x.substr (i + 1, 3), nullptr, 8); i += 3; }
+            else o += x[i];
+        return o;
+    };
+    while (std::getline (mi, line))
+    {
+        std::istringstream ls (line); std::string id, parent, devno, root, mnt;
+        if (! (ls >> id >> parent >> devno >> root >> mnt)) continue;
+        root = unescape (root); mnt = unescape (mnt);
+        const bool contains = mnt == "/" || target == mnt || (target.size() > mnt.size() && target.compare (0, mnt.size(), mnt) == 0 && target[mnt.size()] == '/');
+        if (contains && (! any || mnt.size() >= bestMount.size())) { bestMount = mnt; bestRoot = root; any = true; }   // later lines win ties (over-mounts)
+    }
+    return any && bestRoot == "/";
+#else
+    (void) path; return true;
+#endif
+}
+
 // N20 R4-02: the folder is not reached through a final link (no-follow and following opens are the same folder), and
 // EVERY ancestor up to "/" could be opened (a chain cut short by an unreadable folder or by depth proves nothing)
 bool identityChainProvenImpl (const std::string& path)
@@ -1180,7 +1218,7 @@ bool identityChainProvenImpl (const std::string& path)
         Fd up (::openat (cur.fd, "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
         if (! up.valid()) return false;
         struct stat su {}; if (::fstat (up.fd, &su) != 0) return false;
-        if (identityOf (su) == identityOf (st)) return true;      // "/" reached
+        if (identityOf (su) == identityOf (st)) return mountRootIsWhole (path);   // "/" reached; N20 R5-01 below
         cur = std::move (up);
     }
     return false;

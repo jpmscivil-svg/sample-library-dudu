@@ -135,7 +135,7 @@ private:
     struct Slot { std::unique_ptr<Worker> w; std::string scratchRel, scratchAbs, scratchToken; fs::FileIdentity scratchId; bool viaLease = false;   // created by lease(): may be evicted when idle (get() hands out raw pointers: never evicted)
         bool leased = false; std::uint64_t serial = 0; };
     // N20 R3-03: get()-made workers found dead while idle. They are never handed out again, but the objects are kept
-    // until the pool ends, so a raw pointer a caller may still hold stays valid (its calls fail as Unavailable/Crashed).
+    // until the pool ends (N20 R5-05: never earlier), so a raw pointer a caller may still hold stays valid (its calls fail).
     std::vector<std::unique_ptr<Worker>> deadIdle_;
     void cleanup (Slot& s);
     void release (Worker* w, bool retire);

@@ -70,6 +70,9 @@ mj::Value store (fs::RootRegistry& reg, const fsys::path& dir, const std::string
     store::Db db; std::string walInfo;
     const auto r = db.openSnapshot (reg, "data", name, &walInfo);
     s.set ("wal_info", str (walInfo));
+    // N20: a store held by a running session (Windows: the session's handles refuse the snapshot read) is IN USE, not
+    // unreadable - seen on Windows CI as "unreadable / store_in_use" (TMUT.F)
+    if (! r.ok && r.message == "store_in_use") { s.set ("state", str ("in_use")); ok = false; return s; }
     if (! r.ok) { s.set ("state", str ("unreadable")); s.set ("detail", str (r.message)); ok = false; return s; }
     std::vector<store::Row> rows;
     db.query ("PRAGMA quick_check", {}, rows);
@@ -159,8 +162,15 @@ Diagnosis diagnose (const std::string& dataDir, int verifyBackups)
         mj::Value o = mj::Value::object(); o.set ("file", str (s8 (backups[i]))); o.set ("bytes", mj::Value::integer (sizeOr (backups[i])));
         if ((int) i < verifyBackups)
         {
+            // N20 R5-08/R5-03: verification needs about 13.5x the backup's size (parsed JSON + an in-memory store; measured
+            // +564 MB for a 41.7 MB backup). The diagnostic verifies backups up to 48 MiB, which stays within the 800 MB
+            // budget; a larger one is reported as such - not as "unreadable" - and `--recover` (a separate, explicit run
+            // that accepts up to RestoreLimits.maxBytes) verifies it before restoring.
+            constexpr std::int64_t kVerifyInDiagnoseMax = (std::int64_t) 48 << 20;
             std::string json, verdict = "unreadable";
-            if (readSmall (backups[i], json, 64ull << 20)) verdict = verifyBackup (json, savedRootPaths (json));
+            const auto bytes = sizeOr (backups[i]);
+            if (bytes > kVerifyInDiagnoseMax) verdict = "not_verified_here: " + std::to_string (bytes >> 20) + " MiB is above the diagnostic's 48 MiB verification limit (use --recover, which verifies it first)";
+            else if (readSmall (backups[i], json, (std::uint64_t) kVerifyInDiagnoseMax)) verdict = verifyBackup (json, savedRootPaths (json));
             o.set ("restore_check", str (verdict));
             if (verdict == "verified" && goodBackup.empty()) goodBackup = s8 (backups[i]);
         }
@@ -240,18 +250,23 @@ RecoverResult recoverInto (const std::string& backupFile, const std::string& new
     // backup records (a data folder inside a source would write into it); on a later failure only what this call
     // created is removed.
     RecoverResult r;
-    const auto dst = p8 (newDataDir);
+    // N20 R5-06: a trailing separator names the same folder ("…/Restored/" was refused as open_failed)
+    std::string target = newDataDir;
+    while (target.size() > 1 && (target.back() == '/' || target.back() == '\\') && ! (target.size() == 3 && target[1] == ':')) target.pop_back();
+    const std::string& newDataDirN = target;
+    const auto dst = p8 (newDataDirN);
     std::error_code ec;
     const bool existed = fsys::exists (dst, ec);
-    if (existed && ! fsys::is_empty (dst, ec)) { r.error = "target_not_empty"; r.detail = newDataDir; return r; }
-    const auto where = existed ? newDataDir : s8 (dst.parent_path());
+    if (existed && ! fsys::is_empty (dst, ec)) { r.error = "target_not_empty"; r.detail = newDataDirN; return r; }
+    const auto where = existed ? newDataDirN : s8 (dst.parent_path());
     if (auto v = fs::checkWritableVolume (where); ! v.ok) { r.error = v.error; r.detail = v.detail; return r; }
     std::string json;
-    if (! readSmall (p8 (backupFile), json, 64ull << 20)) { r.error = "backup_unreadable"; r.detail = backupFile; return r; }
+    // N20 R5-08: the same size limit as the restore itself (it was 64 MiB here vs 512 MiB in RestoreLimits)
+    if (! readSmall (p8 (backupFile), json, store::RestoreLimits().maxBytes)) { r.error = "backup_unreadable"; r.detail = backupFile; return r; }
     const auto roots = savedRootPaths (json);
     {   // the target (or, before it exists, its parent) lies in a saved root - by path or by identity (N20 R2-03)
         std::string which;
-        if (insideSavedRoot (where, savedRoots (json), which)) { r.error = "target_inside_saved_root"; r.detail = newDataDir + " / " + which; return r; }
+        if (insideSavedRoot (where, savedRoots (json), which)) { r.error = "target_inside_saved_root"; r.detail = newDataDirN + " / " + which; return r; }
     }
     if (const auto v = verifyBackup (json, roots); v != "verified") { r.error = "backup_rejected"; r.detail = v; return r; }
     if (! existed) { fsys::create_directory (dst, ec); if (ec) { r.error = "create_failed"; r.detail = ec.message(); return r; } }
@@ -262,7 +277,12 @@ RecoverResult recoverInto (const std::string& backupFile, const std::string& new
     };
     {
         fs::RootRegistry reg;
-        if (auto a = reg.add ("data", newDataDir, fs::RootKind::Data); ! a.ok) { r.error = a.error; r.detail = a.detail; undo(); return r; }
+        if (auto a = reg.add ("data", newDataDirN, fs::RootKind::Data); ! a.ok) { r.error = a.error; r.detail = a.detail; undo(); return r; }
+        {   // N20 R5-09: re-proven AFTER the folder exists and is registered (pinned by identity from here on): a parent
+            // swapped between the first check and the creation is caught here, and nothing is written into it
+            std::string which;
+            if (insideSavedRoot (newDataDirN, savedRoots (json), which)) { r.error = "target_inside_saved_root"; r.detail = newDataDirN + " / " + which; undo(); return r; }
+        }
         store::UserData u;
         if (auto o = u.open (reg, "data"); ! o.ok) { r.error = "store_create_failed"; r.detail = o.message; }
         else if (auto i = u.importJson (json); ! i.ok) { r.error = "backup_rejected"; r.detail = i.message; }

@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <limits>
 #include "Stores.h"
 #include "sd/Sha256.h"
 #include "util/MiniJson.h"
@@ -80,6 +81,39 @@ CREATE TABLE invalid_publications (id INTEGER PRIMARY KEY, root_id TEXT NOT NULL
 CREATE INDEX item_tags_key ON item_tags (scope, key);
 CREATE INDEX collection_items_key ON collection_items (scope, key);
 CREATE INDEX reattach_offers_location ON reattach_offers (location);
+)SQL" },
+        { 6, R"SQL(
+-- N20 R5-02: when the OWNER last added, changed or removed each location-scoped row (favourite/protected, tag,
+-- collection entry). Applying a replaced event then keeps on the location the rows changed after the new file appeared
+-- (they were made on the new file) and offers only the rest (the departed item's). The app's own writes (applying
+-- index events, restoring a backup) are not edits: they run with the transaction-local 'system_write' setting.
+-- Not part of the backup (userDataTables is unchanged: a v4/v5 backup has exactly this layout).
+CREATE TABLE location_edits (location TEXT NOT NULL, kind TEXT NOT NULL, ref INTEGER NOT NULL, at INTEGER NOT NULL,
+  deleted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (location, kind, ref));
+CREATE TRIGGER le_user_ins AFTER INSERT ON location_user WHEN NOT EXISTS (SELECT 1 FROM settings WHERE key = 'system_write') BEGIN
+  INSERT INTO location_edits (location, kind, ref, at, deleted) VALUES (NEW.location, 'user', 0, CAST (ROUND ((julianday ('now') - 2440587.5) * 86400000.0) AS INTEGER), 0)
+    ON CONFLICT (location, kind, ref) DO UPDATE SET at = excluded.at, deleted = excluded.deleted; END;
+CREATE TRIGGER le_user_upd AFTER UPDATE ON location_user WHEN NOT EXISTS (SELECT 1 FROM settings WHERE key = 'system_write') BEGIN
+  INSERT INTO location_edits (location, kind, ref, at, deleted) VALUES (NEW.location, 'user', 0, CAST (ROUND ((julianday ('now') - 2440587.5) * 86400000.0) AS INTEGER), 0)
+    ON CONFLICT (location, kind, ref) DO UPDATE SET at = excluded.at, deleted = excluded.deleted; END;
+CREATE TRIGGER le_user_del AFTER DELETE ON location_user WHEN NOT EXISTS (SELECT 1 FROM settings WHERE key = 'system_write') BEGIN
+  INSERT INTO location_edits (location, kind, ref, at, deleted) VALUES (OLD.location, 'user', 0, CAST (ROUND ((julianday ('now') - 2440587.5) * 86400000.0) AS INTEGER), 1)
+    ON CONFLICT (location, kind, ref) DO UPDATE SET at = excluded.at, deleted = excluded.deleted; END;
+CREATE TRIGGER le_tag_ins AFTER INSERT ON item_tags WHEN NEW.scope = 'location' AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'system_write') BEGIN
+  INSERT INTO location_edits (location, kind, ref, at, deleted) VALUES (NEW.key, 'tag', NEW.tag_id, CAST (ROUND ((julianday ('now') - 2440587.5) * 86400000.0) AS INTEGER), 0)
+    ON CONFLICT (location, kind, ref) DO UPDATE SET at = excluded.at, deleted = excluded.deleted; END;
+CREATE TRIGGER le_tag_del AFTER DELETE ON item_tags WHEN OLD.scope = 'location' AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'system_write') BEGIN
+  INSERT INTO location_edits (location, kind, ref, at, deleted) VALUES (OLD.key, 'tag', OLD.tag_id, CAST (ROUND ((julianday ('now') - 2440587.5) * 86400000.0) AS INTEGER), 1)
+    ON CONFLICT (location, kind, ref) DO UPDATE SET at = excluded.at, deleted = excluded.deleted; END;
+CREATE TRIGGER le_col_ins AFTER INSERT ON collection_items WHEN NEW.scope = 'location' AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'system_write') BEGIN
+  INSERT INTO location_edits (location, kind, ref, at, deleted) VALUES (NEW.key, 'collection', NEW.collection_id, CAST (ROUND ((julianday ('now') - 2440587.5) * 86400000.0) AS INTEGER), 0)
+    ON CONFLICT (location, kind, ref) DO UPDATE SET at = excluded.at, deleted = excluded.deleted; END;
+CREATE TRIGGER le_col_upd AFTER UPDATE ON collection_items WHEN NEW.scope = 'location' AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'system_write') BEGIN
+  INSERT INTO location_edits (location, kind, ref, at, deleted) VALUES (NEW.key, 'collection', NEW.collection_id, CAST (ROUND ((julianday ('now') - 2440587.5) * 86400000.0) AS INTEGER), 0)
+    ON CONFLICT (location, kind, ref) DO UPDATE SET at = excluded.at, deleted = excluded.deleted; END;
+CREATE TRIGGER le_col_del AFTER DELETE ON collection_items WHEN OLD.scope = 'location' AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'system_write') BEGIN
+  INSERT INTO location_edits (location, kind, ref, at, deleted) VALUES (OLD.key, 'collection', OLD.collection_id, CAST (ROUND ((julianday ('now') - 2440587.5) * 86400000.0) AS INTEGER), 1)
+    ON CONFLICT (location, kind, ref) DO UPDATE SET at = excluded.at, deleted = excluded.deleted; END;
 )SQL" } };
     return steps;
 }
@@ -205,6 +239,11 @@ ALTER TABLE index_events_v9 RENAME TO index_events;
 -- N20 R3-04: the pairing and the per-scan lookups are indexed.
 ALTER TABLE index_events ADD COLUMN from_event INTEGER;
 CREATE INDEX index_events_scan ON index_events (scan_root, generation, kind);
+)SQL" },
+        { 11, R"SQL(
+-- N20 R5-02: a replaced event records when the NEW file appeared at the location (its change time, ms): user-data rows
+-- the owner changed after that were made on the new file and stay with it; a continuing move copies the value.
+ALTER TABLE index_events ADD COLUMN new_since INTEGER;
 )SQL" } };
     return steps;
 }
@@ -310,39 +349,73 @@ Value fromJson (const mj::Value& j)
         default: return std::monostate {};
     }
 }
-std::string tableDigest (const std::vector<std::string>& cols, const std::vector<Row>& rows)
+
+// N20 R5-07/R5-03: the same text as tableDigest's mj::write of {"columns":[...],"rows":[...]}, produced and hashed row by
+// row (optionally appended to `out`), so no table is ever held as a JSON tree or as a vector of rows
+struct TableHasher
 {
-    mj::Value t = mj::Value::object(); mj::Value c = mj::Value::array(), r = mj::Value::array();
-    for (auto& n : cols) c.a.push_back (mj::Value::string (n));
-    for (auto& row : rows) { mj::Value rr = mj::Value::array(); for (auto& v : row) rr.a.push_back (toJson (v)); r.a.push_back (rr); }
-    t.set ("columns", c); t.set ("rows", r);
-    const auto s = mj::write (t); sd::Sha256 h; h.update (s.data(), s.size()); return h.finishHex();
+    sd::Sha256 h; std::string* out = nullptr; bool first = true;
+    static std::string key (const std::string& k) { return mj::write (mj::Value::string (k)); }
+    void put (const std::string& x) { if (out) *out += x; h.update (x.data(), x.size()); }
+    void begin (const std::vector<std::string>& cols)
+    {
+        std::string x = "{" + key ("columns") + ":[";
+        for (size_t i = 0; i < cols.size(); ++i) x += (i ? "," : "") + key (cols[i]);
+        put (x + "]," + key ("rows") + ":[");
+    }
+    void row (const Row& r, size_t from = 0)
+    {
+        std::string x = first ? "[" : ",["; first = false;
+        for (size_t i = from; i < r.size(); ++i) x += (i > from ? "," : "") + mj::write (toJson (r[i]));
+        put (x + "]");
+    }
+    std::string finish() { put ("]}"); return h.finishHex(); }
+};
+// the stored table, streamed in rowid pages
+DbResult streamTable (Db& db, const std::string& t, TableHasher& th)
+{
+    std::vector<std::string> cols;
+    { std::vector<Row> none; if (auto r = db.query ("SELECT * FROM " + t + " LIMIT 0", {}, none, &cols); ! r.ok) return r; }
+    th.begin (cols);
+    std::int64_t after = std::numeric_limits<std::int64_t>::min();
+    for (;;)
+    {
+        std::vector<Row> page;
+        if (auto r = db.query ("SELECT rowid, * FROM " + t + " WHERE rowid > ? ORDER BY rowid LIMIT 4096", { after }, page); ! r.ok) return r;
+        if (page.empty()) break;
+        for (auto& row : page) th.row (row, 1);
+        after = std::get<std::int64_t> (page.back()[0]);
+    }
+    return {};
 }
 } // namespace
 
 DbResult UserData::exportJson (std::string& out)
 {
+    // N20 R5-07: written as a stream - no JSON tree of the whole store (that peaked at +1.7 GB for a 42 MB backup in the UI
+    // process, budget 800 MB). Rows are read in rowid pages; each table's text is hashed as it is written. The text is
+    // byte-identical to the former mj::write of the tree (same writer for every scalar), so the manifest digests - and
+    // importJson, which re-hashes the parsed tables - are unchanged.
     Db::Tx tx (db_);   // BEGIN IMMEDIATE: a consistent snapshot of all tables
     if (! tx.active()) return tx.beginResult().ok ? DbResult { false, 0, "no_transaction" } : tx.beginResult();
-    mj::Value root = mj::Value::object();
-    root.set ("format", mj::Value::string ("sld-userdata-backup"));
-    root.set ("store", mj::Value::string ("userdata"));
-    root.set ("schema_version", mj::Value::integer (version_));
-    mj::Value tables = mj::Value::object(), manifest = mj::Value::object();
+    auto key = [] (const std::string& k) { return mj::write (mj::Value::string (k)); };
+    out.clear();
+    out += "{" + key ("format") + ":" + key ("sld-userdata-backup") + "," + key ("store") + ":" + key ("userdata") + ","
+         + key ("schema_version") + ":" + mj::write (mj::Value::integer (version_)) + "," + key ("tables") + ":{";
+    std::vector<std::pair<std::string, std::string>> digests;
+    bool firstTable = true;
     for (const auto& t : userDataTables())
     {
-        std::vector<Row> rows; std::vector<std::string> cols;
-        auto r = db_.query ("SELECT * FROM " + t + " ORDER BY rowid", {}, rows, &cols);
-        if (! r.ok) return r;
-        mj::Value jt = mj::Value::object(), jc = mj::Value::array(), jr = mj::Value::array();
-        for (auto& c : cols) jc.a.push_back (mj::Value::string (c));
-        for (auto& row : rows) { mj::Value rr = mj::Value::array(); for (auto& v : row) rr.a.push_back (toJson (v)); jr.a.push_back (rr); }
-        jt.set ("columns", jc); jt.set ("rows", jr);
-        tables.set (t, jt);
-        manifest.set (t, mj::Value::string (tableDigest (cols, rows)));
+        if (! firstTable) out += ",";
+        firstTable = false;
+        out += key (t) + ":";
+        TableHasher th; th.out = &out;
+        if (auto r = streamTable (db_, t, th); ! r.ok) return r;
+        digests.push_back ({ t, th.finish() });
     }
-    root.set ("tables", tables); root.set ("manifest", manifest);
-    out = mj::write (root);
+    out += "}," + key ("manifest") + ":{";
+    for (size_t i = 0; i < digests.size(); ++i) out += (i ? "," : "") + key (digests[i].first) + ":" + key (digests[i].second);
+    out += "}}";
     if (auto c = tx.commit(); ! c.ok) return c;
     return db_.verifyFiles();
 }
@@ -406,7 +479,7 @@ DbResult UserData::importJson (const std::string& json, const RestoreLimits& lim
         totalRows += jr.a.size();
         if (jr.a.size() > lim.maxRowsPerTable || totalRows > lim.maxRowsTotal) return { false, 0, "too_many_rows: " + t };
         std::vector<std::string> cn; for (auto& c : cols) cn.push_back (c.name);
-        std::vector<Row> rows; rows.reserve (jr.a.size());
+        TableHasher th; th.begin (cn);                                     // N20 R5-03: hashed row by row, no copies
         for (auto& rr : jr.a)
         {
             if (rr.type != mj::Type::Array || rr.a.size() != cols.size()) return { false, 0, "row_shape: " + t };
@@ -417,17 +490,21 @@ DbResult UserData::importJson (const std::string& json, const RestoreLimits& lim
                 if (rr.a[i].type == mj::Type::String && rr.a[i].s.size() > lim.maxValueBytes) return { false, 0, "value_too_large: " + t };
                 row.push_back (fromJson (rr.a[i]));
             }
-            rows.push_back (std::move (row));
+            th.row (row);
         }
-        if (manifest.get (t).type != mj::Type::String || tableDigest (cn, rows) != manifest.get (t).s) return { false, 0, "manifest_mismatch: " + t };
+        if (manifest.get (t).type != mj::Type::String || th.finish() != manifest.get (t).s) return { false, 0, "manifest_mismatch: " + t };
         schema.push_back (std::move (cols));
     }
     Db::Tx tx (db_);
     if (! tx.active()) return { false, tx.beginResult().code, "restore_begin_failed: " + tx.beginResult().message };
     if (auto r = db_.exec ("PRAGMA defer_foreign_keys=ON"); ! r.ok) return r;
+    // N20 R5-02: restoring rows is not an owner edit - the location tables (restored before `settings`) are written with
+    // the transaction-local 'system_write' flag, which is removed just before `settings` itself is restored
+    if (auto r = db_.exec ("INSERT INTO settings (key, value) VALUES ('system_write', '1')"); ! r.ok) return r;
     for (size_t ti = 0; ti < names.size(); ++ti)
     {
         const auto& t = names[ti];
+        if (t == "settings") if (auto r = db_.exec ("DELETE FROM settings WHERE key = 'system_write'"); ! r.ok) return r;
         const auto n = db_.scalarInt ("SELECT count(*) FROM " + t + (t == "meta" ? " WHERE key NOT IN ('store','created_by')" : ""));
         if (! n) return { false, 0, "restore_count_failed: " + t };
         if (*n != 0) return { false, 0, "restore_target_not_empty: " + t };
@@ -443,11 +520,13 @@ DbResult UserData::importJson (const std::string& json, const RestoreLimits& lim
     // the restored content must hash to the manifest before anything is committed
     for (const auto& t : names)
     {
-        std::vector<Row> rows; std::vector<std::string> cols;
-        if (auto r = db_.query ("SELECT * FROM " + t + " ORDER BY rowid", {}, rows, &cols); ! r.ok) return r;
-        if (tableDigest (cols, rows) != manifest.get (t).s) return { false, 0, "restored_content_mismatch: " + t };
+        TableHasher th;                                                    // N20 R5-03: streamed in rowid pages
+        if (auto r = streamTable (db_, t, th); ! r.ok) return r;
+        if (th.finish() != manifest.get (t).s) return { false, 0, "restored_content_mismatch: " + t };
     }
     if (auto fk = db_.scalarInt ("SELECT count(*) FROM pragma_foreign_key_check"); ! fk || *fk != 0) return { false, 0, "foreign_key_violation" };
+    // N20 R5-02: a restore replaces all user data - the owner-edit times of the previous content no longer apply
+    if (auto r = db_.exec ("DELETE FROM location_edits"); ! r.ok) return r;
     if (auto c = tx.commit(); ! c.ok) return c;
     return db_.verifyFiles();
 }
