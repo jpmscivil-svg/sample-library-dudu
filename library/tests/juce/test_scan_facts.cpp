@@ -23,6 +23,7 @@ namespace
 juce::File jf (const fsys::path& p) { return juce::File (juce::String (p.u8string().c_str())); }
 std::string s8 (const fsys::path& p) { const auto u = p.u8string(); return std::string (u.begin(), u.end()); }
 using I = std::vector<std::int32_t>;
+constexpr double kPi = 3.14159265358979323846;
 constexpr int SR = 48000, N = 9600;
 
 void le (std::string& b, std::uint64_t v, int n) { for (int i = 0; i < n; ++i) b.push_back ((char) ((v >> (8 * i)) & 0xff)); }
@@ -50,7 +51,7 @@ void writeFloatWav (const fsys::path& p, const std::vector<std::vector<float>>& 
     h += "data"; le (h, d.size(), 4);
     std::ofstream (p, std::ios::binary) << h << d;
 }
-std::vector<double> tone() { std::vector<double> t (N); for (int i = 0; i < N; ++i) t[(size_t) i] = 0.5 * std::sin (2 * M_PI * 440.0 * i / SR) + 0.2 * std::sin (2 * M_PI * 1234.5 * i / SR); return t; }
+std::vector<double> tone() { std::vector<double> t (N); for (int i = 0; i < N; ++i) t[(size_t) i] = 0.5 * std::sin (2 * kPi * 440.0 * i / SR) + 0.2 * std::sin (2 * kPi * 1234.5 * i / SR); return t; }
 I quant (const std::vector<double>& x, int bits) { I v (x.size()); const double s = std::ldexp (1.0, bits - 1); for (size_t i = 0; i < x.size(); ++i) v[i] = (std::int32_t) std::clamp (std::llround (x[i] * s), (long long) -s, (long long) s - 1); return v; }
 I shl (I v, int b) { for (auto& s : v) s = (std::int32_t) ((std::uint32_t) s << b); return v; }
 
@@ -125,7 +126,7 @@ TEST (ScanFacts, TFact1_EndToEndThroughRealWorkersAndTheScanner)
     writeIntWav (d / "Channels/silentR.wav", { q, I (q.size(), 0) }, 24);                             // 14
     { std::vector<double> c (t.size()); for (size_t i = 0; i < t.size(); ++i) c[i] = std::clamp (t[i] * 3, -0.6, 0.6); writeIntWav (d / "Level/clipped.wav", { quant (c, 24) }, 24); }   // 15
     {
-        std::vector<double> sq (t.size()); for (size_t i = 0; i < t.size(); ++i) sq[i] = 0.5 * (std::sin (2 * M_PI * 100 * (double) i / SR) >= 0 ? 1 : -1);
+        std::vector<double> sq (t.size()); for (size_t i = 0; i < t.size(); ++i) sq[i] = 0.5 * (std::sin (2 * kPi * 100 * (double) i / SR) >= 0 ? 1 : -1);
         writeIntWav (d / "Level/square.wav", { quant (sq, 16) }, 16);                                 // 16
     }
     {
@@ -168,8 +169,8 @@ TEST (ScanFacts, TDup1a_ExactGroupsAcrossFormatsAndContainersWithNoFalsePositive
     std::vector<float> l (N), r (N);
     for (int i = 0; i < N; ++i)
     {
-        l[(size_t) i] = (float) std::round (0.4 * std::sin (2 * M_PI * 261.63 * i / SR) * 32767) / 32768.0f;
-        r[(size_t) i] = (float) std::round (0.3 * std::sin (2 * M_PI * 329.63 * i / SR + 0.5) * 32767) / 32768.0f;
+        l[(size_t) i] = (float) std::round (0.4 * std::sin (2 * kPi * 261.63 * i / SR) * 32767) / 32768.0f;
+        r[(size_t) i] = (float) std::round (0.3 * std::sin (2 * kPi * 329.63 * i / SR + 0.5) * 32767) / 32768.0f;
     }
     sldj::writeAudio (jf (d / "A/pad.wav"), { l, r }, SR, 24);
     fsys::copy_file (d / "A/pad.wav", d / "B/pad-copy.wav");                                          // same bytes
