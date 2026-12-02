@@ -185,6 +185,10 @@ jobs:
           $J = (Get-ChildItem build -Recurse -Filter sld_juce_tests.exe | Select-Object -First 1).FullName
           $env:SLD_CI_GATE_PROBE = '1'; & $T --filter CIGate | Out-Null; $probe = $LASTEXITCODE; Remove-Item Env:SLD_CI_GATE_PROBE
           if ($probe -eq 0) { throw "gate probe: a failing test did not fail" }
+          # EVIDENCE BRANCH: the N15 cases alone with a 10-minute limit; output printed even if it hangs
+          $pi = Start-Process $T -ArgumentList '--filter','N15.','--results','out\n15-before-windows.jsonl' -NoNewWindow -PassThru -RedirectStandardOutput out\n15-before-windows.txt -RedirectStandardError out\n15-before-windows.err
+          if (-not $pi.WaitForExit(600000)) { "TIMEOUT after 600 s - killed" | Out-File -Append out\n15-before-windows.txt; Stop-Process -Id $pi.Id -Force }
+          Write-Host "::group::N15 before-fix (Windows)"; Get-Content out\n15-before-windows.txt | Out-Host; Get-Content out\n15-before-windows.err | Out-Host; Get-Content out\n15-before-windows.jsonl -ErrorAction SilentlyContinue | Out-Host; Write-Host "::endgroup::"
           & $T --results out\sld_tests-windows.jsonl | Tee-Object out\sld_tests-windows.txt
           if ($LASTEXITCODE -ne 0) { throw "sld_tests failed" }
           & $J --results out\sld_juce_tests-windows.jsonl | Tee-Object out\sld_juce_tests-windows.txt
