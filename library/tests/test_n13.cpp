@@ -41,6 +41,20 @@ Tree tree (const fsys::path& root)
     }
     return t;
 }
+std::string diffOf (const Tree& a, const Tree& b)
+{
+    std::string d;
+    for (auto& [k, v] : b)
+        if (! a.count (k)) d += "+" + k + " ";
+        else if (a.at (k) != v)
+        {
+            const auto& o = a.at (k);
+            d += "~" + k + "(" + (std::get<0> (o) != std::get<0> (v) ? "type " : "") + (std::get<1> (o) != std::get<1> (v) ? "size " : "")
+               + (std::get<2> (o) != std::get<2> (v) ? "mtime " + std::to_string (std::get<2> (v) - std::get<2> (o)) + "ns " : "") + (std::get<3> (o) != std::get<3> (v) ? "content" : "") + ") ";
+        }
+    for (auto& [k, v] : a) if (! b.count (k)) d += "-" + k + " ";
+    return d.empty() ? "unchanged" : d;
+}
 int runChild (const std::vector<std::string>& args)
 {
     std::string cmd = "\"" + sldt::selfExe + "\" --child";
@@ -86,13 +100,17 @@ TEST (N13, R019_ProtectedSourceMovedIntoOwnedStagingSurvivesCleanup)
             auto stage = w.makePrivateDir ("exp", "stage");
             CHECK (stage.status.ok); if (! stage.status.ok) continue;
             CHECK (w.createNew ("exp", "stage/app/own.bin", { 1, 2, 3 }).status.ok);      // the app's own staged content
-            const auto before = tree (base / "Samples");
+            const auto original = tree (base / "Samples");
             fsys::path dest = base / "Exports" / "stage";
             for (int d = 1; d < depth; ++d) { dest /= "nest" + std::to_string (d); fsys::create_directories (dest); }
             fsys::rename (base / "Samples", dest / "returned");
+            std::this_thread::sleep_for (std::chrono::milliseconds (100));
+            const auto before = tree (dest / "returned");                                      // state right before cleanup
+            sldt::note (tag + "_move", diffOf (original, before));
             const auto r = w.removeOwnedTree ("exp", "stage", stage.identity, stage.token);
             sldt::note (tag + "_cleanup", r.ok ? "ok" : r.error + " | " + r.detail);
             CHECK (! r.ok);                                                                    // never a false success
+            sldt::note (tag + "_after_cleanup", diffOf (before, tree (dest / "returned")));
             CHECK (before == tree (dest / "returned"));                                        // content, metadata, path unchanged
             if (variant == 1) CHECK_EQ (r.error, std::string ("root_unavailable"));            // a moved REGISTERED source stops every write op
             else CHECK (! fsys::exists (base / "Exports" / "stage" / "app" / "own.bin"));        // the app's own content was removed
@@ -101,6 +119,7 @@ TEST (N13, R019_ProtectedSourceMovedIntoOwnedStagingSurvivesCleanup)
             const auto pub = w.publishOwned ("exp", "stage", "published", stage.identity);
             sldt::note (tag + "_publish", pub.ok ? "ok" : pub.error + " | " + pub.detail);
             CHECK (! pub.ok); CHECK (! fsys::exists (base / "Exports" / "published"));
+            sldt::note (tag + "_after_publish", diffOf (before, tree (dest / "returned")));
             CHECK (before == tree (dest / "returned"));
         }
 }
