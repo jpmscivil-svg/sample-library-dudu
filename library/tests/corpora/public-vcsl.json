@@ -1,0 +1,451 @@
+{
+ "format": "sld-public-corpus-1",
+ "name": "VCSL subset (genre-neutral)",
+ "source": "https://github.com/sgossner/VCSL",
+ "commit": "c1ea7bcc3c7309650ab0da9d15c9cd1fbc4a4c7e",
+ "licence": "CC0-1.0",
+ "licence_file_sha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
+ "selection": "per instrument family (first two path levels), up to 8 WAV files taken at an even stride over the sorted names; 'Membranophones/Other' skipped",
+ "entries": [
+  {
+   "rel": "Aerophones/Edge-blown Aerophones/Ball Whistle/Main_BallWhistle_Long-001.wav",
+   "size": 361336,
+   "sha256": "4155f8bf5ca8794708678decfa2b97ec70da757f1a214145ee5f312715ffdbf1"
+  },
+  {
+   "rel": "Aerophones/Edge-blown Aerophones/Baroque Bass Recorder/Staccato/BassRecorder_Stac_D4_rr1_Main.wav",
+   "size": 86292,
+   "sha256": "7004e4d8a37a26c2b500ba3b834a92d5a42c78564ae3c9e95811ec5b38ca3278"
+  },
+  {
+   "rel": "Aerophones/Edge-blown Aerophones/Baroque Soprano Recorder/Staccato/SopRecorder_Stac_G5_rr1_Main.wav",
+   "size": 99836,
+   "sha256": "95ca87580607f7d1eb0c22cd29ad6704dfcb801ec8125f3ebc5be66cc6e75677"
+  },
+  {
+   "rel": "Aerophones/Edge-blown Aerophones/Baroque Tenor Recorder/Sustain/TenRecorder_Sus_D3_rr1_Main.wav",
+   "size": 1637428,
+   "sha256": "c59cad8370536db0cc27f371ed7d2a46f1087ae17097c316bcddb14771758a2e"
+  },
+  {
+   "rel": "Aerophones/Edge-blown Aerophones/Ocarina, Typical/Releases/SusVib/StdOcarina_SusVib_C#4_rel.wav",
+   "size": 163712,
+   "sha256": "37aee8144b01fdc8a578d51eee989ee6391a47595b87505efb6295e11a922c2b"
+  },
+  {
+   "rel": "Aerophones/Edge-blown Aerophones/Pipe Organ/Loud/Rode_Man3Open_C2.wav",
+   "size": 2169390,
+   "sha256": "6a45ea670fd525c8d9c6e26c2d0c0cf5248972b3aa9cc98521b826208aba03c7"
+  },
+  {
+   "rel": "Aerophones/Edge-blown Aerophones/Pipe Organ/Quiet/NT5_Man3Quiet_F#4_rr1.wav",
+   "size": 2127098,
+   "sha256": "e7e1996aaf564294f3c0476592b3055fc00e6e6d19348172ea604170a1b07076"
+  },
+  {
+   "rel": "Aerophones/Edge-blown Aerophones/Renaissance Organ/8'/RenOrgan_8foot_Room_E2_rr1.wav",
+   "size": 2706194,
+   "sha256": "0e32b2de65d08a1d847be3c1d87ff43aaa4e43abf9f047d3c612d131e2255919"
+  },
+  {
+   "rel": "Aerophones/Free Aerophones/Harmonica-Hohner-Special20-C/Releases/Normal/Hohner-Special20_Normal_rel_C3.wav",
+   "size": 61076,
+   "sha256": "cce6dc306245f76db8c54068bb1462067aa547665605cc5c8ce910886179b421"
+  },
+  {
+   "rel": "Aerophones/Free Aerophones/Harmonica-Hohner-Special20-C/Sustains/Normal/Hohner-Special20_Normal_C3.wav",
+   "size": 655964,
+   "sha256": "bca5969e869166a45740fc5438808eab521479d992ba681d6f92b373d388a317"
+  },
+  {
+   "rel": "Aerophones/Free Aerophones/Harmonica-Hohner-Special20-F/Releases/Accented/Hohner-Special20-F_Accented_rel_A3.wav",
+   "size": 70992,
+   "sha256": "a5561091bbc25e4d242506f0bbc25f18d5d93dbb3d2c4b8a50f53b526d804303"
+  },
+  {
+   "rel": "Aerophones/Free Aerophones/Harmonica-Hohner-Special20-F/Releases/Vib/Hohner-Special20-F_Vib_rel_A4.wav",
+   "size": 63930,
+   "sha256": "487b8fc8248be0b52f5eb8f59e370e52e21ceeb715ad0b5d5f710eec191f0707"
+  },
+  {
+   "rel": "Aerophones/Free Aerophones/Harmonica-Hohner-Special20-F/Sustains/Normal/Hohner-Special20-F_Normal_A4.wav",
+   "size": 842082,
+   "sha256": "83ca0ea7c577e0448f8e1788931bc9138bac03887eb3acff4d718fd340792961"
+  },
+  {
+   "rel": "Aerophones/Free Aerophones/Harmonica-Hohner-Special20-F/Sustains/Vib/Hohner-Special20-F_Vib_A5.wav",
+   "size": 801974,
+   "sha256": "39caa497743b02a60b47787b735fabf282ecfd5bb04e2cdace1f4a69d2ee4527"
+  },
+  {
+   "rel": "Aerophones/Free Aerophones/Harmonica-Hohner-Super64/Releases/Normal/Hohner-Super64_Normal _rel_G2.wav",
+   "size": 80696,
+   "sha256": "a4e7e6cce5bf406f32ea8bd05dc8a28309535459de6c7b4446a755f9ddd4cdd0"
+  },
+  {
+   "rel": "Aerophones/Free Aerophones/Harmonica-Hohner-Super64/Sustains/Accented/Hohner-Super64_Accented_G5.wav",
+   "size": 560990,
+   "sha256": "793089af6c7f226be80aba9ede35868edd073e6ba70536d80ac2c4909a6fd7ed"
+  },
+  {
+   "rel": "Aerophones/Lip Aerophones/Didgeridoo/Didgeridoo1_Bark1_Main_rr3.wav",
+   "size": 122564,
+   "sha256": "4c91d328d892da07c4cf717f2f44a862833ea23d1abca53087f00ced2d354e25"
+  },
+  {
+   "rel": "Aerophones/Lip Aerophones/Didgeridoo/Didgeridoo1_BarkDown2_Main.wav",
+   "size": 562436,
+   "sha256": "64ea0a7cf688ab4da28d2787e70b5d202945eb0197a1bde8f13ac4cf48bcc47c"
+  },
+  {
+   "rel": "Aerophones/Lip Aerophones/Didgeridoo/Didgeridoo1_Phrase1_Main.wav",
+   "size": 3089246,
+   "sha256": "22c16fb5950f520e55a7e8636db09e7309b2a04b17091178272f1ee923555cd8"
+  },
+  {
+   "rel": "Aerophones/Lip Aerophones/Didgeridoo/Didgeridoo1_Phrase3_Main.wav",
+   "size": 4039190,
+   "sha256": "ddcf9bf25aa9f0bedac3c6ae5cb77e4d68913f2322b20ac8c10165ee3c753835"
+  },
+  {
+   "rel": "Aerophones/Lip Aerophones/Didgeridoo/Didgeridoo1_Phrase5_Main.wav",
+   "size": 2804798,
+   "sha256": "8c21db400950249d7d62220e65badc1139657a85ac6c957c5af4eba1eb71b3bf"
+  },
+  {
+   "rel": "Aerophones/Lip Aerophones/Didgeridoo/Didgeridoo1_Phrase6_Main.wav",
+   "size": 3455198,
+   "sha256": "689d7ef41a0abdab2332788fc2472925a9f952bb15acbbd64b94e4c36ff28a32"
+  },
+  {
+   "rel": "Aerophones/Lip Aerophones/Didgeridoo/Didgeridoo1_Phrase8_Main.wav",
+   "size": 3362648,
+   "sha256": "dcce6df3d735ad17ad1b7a7e59e7abbfc8082c37654e9e0890a50ab27c6a7c92"
+  },
+  {
+   "rel": "Aerophones/Lip Aerophones/Didgeridoo/Didgeridoo1_Short1_Main_rr2.wav",
+   "size": 99110,
+   "sha256": "eae62adf204bb0fe3f669eab2077f9890d75ed21e1152dc4a74cbb326de48a61"
+  },
+  {
+   "rel": "Aerophones/Reed Aerophones/Saxello/Non-Vibrato/BrettSaxello_SusNV_MainSpirit_A#2_vl2_rr2.wav",
+   "size": 1413488,
+   "sha256": "6034fb111e191d42e9133da0b2ff28049058cd69d23adf25716923b40dc6005c"
+  },
+  {
+   "rel": "Aerophones/Reed Aerophones/Saxello/Staccato/BrettSaxello_Stcts_MainSpirit_A#3_vl1_rr1.wav",
+   "size": 119282,
+   "sha256": "272cb133f316af3dfd9a6b41ab2142a9009834f2149718c79d34b468f9c32540"
+  },
+  {
+   "rel": "Aerophones/Reed Aerophones/Saxello/Vibrato/BrettSaxello_SusVB_MainSpirit_D4_vl2_rr1.wav",
+   "size": 1867550,
+   "sha256": "59bea15adfc32cb856eb515221aaec2e4570d0b2bfb7ff4df31465c1b2305615"
+  },
+  {
+   "rel": "Aerophones/Reed Aerophones/Tenor Saxophone/Non-Vibrato/BrettTenor_NV_Main_C5_vl3_rr1.wav",
+   "size": 1827926,
+   "sha256": "0e0b46853ed63a4e4da294a2a5ac5c26869d63178f02a5a139097f890b0c34c5"
+  },
+  {
+   "rel": "Aerophones/Reed Aerophones/Tenor Saxophone/Non-Vibrato/BrettTenor_NV_Main_F#2_vl3_rr1.wav",
+   "size": 3043562,
+   "sha256": "ee7f86be7f031abb547439b004f04752844f1afd1abec3b50ba552e3f015e6ac"
+  },
+  {
+   "rel": "Aerophones/Reed Aerophones/Tenor Saxophone/Staccato/BrettTenor_Staccato_Main_A4_vl1_rr5.wav",
+   "size": 185768,
+   "sha256": "233858c45f2e2ba33707cbf6e312d232c4651e25ecfb53978a811a5099ce5c5f"
+  },
+  {
+   "rel": "Aerophones/Reed Aerophones/Tenor Saxophone/Staccato/BrettTenor_Staccato_Main_E3_vl1_rr4.wav",
+   "size": 154844,
+   "sha256": "17e78655324db2dd70f63f092b69338a1b3b49195fdac19a076d07388715c63f"
+  },
+  {
+   "rel": "Aerophones/Reed Aerophones/Tenor Saxophone/Vibrato/BrettTenor_Vib_Main_A#2_var4.wav",
+   "size": 2245472,
+   "sha256": "ad68f912ec92fb83e297e4ce1066a6c41189dfa3f1bd099db930330693e2accc"
+  },
+  {
+   "rel": "Chordophones/Composite Chordophones/Concert Harp/KSHarp_A2_f1.wav",
+   "size": 1956866,
+   "sha256": "c58aae0c0eec982c4cb45034d63b00567266fdbb9351354f916703ac4bc51b4e"
+  },
+  {
+   "rel": "Chordophones/Composite Chordophones/Concert Harp/KSHarp_D4_f1.wav",
+   "size": 1992818,
+   "sha256": "e81cba502669ecb390b02b803302f8492c29a1714893a16a342551b00bab6456"
+  },
+  {
+   "rel": "Chordophones/Composite Chordophones/Concert Harp/KSHarp_G1_mp1.wav",
+   "size": 1189890,
+   "sha256": "f9fa1a6ea784320125fef31495ff223ceea675641d0728c2a33b431c06a78bfb"
+  },
+  {
+   "rel": "Chordophones/Composite Chordophones/Folk Harp/EWHarp_Normal_C4_v3_RR1.wav",
+   "size": 1920290,
+   "sha256": "acfaa686ee6ca4c85f2bb537f753ab4ed4d9244972d51ac8bdfb678d05375e66"
+  },
+  {
+   "rel": "Chordophones/Composite Chordophones/Folk Harp/EWHarp_Normal_E4_v3_RR1.wav",
+   "size": 1247870,
+   "sha256": "ecd0adbb8f5f98563bcc11dbf841d7815a069804116a6f9b9874962f92c792eb"
+  },
+  {
+   "rel": "Chordophones/Composite Chordophones/Folk Harp/EWHarp_Normal_G#4_v3_RR1.wav",
+   "size": 606230,
+   "sha256": "9d3224127d429ca446b7e6478bd76a55d4c6d24aa5de90022d20842bea577694"
+  },
+  {
+   "rel": "Chordophones/Composite Chordophones/Strumstick/Finger/Strumstick_Finger_Str2_Main_B2_vl3_rr1.wav",
+   "size": 1674452,
+   "sha256": "5b9038da7989ef955010b5a806dc45c08e5d5fd813242082c5904f051d4200be"
+  },
+  {
+   "rel": "Chordophones/Composite Chordophones/Strumstick/Finger/Strumstick_Finger_Str3_Main_D4_vl2_rr1.wav",
+   "size": 1729442,
+   "sha256": "1bc9669c702913751350d23b5cf176d72bf450447f07b355064aed4dfb0aa9b5"
+  },
+  {
+   "rel": "Chordophones/Zithers/Dan Tranh/FX/FX_01.wav",
+   "size": 1297109,
+   "sha256": "014420973583d76a8f5e4cf2d2cfc14c1ad3d2fa342a7e3e6c9704b370bb602c"
+  },
+  {
+   "rel": "Chordophones/Zithers/Grand Piano, Kawai - Legacy/Sustains/GrandPno_Main_Sus_C3_v2_rr1.wav",
+   "size": 2437466,
+   "sha256": "43637b8c0bb1b72aeabee193b1c13f2c5d3c3a457bf6810cbd56a54a46c9e458"
+  },
+  {
+   "rel": "Chordophones/Zithers/Grand Piano, Kawai/Sustains/GPiano_sus_D#0_v4_rr1_Player.wav",
+   "size": 6163572,
+   "sha256": "3d0a9a0d203e6dc1d2b72fe503e8193c57f3362d74a3998d1ae521d860ea187a"
+  },
+  {
+   "rel": "Chordophones/Zithers/Grand Piano, Steinway B/NoSus/JHPiano_NoSus_Close_G#7_vl2_rr1.wav",
+   "size": 390532,
+   "sha256": "8bafd6bb2f82a035577ba1937306bb37201fb51b31ae54b553540aa4af9aef09"
+  },
+  {
+   "rel": "Chordophones/Zithers/Grand Piano, Steinway B/Sus/JHPiano_Sus_Close_F#5_vl4_rr1.wav",
+   "size": 3873982,
+   "sha256": "0d96590304bf9480ef90201e16db53d3a67f6d4b8fca12752699877f3ccd4fbf"
+  },
+  {
+   "rel": "Chordophones/Zithers/Harpsichord, Flemish/Sustains/High/HarpsiRH_High_Far_C5_rr1.wav",
+   "size": 1083662,
+   "sha256": "07f2453ba33f0c081397d9b769a8391a42f3d1c34e200a9f1b9443907693fe00"
+  },
+  {
+   "rel": "Chordophones/Zithers/Harpsichord, Unk/Releases/Harpsi4_Rel_Main_D4_rr1.wav",
+   "size": 224378,
+   "sha256": "c48655d806f08d1a24681f6b40964567158c29d1979c0a07428700187e93367d"
+  },
+  {
+   "rel": "Chordophones/Zithers/Upright Piano, Knight/Sustains/Player_vl1_rr1_D#1.wav",
+   "size": 6133414,
+   "sha256": "83b6c680921d68b9ab06dfdcebe660ccb227cd52ac32e94e31a1a90ccfee795d"
+  },
+  {
+   "rel": "Electrophones/TX81Z/Clavisynth/Clavisynth_C0_vl1.wav",
+   "size": 1302739,
+   "sha256": "542733b7dfa46386e1c23f45ddcd5b45f797beca9d76c43048c45d79dd16296a"
+  },
+  {
+   "rel": "Electrophones/TX81Z/Clavisynth/Clavisynth_E0_vl3.wav",
+   "size": 1589797,
+   "sha256": "de483a5177c0b2675886da3328bfb4993148e69c5cad7acc878849d363e34c12"
+  },
+  {
+   "rel": "Electrophones/TX81Z/Clavisynth/Clavisynth_G#2_vl2.wav",
+   "size": 535240,
+   "sha256": "778c0d364d281c35da076b549ff58c5a37d97a79656e68fc959767d573bb6ee2"
+  },
+  {
+   "rel": "Electrophones/TX81Z/FM Piano/FMPiano_C4_vl1.wav",
+   "size": 864409,
+   "sha256": "416848bf8bf2e64135e61aca6f4cd07bdd3c705e9a7cb9eea4ceb1906b7f9a8c"
+  },
+  {
+   "rel": "Electrophones/TX81Z/FM Piano/FMPiano_E3_vl3.wav",
+   "size": 1132285,
+   "sha256": "de156f5403de7abf8e0ad1e6ce62497ac340c3d2b4b5b8fad61a2040ff5fc955"
+  },
+  {
+   "rel": "Electrophones/TX81Z/FM Piano/FMPiano_G#4_vl2.wav",
+   "size": 667609,
+   "sha256": "fceb186ca57ae8c15666e2e23a066e0c5be5d63dc569136b2b136142923bb16e"
+  },
+  {
+   "rel": "Electrophones/TX81Z/Piano 1/Piano 1_C5_vl1.wav",
+   "size": 509317,
+   "sha256": "30fb3548d334fa4ef1303708b8b3ee912740f3b631b21d3b64e92ca7e5541377"
+  },
+  {
+   "rel": "Electrophones/TX81Z/Piano 1/Piano 1_E4_vl3.wav",
+   "size": 640633,
+   "sha256": "271917d2f7bced93e59ea3a14c639fc56ab148842f9995ff424f8d54e1c05a87"
+  },
+  {
+   "rel": "Idiophones/Friction Idiophones/Wine Glasses/Releases/Fast/glass1_D#4_Fast_1_Decay.wav",
+   "size": 815702,
+   "sha256": "bab9b423a5c9177d07d899f10f281f1cd6085704859a7f25b3cc80cefb9c0083"
+  },
+  {
+   "rel": "Idiophones/Friction Idiophones/Wine Glasses/Releases/Fast/glass3_A#4_Fast_1_Decay.wav",
+   "size": 420314,
+   "sha256": "1a30b049275b56b549588c60fccccf45b1b2a5ee8b13f5012315acf3b1c81434"
+  },
+  {
+   "rel": "Idiophones/Friction Idiophones/Wine Glasses/Releases/Slow/glass1_D#4_Slow_1_Decay.wav",
+   "size": 575162,
+   "sha256": "370ce69ddbf5280f99d1a7bc543b9a99fd905853a9a473f115c64a49b5f07ebf"
+  },
+  {
+   "rel": "Idiophones/Friction Idiophones/Wine Glasses/Releases/Slow/glass3_A#4_Slow_1_Decay.wav",
+   "size": 276692,
+   "sha256": "d876363b732590cbb3ac762e302b4dae5a2dcbce3a6bbffb21d5b860362b0676"
+  },
+  {
+   "rel": "Idiophones/Friction Idiophones/Wine Glasses/Sustains/Fast/glass1_D#4_Fast_1_main.wav",
+   "size": 6721268,
+   "sha256": "689b0794c3ea57825e51ddac092ccfa087814c142f88ec20764681b5997a1ba3"
+  },
+  {
+   "rel": "Idiophones/Friction Idiophones/Wine Glasses/Sustains/Fast/glass3_A#4_Fast_1_Main.wav",
+   "size": 5446124,
+   "sha256": "1294cd4c0a5095a3845f344069b8781bf80fcf8b2c6647f65af3b262cf8cb17e"
+  },
+  {
+   "rel": "Idiophones/Friction Idiophones/Wine Glasses/Sustains/Slow/glass1_D#4_Slow_1_Main.wav",
+   "size": 6688724,
+   "sha256": "6cdc2f602fac912a768561b3831ebb9099c884cb5ea76c88befedf545bab1997"
+  },
+  {
+   "rel": "Idiophones/Friction Idiophones/Wine Glasses/Sustains/Slow/glass3_A#4_Slow_1_Main.wav",
+   "size": 4637750,
+   "sha256": "b35da8d5c9ea4e24b33508094e3cb3e736e7ff5ea4517335844023f82c9bb503"
+  },
+  {
+   "rel": "Idiophones/Plucked Idiophones/Kalimba, Kenya/Mbira6_Normal_MainSpirit_A4_k1_vl3_rr2.wav",
+   "size": 949124,
+   "sha256": "153c55100dc25cdbec013b1153018e78fa094e5c0ee0b9f050ee57c2b198a500"
+  },
+  {
+   "rel": "Idiophones/Plucked Idiophones/Kalimba, Kenya/Mbira6_Normal_MainSpirit_G#3_k11_vl3_rr2.wav",
+   "size": 1465850,
+   "sha256": "a08933d57f270b1f98474b328e158d5738ae34bbe10c7ce3e256f5c2e34287f7"
+  },
+  {
+   "rel": "Idiophones/Plucked Idiophones/Kalimba, Tanzania/MBira3_pluck_Main_D#3_k7_50_100_rr2.wav",
+   "size": 1234402,
+   "sha256": "fa56975960f9dc2dce8b092cf80fd77a18c8273e4a880d62996576a95176a7af"
+  },
+  {
+   "rel": "Idiophones/Plucked Idiophones/Kalimba, Tanzania/MBira3_pluck_Main_G2_k15_50_100_rr2.wav",
+   "size": 1562464,
+   "sha256": "eb0b02df1951277ccccefdfdf7689e360c4303cbbdafce9880ddc7d1d7735c4e"
+  },
+  {
+   "rel": "Idiophones/Plucked Idiophones/Mbira Mavembe (Gandanga), Zimbabwe, Low G/Mbira5_Normal_MainSpirit_D#4_k21_vl2_rr1.wav",
+   "size": 1412356,
+   "sha256": "0b1553672e39a455049fc9d8c6bcd69bb07fc7b2e1ad0d35af6680973e70f4da"
+  },
+  {
+   "rel": "Idiophones/Plucked Idiophones/Mbira Mavembe (Gandanga), Zimbabwe, Low G/Mbira5_Normal_MainSpirit_G4_k23_vl2_rr1.wav",
+   "size": 950428,
+   "sha256": "fc234f2594df028860e8c3882ccd5c83683dc221e88bfe2a682705688bfda975"
+  },
+  {
+   "rel": "Idiophones/Plucked Idiophones/Mbira dzaVadzimu Nyamaropa, Zimbabwe, Low B/MBira4_pluck_Main_D#2_12_50_100_rr2.wav",
+   "size": 1039992,
+   "sha256": "2cfcaa10de50befe58c4bb353031b7187b579107ef9dd081e872da8ced932906"
+  },
+  {
+   "rel": "Idiophones/Plucked Idiophones/Nyunga Nyunga, Mozambique, Low F/Mbira2_Normal_MainSpirit_A#3_k12_vl3_rr2.wav",
+   "size": 1169758,
+   "sha256": "b47f3d868d105fddb1f6601bac46e517be3b708cddfa94eb33ec3085071a5c98"
+  },
+  {
+   "rel": "Idiophones/Struck Idiophones/Agogo Bells/Agogo_High_v1_rr1_Mid.wav",
+   "size": 196284,
+   "sha256": "a319d68b2e38304d063531b2a152194871623bbce0dc55a870c0ab45570cbbdf"
+  },
+  {
+   "rel": "Idiophones/Struck Idiophones/Bell Tree/Individual/BellTree_Hit_C5_rr1_Mid.wav",
+   "size": 1034256,
+   "sha256": "d5cbf5465a4734d72bcc69cabfd56753227f3b54c977a0ffb9ac6fcbacafe422"
+  },
+  {
+   "rel": "Idiophones/Struck Idiophones/Claves/Legacy/claves_mf_2.wav",
+   "size": 120934,
+   "sha256": "a95a65360741f0f8a75720bc9bc83ee8281c8453193b59def2df9056b969c8ec"
+  },
+  {
+   "rel": "Idiophones/Struck Idiophones/Hand Chimes/sus_G#3_r01_main.wav",
+   "size": 3142980,
+   "sha256": "b91c5c191d15a0e455e927c8cafe4ea3761efadab82b085e0fd22361317d177e"
+  },
+  {
+   "rel": "Idiophones/Struck Idiophones/Shaker, Small/Mid_Shaker_Slap_rr1.wav",
+   "size": 120316,
+   "sha256": "793c21eb3afdcd68535b3b1df45a097625fc02f26fb7bc86f1dc5b1e5b28e8db"
+  },
+  {
+   "rel": "Idiophones/Struck Idiophones/Tambourine 3 - Legacy/tambourine_up_rr2.wav",
+   "size": 87970,
+   "sha256": "f6da925833702df36bd9735bbe9becb0f907af193e2493451d857acc5cd1f79f"
+  },
+  {
+   "rel": "Idiophones/Struck Idiophones/Tubular Bells 1/chimes_C4_p_rr1.wav",
+   "size": 5253332,
+   "sha256": "c0f357155823646012c5d86628eedf122f162f813bfeed7337e72bf1a8d37c63"
+  },
+  {
+   "rel": "Idiophones/Struck Idiophones/Vibraphone/Hard Mallets/Vibes_hard_F2_v2_rr1_Main.wav",
+   "size": 701588,
+   "sha256": "5b58cb88a7989ec67428943473e5e9053b5f05507881b8ddee107867f557a28d"
+  },
+  {
+   "rel": "Membranophones/Struck Membranophones/Bass Drum 1/BDrumNew_hit_v2_rr1_Sum.wav",
+   "size": 281616,
+   "sha256": "56827fe9b55f282a0db851e242bc24660d339a0e358b182966aea047240c1136"
+  },
+  {
+   "rel": "Membranophones/Struck Membranophones/Bongos/BongoH_Roll_v2_rr1_Mid.wav",
+   "size": 646736,
+   "sha256": "34f76e30a1fce60efc0e7f91df366352de3eb937427ee3b013e51a88773c2ad0"
+  },
+  {
+   "rel": "Membranophones/Struck Membranophones/Legacy Snares/OldSnare/snare_f2.wav",
+   "size": 63522,
+   "sha256": "8ebe942636b46a02434907be629b0ce1bd800f60b814ea19d38ee566c499415d"
+  },
+  {
+   "rel": "Membranophones/Struck Membranophones/Legacy Snares/drum2/snare2_rimshot_mf_rr1.wav",
+   "size": 122650,
+   "sha256": "b0951dcf28d67a4c440defaf2f5609f9e38bcd506b2fec13b43b91b0b1ee0365"
+  },
+  {
+   "rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 2/Snare3M_HitNS_v2_rr2_Mid.wav",
+   "size": 131436,
+   "sha256": "04a423e8cce6863c282bcc8645f72517478386ac12c2cfac31a46f4e8918f235"
+  },
+  {
+   "rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani3_Hit_v3_rr2_Sum.wav",
+   "size": 1474164,
+   "sha256": "8eb961265ed1e07249dd2fc164f20b82f3e544c3e19ab3c9efef43a51e1c9575"
+  },
+  {
+   "rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani5A_hit_v5_rr1_main.wav",
+   "size": 1073930,
+   "sha256": "299874c83173b2ac4e92bacc403ec2f53d4c7a59392bea081ce750d876bc3d86"
+  },
+  {
+   "rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7D_hit_v3_rr2_main.wav",
+   "size": 1481516,
+   "sha256": "4ae4b62a2f87e31faa0dc1a231d1a519be295f5afb91ce7220a62880afa75601"
+  }
+ ]
+}

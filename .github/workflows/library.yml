@@ -133,6 +133,10 @@ jobs:
           xvfb-run -a "$P" --selftest "$RUNNER_TEMP/shell/data" "$RUNNER_TEMP/shell/src" | tee out/shell-selftest-linux.json
           grep -q '"ok":true' out/shell-selftest-linux.json && grep -q '"screenshot":true' out/shell-selftest-linux.json
           grep -q '"indexed":1' out/shell-selftest-linux.json && grep -q '"discover":1' out/shell-selftest-linux.json && grep -q '"audition":"ok"' out/shell-selftest-linux.json
+          # L0b WP6: CC0 public corpus (pinned commit, SHA-256-verified) through index, Discover, audition; sources untouched
+          python3 library/tools/fetch_public_corpus.py library/tests/corpora/public-vcsl.json "$RUNNER_TEMP/public" | tee out/public-corpus-fetch-linux.txt
+          SLD_PUBLIC_CORPUS_DIR="$RUNNER_TEMP/public" $J --filter PublicCorpus --results out/public-corpus-linux.jsonl | tee out/public-corpus-linux.txt
+          grep -q "1 passed" out/public-corpus-linux.txt
           # L0b WP7 / T-L11: budgets on a 100 000-file synthetic library (product AppModel, real workers)
           B=$(find build -name sld_bench -type f | head -1); mkdir -p "$RUNNER_TEMP/bench"
           $B --exe "$P" --dir "$RUNNER_TEMP/bench" --files 100000 --queries 200 > out/budgets-linux.json 2> out/budgets-linux-log.txt
@@ -244,6 +248,14 @@ jobs:
           Get-Content out\shell-selftest-windows.json
           if (-not (Select-String -Path out\shell-selftest-windows.json -Pattern '"screenshot":true' -Quiet)) { throw "shell self-test failed" }
           if (-not (Select-String -Path out\shell-selftest-windows.json -Pattern '"audition":"ok"' -Quiet)) { throw "shell self-test: index/Discover/audition chain failed" }
+          # L0b WP6: CC0 public corpus on NTFS (pinned commit, SHA-256-verified); sources untouched
+          $pc = Join-Path $env:RUNNER_TEMP "public"
+          python library\tools\fetch_public_corpus.py library\tests\corpora\public-vcsl.json $pc | Tee-Object out\public-corpus-fetch-windows.txt
+          if ($LASTEXITCODE -ne 0) { throw "public corpus fetch/verify failed" }
+          $env:SLD_PUBLIC_CORPUS_DIR = $pc
+          & $J --filter PublicCorpus --results out\public-corpus-windows.jsonl | Tee-Object out\public-corpus-windows.txt
+          if ($LASTEXITCODE -ne 0 -or -not (Select-String -Path out\public-corpus-windows.txt -Pattern '1 passed' -Quiet)) { throw "public corpus test failed" }
+          Remove-Item Env:SLD_PUBLIC_CORPUS_DIR
           # L0b WP7 / T-L11: budgets on a 100 000-file synthetic library on NTFS (product AppModel, real workers)
           $B = (Get-ChildItem build -Recurse -Filter sld_bench.exe | Select-Object -First 1).FullName
           $bd = Join-Path $env:RUNNER_TEMP "bench"; New-Item -ItemType Directory -Force $bd | Out-Null

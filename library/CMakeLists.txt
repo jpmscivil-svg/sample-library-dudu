@@ -114,7 +114,7 @@ if(SLD_WITH_JUCE)
 
   # JUCE-side tests: assets, validator, exports, T-ASSET-1; interop T-L04a/b with the pinned VST3 binary (Windows).
   juce_add_console_app(sld_juce_tests PRODUCT_NAME "sld_juce_tests")
-  target_sources(sld_juce_tests PRIVATE tests/TMain.cpp tests/juce/JuceUtil.cpp tests/juce/test_export.cpp tests/juce/test_interop.cpp tests/juce/test_scan_worker.cpp tests/juce/test_scan_facts.cpp tests/juce/test_scan_corpus.cpp tests/juce/test_audition.cpp tests/juce/test_scan_mutation.cpp tests/Corpus.cpp
+  target_sources(sld_juce_tests PRIVATE tests/TMain.cpp tests/juce/JuceUtil.cpp tests/juce/test_export.cpp tests/juce/test_interop.cpp tests/juce/test_scan_worker.cpp tests/juce/test_scan_facts.cpp tests/juce/test_scan_corpus.cpp tests/juce/test_audition.cpp tests/juce/test_scan_mutation.cpp tests/juce/test_public_corpus.cpp tests/Corpus.cpp
     tests/juce/test_facts_worker.cpp src/kit/Export.cpp)
   target_include_directories(sld_juce_tests PRIVATE tests tests/juce)
   add_dependencies(sld_juce_tests SampleLibraryDudu)

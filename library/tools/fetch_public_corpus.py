@@ -1,0 +1,26 @@
+# L0b WP6: fetches a publicly licensed corpus listed in a manifest (tests/corpora/*.json) at its pinned commit, into an
+# EMPTY destination folder, and verifies the licence file and every file's SHA-256. Exit 1 on any mismatch.
+# Only the listed files are fetched (partial clone, no other blobs). Writes manifest.json + LICENSE next to the files.
+import hashlib, json, os, shutil, subprocess, sys, tempfile
+man = json.load(open(sys.argv[1])); dest = sys.argv[2]
+os.makedirs(dest, exist_ok=True)
+if os.listdir(dest): sys.exit("destination not empty: " + dest)
+work = tempfile.mkdtemp(prefix="sld-corpus-")
+env = dict(os.environ, GIT_LFS_SKIP_SMUDGE="1")
+def git(*a): subprocess.run(["git", "-C", work] + list(a), check=True, env=env, stdout=subprocess.DEVNULL)
+git("init", "-q"); git("remote", "add", "origin", man["source"])
+git("-c", "protocol.version=2", "fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", man["commit"])
+paths = ["LICENSE"] + [e["rel"] for e in man["entries"]]
+subprocess.run(["git", "-C", work, "checkout", "-q", man["commit"], "--"] + paths, check=True, env=env)
+bad = 0
+def sha(p): return hashlib.sha256(open(p, "rb").read()).hexdigest()
+if sha(os.path.join(work, "LICENSE")) != man["licence_file_sha256"]: print("LICENSE differs"); bad += 1
+for e in man["entries"]:
+    src = os.path.join(work, e["rel"]); dst = os.path.join(dest, e["rel"])
+    os.makedirs(os.path.dirname(dst), exist_ok=True); shutil.copyfile(src, dst)
+    if os.path.getsize(dst) != e["size"] or sha(dst) != e["sha256"]: print("MISMATCH", e["rel"]); bad += 1
+shutil.copyfile(os.path.join(work, "LICENSE"), os.path.join(dest, "LICENSE"))
+json.dump(man, open(os.path.join(dest, "manifest.json"), "w"), indent=1)
+shutil.rmtree(work, ignore_errors=True)
+print(f"{len(man['entries'])} files, licence {man['licence']}, {bad} mismatches")
+sys.exit(1 if bad else 0)
