@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <new>
+#include <unordered_map>
 #include <vector>
 #include <cstdio>
 #include <filesystem>
@@ -15,6 +17,7 @@
 #else
  #include <cerrno>
  #include <fcntl.h>
+ #include <sys/file.h>
  #include <sys/stat.h>
  #include <unistd.h>
 #endif
@@ -126,54 +129,86 @@ DbResult Db::open (const fs::RootRegistry& reg, const std::string& rootId, const
     return {};
 }
 
+std::function<void()> Db::testBetweenSnapshotReads;
+std::function<bool (std::uint64_t)> Db::testAllocationGate;
+
+bool Db::Fingerprint::operator== (const Fingerprint& o) const
+{
+    return mainPresent == o.mainPresent && walPresent == o.walPresent && mainVol == o.mainVol && mainIdx == o.mainIdx && mainSize == o.mainSize
+        && mainMtime == o.mainMtime && walVol == o.walVol && walIdx == o.walIdx && walSize == o.walSize && walMtime == o.walMtime;
+}
+std::string Db::Fingerprint::text() const
+{
+    return "main " + (mainPresent ? std::to_string (mainSize) + "B@" + std::to_string (mainMtime) : std::string ("absent"))
+         + ", wal " + (walPresent ? std::to_string (walSize) + "B@" + std::to_string (walMtime) : std::string ("absent"));
+}
+
 namespace
 {
-// reads a whole file without creating, locking (beyond a deny-write share mode on Windows) or writing anything
-enum class ReadRc { Ok, Missing, InUse, TooLarge, Error };
-ReadRc readWhole (const std::string& path, std::vector<std::uint8_t>& out, std::uint64_t maxBytes)
+// A file held open for reading only. Windows: deny-write share mode (a live writer -> InUse; nobody can change it
+// while held). POSIX: O_NOFOLLOW; changes are detected by the before/after fingerprint.
+enum class OpenRc { Ok, Missing, InUse, Error };
+struct HeldFile
 {
-    out.clear();
 #ifdef _WIN32
-    const int n = MultiByteToWideChar (CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
-    std::wstring w ((size_t) n, L'\0'); MultiByteToWideChar (CP_UTF8, 0, path.c_str(), -1, w.data(), n);
-    HANDLE h = CreateFileW (w.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (h == INVALID_HANDLE_VALUE)
-    {
-        const DWORD e = GetLastError();
-        return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? ReadRc::Missing : e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION ? ReadRc::InUse : ReadRc::Error;
-    }
-    LARGE_INTEGER sz {}; if (! GetFileSizeEx (h, &sz)) { CloseHandle (h); return ReadRc::Error; }
-    if ((std::uint64_t) sz.QuadPart > maxBytes) { CloseHandle (h); return ReadRc::TooLarge; }
-    out.resize ((size_t) sz.QuadPart);
-    size_t done = 0;
-    while (done < out.size())
-    {
-        DWORD got = 0; const DWORD want = (DWORD) std::min<size_t> (out.size() - done, 1u << 24);
-        if (! ReadFile (h, out.data() + done, want, &got, nullptr)) { const DWORD e = GetLastError(); CloseHandle (h); return e == ERROR_LOCK_VIOLATION ? ReadRc::InUse : ReadRc::Error; }
-        if (got == 0) break;
-        done += got;
-    }
-    CloseHandle (h);
-    out.resize (done);
+    HANDLE h = INVALID_HANDLE_VALUE;
+    ~HeldFile() { if (h != INVALID_HANDLE_VALUE) CloseHandle (h); }
 #else
-    const int fd = ::open (path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) return errno == ENOENT ? ReadRc::Missing : ReadRc::Error;
-    struct stat st {}; if (::fstat (fd, &st) != 0 || ! S_ISREG (st.st_mode)) { ::close (fd); return ReadRc::Error; }
-    if ((std::uint64_t) st.st_size > maxBytes) { ::close (fd); return ReadRc::TooLarge; }
-    out.resize ((size_t) st.st_size);
-    size_t done = 0;
-    while (done < out.size())
-    {
-        const ssize_t got = ::read (fd, out.data() + done, out.size() - done);
-        if (got < 0) { if (errno == EINTR) continue; ::close (fd); return ReadRc::Error; }
-        if (got == 0) break;
-        done += (size_t) got;
-    }
-    ::close (fd);
-    out.resize (done);
+    int fd = -1;
+    ~HeldFile() { if (fd >= 0) ::close (fd); }
 #endif
-    return ReadRc::Ok;
-}
+    OpenRc open (const std::string& path)
+    {
+#ifdef _WIN32
+        const int n = MultiByteToWideChar (CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+        std::wstring w ((size_t) n, L'\0'); MultiByteToWideChar (CP_UTF8, 0, path.c_str(), -1, w.data(), n);
+        h = CreateFileW (w.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (h != INVALID_HANDLE_VALUE) return OpenRc::Ok;
+        const DWORD e = GetLastError();
+        return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? OpenRc::Missing : e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION ? OpenRc::InUse : OpenRc::Error;
+#else
+        fd = ::open (path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd >= 0) { struct stat st {}; return ::fstat (fd, &st) == 0 && S_ISREG (st.st_mode) ? OpenRc::Ok : OpenRc::Error; }
+        return errno == ENOENT ? OpenRc::Missing : OpenRc::Error;
+#endif
+    }
+    bool stat (std::uint64_t& vol, std::uint64_t& idx, std::uint64_t& size, std::int64_t& mtime) const
+    {
+#ifdef _WIN32
+        BY_HANDLE_FILE_INFORMATION bi {};
+        if (! GetFileInformationByHandle (h, &bi)) return false;
+        vol = bi.dwVolumeSerialNumber; idx = (std::uint64_t) bi.nFileIndexHigh << 32 | bi.nFileIndexLow;
+        size = (std::uint64_t) bi.nFileSizeHigh << 32 | bi.nFileSizeLow;
+        mtime = (std::int64_t) ((std::uint64_t) bi.ftLastWriteTime.dwHighDateTime << 32 | bi.ftLastWriteTime.dwLowDateTime);
+        return (bi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0;
+#else
+        struct stat st {};
+        if (::fstat (fd, &st) != 0 || ! S_ISREG (st.st_mode)) return false;
+        vol = (std::uint64_t) st.st_dev; idx = (std::uint64_t) st.st_ino; size = (std::uint64_t) st.st_size;
+        mtime = (std::int64_t) st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+        return true;
+#endif
+    }
+    // exactly n bytes at offset, or false (short read = the file changed or is damaged)
+    bool readAt (std::uint64_t off, std::uint8_t* dst, size_t n) const
+    {
+        size_t done = 0;
+        while (done < n)
+        {
+#ifdef _WIN32
+            OVERLAPPED ov {}; const std::uint64_t at = off + done; ov.Offset = (DWORD) at; ov.OffsetHigh = (DWORD) (at >> 32);
+            DWORD got = 0; const DWORD want = (DWORD) std::min<size_t> (n - done, 1u << 24);
+            if (! ::ReadFile (h, dst + done, want, &got, &ov) || got == 0) return false;
+#else
+            const ssize_t got = ::pread (fd, dst + done, n - done, (off_t) (off + done));
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) return false;
+#endif
+            done += (size_t) got;
+        }
+        return true;
+    }
+};
 
 std::uint32_t be32 (const std::uint8_t* p) { return (std::uint32_t) p[0] << 24 | (std::uint32_t) p[1] << 16 | (std::uint32_t) p[2] << 8 | p[3]; }
 
@@ -188,98 +223,180 @@ void walChecksum (bool bigEndian, const std::uint8_t* data, size_t n, std::uint3
     }
 }
 
-// applies every committed transaction of `wal` to the database image `db`; returns false on an inconsistency that
-// SQLite would not silently recover from (the caller fails closed)
-bool applyWal (std::vector<std::uint8_t>& db, const std::vector<std::uint8_t>& wal, std::string& info)
+bool fingerprintOf (const HeldFile& f, bool present, std::uint64_t& vol, std::uint64_t& idx, std::uint64_t& size, std::int64_t& mtime)
 {
-    if (wal.size() < 32) { info = "wal: none"; return true; }
-    const std::uint32_t magic = be32 (wal.data());
-    if ((magic & 0xFFFFFFFEu) != 0x377f0682u || be32 (wal.data() + 4) != 3007000u) { info = "wal: invalid header (ignored, as SQLite does)"; return true; }
-    const bool big = (magic & 1) != 0;
-    const std::uint32_t pageSize = be32 (wal.data() + 8);
-    if (pageSize < 512 || pageSize > 65536 || (pageSize & (pageSize - 1))) { info = "wal: invalid page size (ignored)"; return true; }
-    std::uint32_t s0 = 0, s1 = 0;
-    walChecksum (big, wal.data(), 24, s0, s1);
-    if (s0 != be32 (wal.data() + 24) || s1 != be32 (wal.data() + 28)) { info = "wal: header checksum mismatch (ignored, as SQLite does)"; return true; }
-    const std::uint32_t salt1 = be32 (wal.data() + 16), salt2 = be32 (wal.data() + 20);
-    if (! db.empty())
-    {
-        if (db.size() < 100) return false;
-        std::uint32_t dbPage = (std::uint32_t) db[16] << 8 | db[17]; if (dbPage == 1) dbPage = 65536;
-        if (dbPage != pageSize) { info = "wal: page size differs from the database"; return false; }
-    }
-    std::vector<std::pair<std::uint32_t, size_t>> pending, committed;   // page number -> offset of its data in wal
-    std::uint32_t dbPages = (std::uint32_t) (db.size() / pageSize);
-    size_t frames = 0, commits = 0;
-    const size_t frameSize = 24 + (size_t) pageSize;
-    for (size_t off = 32; off + frameSize <= wal.size(); off += frameSize)
-    {
-        const std::uint8_t* f = wal.data() + off;
-        if (be32 (f + 8) != salt1 || be32 (f + 12) != salt2) break;
-        std::uint32_t c0 = s0, c1 = s1;
-        walChecksum (big, f, 8, c0, c1);
-        walChecksum (big, f + 24, pageSize, c0, c1);
-        if (c0 != be32 (f + 16) || c1 != be32 (f + 20)) break;
-        const std::uint32_t pgno = be32 (f);
-        if (pgno == 0) break;
-        s0 = c0; s1 = c1; ++frames;
-        pending.push_back ({ pgno, off + 24 });
-        if (const std::uint32_t truncate = be32 (f + 4); truncate != 0)
-        {   // commit frame: everything up to here is one committed transaction
-            for (auto& p : pending) committed.push_back (p);
-            pending.clear(); dbPages = truncate; ++commits;
-        }
-    }
-    if (! committed.empty())
-    {
-        db.resize ((size_t) dbPages * pageSize, 0);
-        for (auto& [pgno, at] : committed)
-            if (pgno <= dbPages) std::memcpy (db.data() + (size_t) (pgno - 1) * pageSize, wal.data() + at, pageSize);
-    }
-    info = "wal: " + std::to_string (frames) + " valid frames, " + std::to_string (commits) + " commits applied, " + std::to_string (pending.size()) + " uncommitted ignored";
-    return true;
+    if (! present) { vol = idx = size = 0; mtime = 0; return true; }
+    return f.stat (vol, idx, size, mtime);
+}
+
+void* budgetedAlloc (std::uint64_t n)
+{
+    if (Db::testAllocationGate && ! Db::testAllocationGate (n)) return nullptr;
+    return sqlite3_malloc64 (n);
 }
 } // namespace
 
-DbResult Db::openSnapshot (const fs::RootRegistry& reg, const std::string& rootId, const std::string& relPath, std::string* walInfo)
+DbResult Db::fingerprint (const fs::RootRegistry& reg, const std::string& rootId, const std::string& relPath, Fingerprint& out)
+{
+    std::string p;
+    if (auto r = validatedDbPath (reg, rootId, relPath, p); ! r.ok) return r;
+    HeldFile m, w;
+    const auto mr = m.open (p), wr = w.open (p + "-wal");
+    if (mr == OpenRc::InUse || wr == OpenRc::InUse) return { false, SQLITE_BUSY, "store_in_use" };
+    if (mr == OpenRc::Error || wr == OpenRc::Error) return { false, SQLITE_IOERR, "store_unreadable" };
+    out.mainPresent = mr == OpenRc::Ok; out.walPresent = wr == OpenRc::Ok;
+    if (! fingerprintOf (m, out.mainPresent, out.mainVol, out.mainIdx, out.mainSize, out.mainMtime)
+        || ! fingerprintOf (w, out.walPresent, out.walVol, out.walIdx, out.walSize, out.walMtime)) return { false, SQLITE_IOERR, "store_unreadable" };
+    return {};
+}
+
+DbResult Db::openSnapshot (const fs::RootRegistry& reg, const std::string& rootId, const std::string& relPath, std::string* walInfo,
+                           std::uint64_t budget, Fingerprint* fpOut)
 {
     close();
     std::string p;
     if (auto r = validatedDbPath (reg, rootId, relPath, p); ! r.ok) return r;
-    constexpr std::uint64_t kMax = 2ull << 30;                    // bootstrap bound; larger stores fail closed
-    std::vector<std::uint8_t> main, wal;
-    switch (readWhole (p, main, kMax))
+    auto refuse = [] (int code, const std::string& m) { return DbResult { false, code, m }; };
+    // 1. both files held for the whole snapshot
+    HeldFile main, wal;
+    const auto mr = main.open (p), wr = wal.open (p + "-wal");
+    if (mr == OpenRc::InUse || wr == OpenRc::InUse) return refuse (SQLITE_BUSY, "store_in_use");
+    if (mr == OpenRc::Error || wr == OpenRc::Error) return refuse (SQLITE_IOERR, "store_unreadable");
+    Fingerprint before; before.mainPresent = mr == OpenRc::Ok; before.walPresent = wr == OpenRc::Ok;
+    if (! fingerprintOf (main, before.mainPresent, before.mainVol, before.mainIdx, before.mainSize, before.mainMtime)
+        || ! fingerprintOf (wal, before.walPresent, before.walVol, before.walIdx, before.walSize, before.walMtime)) return refuse (SQLITE_IOERR, "store_unreadable");
+    if (! before.mainPresent) return refuse (SQLITE_NOTFOUND, before.walPresent && before.walSize > 0 ? "wal_without_database" : "store_empty");
+    // 2. main header and sizes, checked against the budget before anything is allocated
+    if (before.mainSize < 100) return refuse (SQLITE_NOTADB, "store_not_a_database");
+    std::uint8_t hdr[100];
+    if (! main.readAt (0, hdr, sizeof hdr)) return refuse (SQLITE_IOERR, "short_read");
+    if (std::memcmp (hdr, "SQLite format 3", 16) != 0) return refuse (SQLITE_NOTADB, "store_not_a_database");
+    std::uint32_t pageSize = (std::uint32_t) hdr[16] << 8 | hdr[17]; if (pageSize == 1) pageSize = 65536;
+    if (pageSize < 512 || pageSize > 65536 || (pageSize & (pageSize - 1)) || before.mainSize % pageSize) return refuse (SQLITE_CORRUPT, "store_inconsistent");
+    if (before.mainSize > budget) return refuse (SQLITE_TOOBIG, "store_exceeds_bootstrap_budget");
+    if (before.walSize > budget) return refuse (SQLITE_TOOBIG, "wal_exceeds_bootstrap_budget");
+    if (testBetweenSnapshotReads) testBetweenSnapshotReads();
+    // 3. stream the WAL: frame headers + one page buffer; record only (page -> offset) of committed frames
+    std::uint64_t dbPages = before.mainSize / pageSize;
+    const std::uint64_t maxPages = budget / pageSize;
+    std::unordered_map<std::uint32_t, std::uint64_t> committed, pending;
+    std::string info = "wal: none";
+    size_t frames = 0, commits = 0;
+    try
     {
-        case ReadRc::Ok: break;
-        case ReadRc::Missing: break;                                // only a WAL can exist after a crash during creation
-        case ReadRc::InUse: return { false, SQLITE_BUSY, "store_in_use" };
-        case ReadRc::TooLarge: return { false, SQLITE_TOOBIG, "store_too_large_for_bootstrap" };
-        case ReadRc::Error: return { false, SQLITE_IOERR, "store_unreadable" };
+        if (before.walPresent && before.walSize > 0)
+        {
+            if (before.walSize < 32) return refuse (SQLITE_CORRUPT, "wal_unverifiable: shorter than its header");
+            std::uint8_t wh[32];
+            if (! wal.readAt (0, wh, sizeof wh)) return refuse (SQLITE_IOERR, "short_read");
+            const std::uint32_t magic = be32 (wh);
+            std::uint32_t s0 = 0, s1 = 0;
+            const bool big = (magic & 1) != 0;
+            walChecksum (big, wh, 24, s0, s1);
+            if ((magic & 0xFFFFFFFEu) != 0x377f0682u || be32 (wh + 4) != 3007000u || be32 (wh + 8) != pageSize
+                || s0 != be32 (wh + 24) || s1 != be32 (wh + 28))
+                return refuse (SQLITE_CORRUPT, "wal_unverifiable: header damaged or inconsistent (committed data could be missing)");
+            const std::uint32_t salt1 = be32 (wh + 16), salt2 = be32 (wh + 20);
+            const std::uint64_t frameSize = 24 + (std::uint64_t) pageSize;
+            auto* page = (std::uint8_t*) budgetedAlloc (frameSize);
+            if (! page) return refuse (SQLITE_NOMEM, "bootstrap_out_of_memory");
+            struct Free { void* p; ~Free() { sqlite3_free (p); } } freePage { page };
+            std::uint64_t off = 32;
+            for (; off + frameSize <= before.walSize; off += frameSize)
+            {
+                if (! wal.readAt (off, page, (size_t) frameSize)) return refuse (SQLITE_IOERR, "short_read");
+                if (be32 (page + 8) != salt1 || be32 (page + 12) != salt2) break;          // end of this WAL generation
+                std::uint32_t c0 = s0, c1 = s1;
+                walChecksum (big, page, 8, c0, c1);
+                walChecksum (big, page + 24, pageSize, c0, c1);
+                const std::uint32_t pgno = be32 (page);
+                if (c0 != be32 (page + 16) || c1 != be32 (page + 20) || pgno == 0) break;   // damaged: examined below
+                if (pgno > maxPages) return refuse (SQLITE_TOOBIG, "wal_exceeds_bootstrap_budget: page " + std::to_string (pgno));
+                s0 = c0; s1 = c1; ++frames;
+                pending[pgno] = off + 24;
+                if (const std::uint32_t truncate = be32 (page + 4); truncate != 0)
+                {
+                    if (truncate > maxPages) return refuse (SQLITE_TOOBIG, "wal_exceeds_bootstrap_budget: commit declares " + std::to_string (truncate) + " pages");
+                    for (auto& [k, v] : pending) committed[k] = v;
+                    pending.clear(); dbPages = truncate; ++commits;
+                }
+                if ((committed.size() + pending.size()) * 64 > budget / 4) return refuse (SQLITE_TOOBIG, "wal_exceeds_bootstrap_budget: frame index");
+            }
+            // anything after the last valid frame: a COMPLETE commit frame of this generation there means an
+            // acknowledged transaction may be lost -> refuse; otherwise it is an interrupted, never-acknowledged tail
+            for (std::uint64_t at = off; at + frameSize <= before.walSize; at += frameSize)
+            {
+                std::uint8_t fh[24];
+                if (! wal.readAt (at, fh, sizeof fh)) return refuse (SQLITE_IOERR, "short_read");
+                if (be32 (fh + 8) == salt1 && be32 (fh + 12) == salt2 && be32 (fh + 4) != 0)
+                    return refuse (SQLITE_CORRUPT, "wal_unverifiable: damaged frame before a complete commit (committed data could be missing)");
+            }
+            info = "wal: " + std::to_string (frames) + " valid frames, " + std::to_string (commits) + " commits applied, "
+                 + std::to_string (pending.size()) + " uncommitted ignored, tail " + std::to_string (before.walSize - off) + " B ignored";
+        }
     }
-    switch (readWhole (p + "-wal", wal, kMax))
-    {
-        case ReadRc::Ok: case ReadRc::Missing: break;
-        case ReadRc::InUse: return { false, SQLITE_BUSY, "store_in_use" };
-        case ReadRc::TooLarge: return { false, SQLITE_TOOBIG, "store_too_large_for_bootstrap" };
-        case ReadRc::Error: return { false, SQLITE_IOERR, "wal_unreadable" };
-    }
-    std::string info;
-    if (! applyWal (main, wal, info)) return { false, SQLITE_CORRUPT, "wal_inconsistent: " + info };
-    if (walInfo) *walInfo = info;
-    if (main.empty()) return { false, SQLITE_NOTFOUND, "store_empty" };
-    if (main.size() < 100 || std::memcmp (main.data(), "SQLite format 3", 16) != 0) return { false, SQLITE_NOTADB, "store_not_a_database" };
-    main[18] = 1; main[19] = 1;                                   // private copy: rollback-journal format for the in-memory image
-    if (sqlite3_open_v2 (":memory:", &db_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK) { close(); return { false, SQLITE_CANTOPEN, "snapshot_open_failed" }; }
-    auto* buf = (unsigned char*) sqlite3_malloc64 (main.size());
-    if (! buf) { close(); return { false, SQLITE_NOMEM, "snapshot_no_memory" }; }
-    std::memcpy (buf, main.data(), main.size());
-    if (const int rc = sqlite3_deserialize (db_, "main", buf, (sqlite3_int64) main.size(), (sqlite3_int64) main.size(), SQLITE_DESERIALIZE_FREEONCLOSE | SQLITE_DESERIALIZE_READONLY); rc != SQLITE_OK)
-    { close(); return { false, rc, "snapshot_deserialize_failed" }; }
+    catch (const std::bad_alloc&) { return refuse (SQLITE_NOMEM, "bootstrap_out_of_memory"); }
+    // 4. one budgeted image: main file + committed pages, deserialized in place (no second copy)
+    const std::uint64_t imageSize = dbPages * pageSize;
+    if (imageSize == 0 || imageSize > budget || imageSize + committed.size() * 64 + pageSize > budget) return refuse (SQLITE_TOOBIG, "store_exceeds_bootstrap_budget");
+    auto* img = (std::uint8_t*) budgetedAlloc (imageSize);
+    if (! img) return refuse (SQLITE_NOMEM, "bootstrap_out_of_memory");
+    bool owned = true;
+    struct Guard { std::uint8_t*& p; bool& own; ~Guard() { if (own) sqlite3_free (p); } } guard { img, owned };
+    const std::uint64_t fromMain = std::min (imageSize, before.mainSize);
+    if (! main.readAt (0, img, (size_t) fromMain)) return refuse (SQLITE_IOERR, "short_read");
+    if (imageSize > fromMain) std::memset (img + fromMain, 0, (size_t) (imageSize - fromMain));
+    for (auto& [pgno, at] : committed)
+        if (pgno <= dbPages && ! wal.readAt (at, img + (std::uint64_t) (pgno - 1) * pageSize, pageSize)) return refuse (SQLITE_IOERR, "short_read");
+    // 5. the files must be exactly as they were when the read started
+    Fingerprint after; after.mainPresent = true; after.walPresent = before.walPresent;
+    if (! fingerprintOf (main, true, after.mainVol, after.mainIdx, after.mainSize, after.mainMtime)
+        || ! fingerprintOf (wal, after.walPresent, after.walVol, after.walIdx, after.walSize, after.walMtime) || ! (after == before))
+        return refuse (SQLITE_BUSY, "store_changed_during_snapshot");
+    Fingerprint byPath;
+    if (auto r = fingerprint (reg, rootId, relPath, byPath); ! r.ok || ! (byPath == before)) return refuse (SQLITE_BUSY, "store_changed_during_snapshot");
+    img[18] = 1; img[19] = 1;                                  // private copy: rollback-journal format for the in-memory image
+    if (sqlite3_open_v2 (":memory:", &db_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK) { close(); return refuse (SQLITE_CANTOPEN, "snapshot_open_failed"); }
+    owned = false;                                             // SQLite owns the buffer from here (freed on close)
+    if (const int rc = sqlite3_deserialize (db_, "main", img, (sqlite3_int64) imageSize, (sqlite3_int64) imageSize, SQLITE_DESERIALIZE_FREEONCLOSE | SQLITE_DESERIALIZE_READONLY); rc != SQLITE_OK)
+    { close(); return refuse (rc, "snapshot_deserialize_failed"); }
     path_ = p;
     exec ("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;");
     std::vector<Row> ok; query ("PRAGMA quick_check", {}, ok);
-    if (ok.empty() || ! std::holds_alternative<std::string> (ok[0][0]) || std::get<std::string> (ok[0][0]) != "ok") { close(); return { false, SQLITE_CORRUPT, "snapshot_corrupt" }; }
+    if (ok.empty() || ! std::holds_alternative<std::string> (ok[0][0]) || std::get<std::string> (ok[0][0]) != "ok") { close(); return refuse (SQLITE_CORRUPT, "snapshot_corrupt"); }
+    if (walInfo) *walInfo = info;
+    if (fpOut) *fpOut = before;
     return {};
+}
+
+// ---- StoreLock
+std::unique_ptr<StoreLock> StoreLock::acquire (const std::string& dbPath, std::string& error)
+{
+    std::unique_ptr<StoreLock> l (new StoreLock());
+#ifdef _WIN32
+    const int n = MultiByteToWideChar (CP_UTF8, 0, dbPath.c_str(), -1, nullptr, 0);
+    std::wstring w ((size_t) n, L'\0'); MultiByteToWideChar (CP_UTF8, 0, dbPath.c_str(), -1, w.data(), n);
+    HANDLE h = CreateFileW (w.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) { error = GetLastError() == ERROR_SHARING_VIOLATION ? "store_in_use" : "store_unreadable"; return nullptr; }
+    OVERLAPPED ov {}; ov.Offset = 0; ov.OffsetHigh = 0x7FFF0000;   // far beyond SQLite's lock bytes and any file size
+    if (! LockFileEx (h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov)) { CloseHandle (h); error = "store_in_use"; return nullptr; }
+    l->native_ = (std::intptr_t) h;
+#else
+    const int fd = ::open (dbPath.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) { error = "store_unreadable"; return nullptr; }
+    if (::flock (fd, LOCK_EX | LOCK_NB) != 0) { ::close (fd); error = "store_in_use"; return nullptr; }
+    l->native_ = fd;
+#endif
+    return l;
+}
+
+StoreLock::~StoreLock()
+{
+#ifdef _WIN32
+    if (native_ != -1) CloseHandle ((HANDLE) native_);   // closing the handle releases the lock
+#else
+    if (native_ >= 0) ::close ((int) native_);
+#endif
 }
 
 Db::Checkpoint Db::checkpoint()

@@ -533,39 +533,62 @@ const Root* writableRoot (const RootRegistry& reg, const std::string& rootId, St
     if (auto s = reg.revalidate(); ! s.ok) { st = s; return nullptr; }
     return root;
 }
-Status deleteTreeWin (HANDLE dir, int depth)
+// N13 SLD-G1a-019: owned-tree cleanup and publication never act on content the app did not create. An entry is
+// removed (or published) only if it is not a link/reparse point, not a protected identity, has a single link (files),
+// and was CREATED after the owned folder itself. Anything moved in keeps its older creation time and is retained and
+// reported, never descended into. Each entry is checked and removed through one handle opened WITHOUT delete sharing,
+// so nobody can move, rename or delete it between the check and the removal.
+std::uint64_t birthOf (HANDLE h)
 {
-    if (depth > 64) return Status::fail ("too_deep");
-    struct Entry { std::wstring name; bool isDir; };
-    std::vector<Entry> entries;
+    BY_HANDLE_FILE_INFORMATION bi {};
+    if (! GetFileInformationByHandle (h, &bi)) return 0;
+    return (std::uint64_t) bi.ftCreationTime.dwHighDateTime << 32 | bi.ftCreationTime.dwLowDateTime;
+}
+struct OwnedWalk { const RootRegistry& reg; std::uint64_t ownerBirth; bool remove; std::vector<std::string> foreign; };
+void keepForeign (OwnedWalk& w, const std::string& rel, const char* why) { w.foreign.push_back (rel + " (" + why + ")"); }
+bool walkOwnedWin (OwnedWalk& w, HANDLE dir, const std::string& prefix, int depth, const std::wstring& skip = {})
+{
+    if (depth > 64) { keepForeign (w, prefix, "too deep"); return false; }
+    std::vector<std::wstring> names;
     std::vector<std::uint8_t> buf (64 * 1024);
-    bool first = true;
-    for (;;)
+    for (bool first = true;; first = false)
     {
         if (! GetFileInformationByHandleEx (dir, first ? FileFullDirectoryRestartInfo : FileFullDirectoryInfo, buf.data(), (DWORD) buf.size()))
         {
             if (GetLastError() == ERROR_NO_MORE_FILES) break;
-            return Status::fail ("enumerate_failed");
+            keepForeign (w, prefix, "enumeration failed"); return false;
         }
-        first = false;
         for (auto* e = reinterpret_cast<FILE_FULL_DIR_INFO*> (buf.data());; e = reinterpret_cast<FILE_FULL_DIR_INFO*> (reinterpret_cast<std::uint8_t*> (e) + e->NextEntryOffset))
         {
             std::wstring n (e->FileName, e->FileNameLength / sizeof (wchar_t));
-            if (n != L"." && n != L"..")
-                entries.push_back ({ n, (e->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) && ! (e->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) });
+            if (n != L"." && n != L".." && n != skip) names.push_back (n);
             if (e->NextEntryOffset == 0) break;
         }
     }
-    for (auto& e : entries)
+    bool clean = true;
+    for (auto& n : names)
     {
-        Handle h = openRel (dir, e.name, DELETE | FILE_READ_ATTRIBUTES | (e.isDir ? FILE_LIST_DIRECTORY : 0), kFILE_OPEN, e.isDir ? kFILE_DIRECTORY_FILE : 0,
-                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
-        if (! h.valid()) return Status::fail ("open_failed", narrowW (e.name));
-        DWORD a = 0; FileIdentity id; identityOf (h.h, id, &a);
-        if (e.isDir && ! (a & FILE_ATTRIBUTE_REPARSE_POINT)) { if (auto s = deleteTreeWin (h.h, depth + 1); ! s.ok) return s; }
-        if (! deleteByHandle (h.h)) return Status::fail ("delete_failed", narrowW (e.name));
+        const std::string rel = prefix + narrowW (n);
+        Handle h = openRel (dir, n, DELETE | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY, kFILE_OPEN, 0, FILE_SHARE_READ | FILE_SHARE_WRITE);
+        if (! h.valid()) { keepForeign (w, rel, "busy or unreadable"); clean = false; continue; }
+        DWORD a = 0, links = 0; FileIdentity id;
+        if (! identityOf (h.h, id, &a, &links)) { keepForeign (w, rel, "identity unavailable"); clean = false; continue; }
+        if (a & FILE_ATTRIBUTE_REPARSE_POINT) { keepForeign (w, rel, "link"); clean = false; continue; }
+        const bool isDir = (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        if (isDir && w.reg.isProtected (id)) { keepForeign (w, rel, "protected identity"); clean = false; continue; }
+        if (! isDir && links != 1) { keepForeign (w, rel, "multiple links"); clean = false; continue; }
+        const auto b = birthOf (h.h);
+        if (b == 0 || b < w.ownerBirth) { keepForeign (w, rel, "not created by the app"); clean = false; continue; }
+        if (isDir && ! walkOwnedWin (w, h.h, rel + "/", depth + 1)) { clean = false; continue; }
+        if (w.remove && ! deleteByHandle (h.h)) { keepForeign (w, rel, "delete failed"); clean = false; }
     }
-    return Status::good();
+    return clean;
+}
+std::string residueText (const std::vector<std::string>& f)
+{
+    std::string d; for (size_t i = 0; i < f.size() && i < 20; ++i) d += (i ? "; " : "") + f[i];
+    if (f.size() > 20) d += "; +" + std::to_string (f.size() - 20) + " more";
+    return d;
 }
 } // namespace
 
@@ -698,7 +721,14 @@ Status SafeWriter::removeOwnedTree (const std::string& rootId, const std::string
     if (! h.valid()) return Status::fail ("missing", rel);
     DWORD a = 0; FileIdentity id;
     if (! sld::fs::identityOf (h.h, id, &a) || id != expected || (a & FILE_ATTRIBUTE_REPARSE_POINT)) return Status::fail ("not_owned", rel);
-    if (auto s = deleteTreeWin (h.h, 0); ! s.ok) return s;
+    if (reg_.isProtected (id)) return Status::fail ("protected_identity", rel);
+    const auto owner = birthOf (h.h);
+    if (owner == 0) return Status::fail ("cleanup_unverifiable", rel);
+    OwnedWalk w { reg_, owner, true, {} };
+    if (! walkOwnedWin (w, h.h, rel + "/", 0, widen (".sld-owned")))
+        return Status::fail ("foreign_residue_retained", residueText (w.foreign));   // marker kept: ownership stays provable
+    Handle m = openRel (h.h, widen (".sld-owned"), DELETE | FILE_READ_ATTRIBUTES, kFILE_OPEN, kFILE_NON_DIRECTORY_FILE, 0);
+    if (m.valid() && ! deleteByHandle (m.h)) return Status::fail ("delete_failed", rel + "/.sld-owned");
     return deleteByHandle (h.h) ? Status::good() : Status::fail ("delete_failed", rel);
 }
 
@@ -711,10 +741,19 @@ Status SafeWriter::publishOwned (const std::string& rootId, const std::string& f
     OpenedParent from, to;
     if (auto s = openParentChain (reg_, *root, fc, false, from); ! s.ok) return s;
     if (auto s = openParentChain (reg_, *root, tc, true, to); ! s.ok) return s;
-    Handle h = openRel (from.dir.h, from.leaf, DELETE | FILE_READ_ATTRIBUTES, kFILE_OPEN, 0, kLockShare);
+    Handle h = openRel (from.dir.h, from.leaf, DELETE | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY, kFILE_OPEN, 0, kLockShare);
     if (! h.valid()) return Status::fail ("missing", fromRel);
-    DWORD a = 0; FileIdentity id;
-    if (! sld::fs::identityOf (h.h, id, &a) || id != expected || (a & FILE_ATTRIBUTE_REPARSE_POINT)) return Status::fail ("not_owned", fromRel);
+    DWORD a = 0, links = 0; FileIdentity id;
+    if (! sld::fs::identityOf (h.h, id, &a, &links) || id != expected || (a & FILE_ATTRIBUTE_REPARSE_POINT)) return Status::fail ("not_owned", fromRel);
+    if (reg_.isProtected (id)) return Status::fail ("protected_identity", fromRel);
+    if (a & FILE_ATTRIBUTE_DIRECTORY)
+    {   // N13 SLD-G1a-019: only a tree the app created is published; moved-in content (a protected source included) is refused
+        const auto owner = birthOf (h.h);
+        if (owner == 0) return Status::fail ("publish_unverifiable", fromRel);
+        OwnedWalk w { reg_, owner, false, {} };
+        if (! walkOwnedWin (w, h.h, fromRel + "/", 0)) return Status::fail ("foreign_content", residueText (w.foreign));
+    }
+    else if (links != 1) return Status::fail ("multiple_links", fromRel);
     if (! containedWin (to.dir.h, root->identity)) return Status::fail ("containment_changed", toRel);
     const LONG rs = renameRelative (h.h, to.dir.h, to.leaf, false);
     if (rs < 0) return Status::fail (rs == kSTATUS_OBJECT_NAME_COLLISION ? "exists" : "publish_failed", toRel);
@@ -1027,30 +1066,66 @@ Status openParentP (const RootRegistry& reg, const Root& root, const std::vector
     out = std::move (cur);
     return Status::good();
 }
-Status deleteTreeP (int dirfd, int depth)
+// N13 SLD-G1a-019 (see the Windows notes): an entry is removed or published only if it is not a link, not a
+// protected identity, has a single link (files) and was BORN (statx birth time) after the owned folder. Moved-in
+// content keeps its older birth time and is retained and reported. A directory is removed with rmdir semantics only
+// after its own content was removed, so anything moved into it meanwhile stays. Linux limit (disclosed): a FILE name
+// could be replaced between its check and its unlink; Windows removes through the checked handle itself.
+bool birthNs (int dirfd, const char* name, int flags, struct statx& sx, long long& ns)
 {
-    if (depth > 64) return Status::fail ("too_deep");
+#if defined(__linux__) && defined(STATX_BTIME)
+    if (::statx (dirfd, name, flags | AT_SYMLINK_NOFOLLOW, STATX_TYPE | STATX_INO | STATX_NLINK | STATX_BTIME, &sx) != 0) return false;
+    if (! (sx.stx_mask & STATX_BTIME)) return false;
+    ns = (long long) sx.stx_btime.tv_sec * 1000000000LL + sx.stx_btime.tv_nsec;
+    return true;
+#else
+    (void) dirfd; (void) name; (void) flags; (void) sx; (void) ns; return false;
+#endif
+}
+struct OwnedWalkP { const RootRegistry& reg; long long ownerBirth; bool remove; std::vector<std::string> foreign; };
+void keepForeignP (OwnedWalkP& w, const std::string& rel, const char* why) { w.foreign.push_back (rel + " (" + why + ")"); }
+bool walkOwnedP (OwnedWalkP& w, int dirfd, const std::string& prefix, int depth, const std::string& skip = {})
+{
+    if (depth > 64) { keepForeignP (w, prefix, "too deep"); return false; }
     const int dupfd = ::dup (dirfd);
-    if (dupfd < 0) return Status::fail ("dup_failed");
+    if (dupfd < 0) { keepForeignP (w, prefix, "enumeration failed"); return false; }
     DIR* d = ::fdopendir (dupfd);
-    if (! d) { ::close (dupfd); return Status::fail ("enumerate_failed"); }
+    if (! d) { ::close (dupfd); keepForeignP (w, prefix, "enumeration failed"); return false; }
     std::vector<std::string> names;
-    while (auto* e = ::readdir (d)) { const std::string n = e->d_name; if (n != "." && n != "..") names.push_back (n); }
+    while (auto* e = ::readdir (d)) { const std::string n = e->d_name; if (n != "." && n != ".." && n != skip) names.push_back (n); }
     ::closedir (d);
+    bool clean = true;
     for (auto& n : names)
     {
-        struct stat st {};
-        if (::fstatat (dirfd, n.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
-        if (S_ISDIR (st.st_mode))
+        const std::string rel = prefix + n;
+        struct statx sx {}; long long born = 0;
+        if (! birthNs (dirfd, n.c_str(), 0, sx, born)) { keepForeignP (w, rel, "birth time unavailable"); clean = false; continue; }
+        if (S_ISLNK (sx.stx_mode)) { keepForeignP (w, rel, "link"); clean = false; continue; }
+        if (S_ISDIR (sx.stx_mode))
         {
             Fd sub (::openat (dirfd, n.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
-            if (! sub.valid()) return Status::fail ("open_failed", n);
-            if (auto s = deleteTreeP (sub.fd, depth + 1); ! s.ok) return s;
-            if (::unlinkat (dirfd, n.c_str(), AT_REMOVEDIR) != 0) return Status::fail ("delete_failed", n);
+            struct stat st {};
+            if (! sub.valid() || ::fstat (sub.fd, &st) != 0 || st.st_ino != sx.stx_ino) { keepForeignP (w, rel, "changed"); clean = false; continue; }
+            if (w.reg.isProtected (identityOf (st))) { keepForeignP (w, rel, "protected identity"); clean = false; continue; }
+            if (born < w.ownerBirth) { keepForeignP (w, rel, "not created by the app"); clean = false; continue; }
+            if (! walkOwnedP (w, sub.fd, rel + "/", depth + 1)) { clean = false; continue; }
+            if (w.remove && ::unlinkat (dirfd, n.c_str(), AT_REMOVEDIR) != 0) { keepForeignP (w, rel, "not removed (changed)"); clean = false; }
         }
-        else if (::unlinkat (dirfd, n.c_str(), 0) != 0) return Status::fail ("delete_failed", n);   // links removed as links
+        else if (S_ISREG (sx.stx_mode))
+        {
+            if (sx.stx_nlink != 1) { keepForeignP (w, rel, "multiple links"); clean = false; continue; }
+            if (born < w.ownerBirth) { keepForeignP (w, rel, "not created by the app"); clean = false; continue; }
+            if (w.remove && ::unlinkat (dirfd, n.c_str(), 0) != 0) { keepForeignP (w, rel, "delete failed"); clean = false; }
+        }
+        else { keepForeignP (w, rel, "special file"); clean = false; }
     }
-    return Status::good();
+    return clean;
+}
+std::string residueTextP (const std::vector<std::string>& f)
+{
+    std::string d; for (size_t i = 0; i < f.size() && i < 20; ++i) d += (i ? "; " : "") + f[i];
+    if (f.size() > 20) d += "; +" + std::to_string (f.size() - 20) + " more";
+    return d;
 }
 } // namespace
 
@@ -1162,10 +1237,16 @@ Status SafeWriter::removeOwnedTree (const std::string& rootId, const std::string
     struct stat e {};
     if (! h.valid() || ::fstat (h.fd, &e) != 0) return Status::fail ("missing", rel);
     if (sld::fs::identityOf (e) != expected) return Status::fail ("not_owned", rel);
-    if (auto s = deleteTreeP (h.fd, 0); ! s.ok) return s;
+    if (reg_.isProtected (sld::fs::identityOf (e))) return Status::fail ("protected_identity", rel);
+    struct statx sx {}; long long owner = 0;
+    if (! birthNs (h.fd, "", AT_EMPTY_PATH, sx, owner)) return Status::fail ("cleanup_unverifiable", rel + " (birth time unavailable)");
+    OwnedWalkP w { reg_, owner, true, {} };
+    if (! walkOwnedP (w, h.fd, rel + "/", 0, ".sld-owned"))
+        return Status::fail ("foreign_residue_retained", residueTextP (w.foreign));   // marker kept: ownership stays provable
+    ::unlinkat (h.fd, ".sld-owned", 0);
     struct stat again {};
     if (::fstatat (parent.fd, comps.back().c_str(), &again, AT_SYMLINK_NOFOLLOW) != 0 || sld::fs::identityOf (again) != expected) return Status::fail ("not_owned", rel);
-    return ::unlinkat (parent.fd, comps.back().c_str(), AT_REMOVEDIR) == 0 ? Status::good() : Status::fail ("delete_failed", rel);
+    return ::unlinkat (parent.fd, comps.back().c_str(), AT_REMOVEDIR) == 0 ? Status::good() : Status::fail ("foreign_residue_retained", rel + " (not empty)");
 }
 
 Status SafeWriter::publishOwned (const std::string& rootId, const std::string& fromRel, const std::string& toRel, const FileIdentity& expected) const
@@ -1180,6 +1261,17 @@ Status SafeWriter::publishOwned (const std::string& rootId, const std::string& f
     struct stat e {};
     if (::fstatat (from.fd, fc.back().c_str(), &e, AT_SYMLINK_NOFOLLOW) != 0) return Status::fail ("missing", fromRel);
     if (S_ISLNK (e.st_mode) || sld::fs::identityOf (e) != expected) return Status::fail ("not_owned", fromRel);
+    if (reg_.isProtected (sld::fs::identityOf (e))) return Status::fail ("protected_identity", fromRel);
+    if (S_ISDIR (e.st_mode))
+    {   // N13 SLD-G1a-019: only a tree the app created is published; moved-in content (a protected source included) is refused
+        Fd h (::openat (from.fd, fc.back().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        struct stat hs {}; struct statx sx {}; long long owner = 0;
+        if (! h.valid() || ::fstat (h.fd, &hs) != 0 || sld::fs::identityOf (hs) != expected) return Status::fail ("not_owned", fromRel);
+        if (! birthNs (h.fd, "", AT_EMPTY_PATH, sx, owner)) return Status::fail ("publish_unverifiable", fromRel);
+        OwnedWalkP w { reg_, owner, false, {} };
+        if (! walkOwnedP (w, h.fd, fromRel + "/", 0)) return Status::fail ("foreign_content", residueTextP (w.foreign));
+    }
+    else if (e.st_nlink != 1) return Status::fail ("multiple_links", fromRel);
     if (! containedPosix (to.fd, root->identity) || ! containedPosix (from.fd, root->identity)) return Status::fail ("containment_changed", toRel);
 #if defined(__linux__) && defined(SYS_renameat2)
     if (::syscall (SYS_renameat2, from.fd, fc.back().c_str(), to.fd, tc.back().c_str(), 1u /* RENAME_NOREPLACE */) != 0)

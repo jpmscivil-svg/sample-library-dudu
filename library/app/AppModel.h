@@ -35,6 +35,8 @@ public:
     worker::WorkerPool& pool() { return *pool_; }
     // Test hook: runs after a new root's row is committed and before anything else (crash-consistency tests).
     std::function<void()> testAfterRootCommit;
+    std::function<void()> testAfterSnapshot;      // test hook: after the bootstrap snapshot, before the writable open
+    std::uint64_t snapshotBudget = store::Db::kBootstrapBudget;
     const store::Db::Checkpoint& lastCheckpoint() const { return lastCheckpoint_; }
     const std::string& bootstrapWal() const { return bootWal_; }     // what the bootstrap snapshot recovered from the WAL
 
@@ -43,12 +45,13 @@ private:
     std::string dataDir_, appDir_, exe_;
     fs::RootRegistry reg_;
     std::unique_ptr<fs::SafeWriter> writer_;
+    std::unique_ptr<store::StoreLock> storeLock_;  // declared first: released only after every store has closed
     store::UserData ud_;
     store::Index idx_;
     std::unique_ptr<worker::WorkerPool> pool_;
     std::vector<RootRow> failed_;
     store::Db::Checkpoint lastCheckpoint_;
     std::string bootWal_;
-    std::set<std::string> bootIds_;
+    std::vector<std::string> bootRoots_;          // complete root records seen by the bootstrap snapshot
 };
 } // namespace sld::app

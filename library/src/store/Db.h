@@ -5,6 +5,8 @@
 #include "fs/SafeWriter.h"
 #include <cstdint>
 #include <optional>
+#include <functional>
+#include <memory>
 #include <string>
 #include <variant>
 #include <vector>
@@ -34,12 +36,29 @@ public:
 
     // Opens (creating if needed) `relPath` inside the data root `rootId` of `reg`.
     DbResult open (const fs::RootRegistry& reg, const std::string& rootId, const std::string& relPath);
-    // N11 SLD-G1a-018: a private, read-only, in-memory snapshot of the database as SQLite itself would recover it: the
-    // main file plus every COMMITTED transaction in the -wal (frames validated by salt and cumulative checksum; a torn
-    // or foreign tail is ignored exactly as SQLite ignores it). The -shm is never used. Nothing is created, locked or
-    // written anywhere (the data folder may be inside a tree whose protection is being decided). On Windows the files
-    // are read with a deny-write share mode, so a live writer (another instance) makes the snapshot fail: store_in_use.
-    DbResult openSnapshot (const fs::RootRegistry& reg, const std::string& rootId, const std::string& relPath, std::string* walInfo = nullptr);
+    // N11 SLD-G1a-018 / N13 SLD-G1a-020: a private, read-only, in-memory snapshot of the database as SQLite would
+    // recover it: the main file plus every COMMITTED transaction in the -wal (salts + cumulative checksums). Nothing is
+    // created, locked or written. Both files are held open for the whole read (Windows: deny-write, so a live writer
+    // gives store_in_use) and must be unchanged afterwards. Every size is checked against `budgetBytes` BEFORE any
+    // allocation (image + frame index + one page; the WAL is streamed, never copied). The snapshot is REFUSED - never
+    // silently accepted - when committed data could be missing: a non-empty WAL whose header cannot be verified, or a
+    // complete commit frame of the current WAL generation at or after the first damaged frame. A torn tail that holds
+    // no complete commit (an interrupted, never acknowledged transaction) is ignored, exactly as SQLite ignores it.
+    struct Fingerprint
+    {
+        bool mainPresent = false, walPresent = false;
+        std::uint64_t mainVol = 0, mainIdx = 0, mainSize = 0, walVol = 0, walIdx = 0, walSize = 0;
+        std::int64_t mainMtime = 0, walMtime = 0;
+        bool operator== (const Fingerprint& o) const;
+        std::string text() const;
+    };
+    static constexpr std::uint64_t kBootstrapBudget = 256ull << 20;   // within the owner-approved 800 MB UI budget
+    DbResult openSnapshot (const fs::RootRegistry& reg, const std::string& rootId, const std::string& relPath, std::string* walInfo = nullptr,
+                           std::uint64_t budgetBytes = kBootstrapBudget, Fingerprint* fingerprintOut = nullptr);
+    static DbResult fingerprint (const fs::RootRegistry& reg, const std::string& rootId, const std::string& relPath, Fingerprint& out);
+    // Test hooks: called between reading the main file and the -wal; allocation gate (return false = allocation fails)
+    static std::function<void()> testBetweenSnapshotReads;
+    static std::function<bool (std::uint64_t)> testAllocationGate;
     // N11 SLD-G1a-018: TRUNCATE checkpoint with its real outcome (sqlite3_wal_checkpoint_v2), not only a return code.
     struct Checkpoint { int rc = 0; int busy = 0; int logFrames = -1; int checkpointed = -1; bool complete() const { return rc == 0 && busy == 0 && logFrames == checkpointed; } };
     Checkpoint checkpoint();
@@ -86,4 +105,20 @@ private:
 
 // Returns the absolute OS path of rootId/relPath after validating every component and the files SQLite will touch.
 DbResult validatedDbPath (const fs::RootRegistry& reg, const std::string& rootId, const std::string& relPath, std::string& outPath);
+// N13 SLD-G1a-020: one session per store, held from BEFORE the bootstrap snapshot until the session ends, so no other
+// instance can change the root authority between the snapshot and the writable open. Taken on the existing database
+// file without writing it: Windows LockFileEx on a byte far beyond any SQLite lock range; POSIX flock (independent of
+// SQLite's fcntl locks).
+class StoreLock
+{
+public:
+    static std::unique_ptr<StoreLock> acquire (const std::string& dbPath, std::string& error);
+    ~StoreLock();
+    StoreLock (const StoreLock&) = delete;
+    StoreLock& operator= (const StoreLock&) = delete;
+private:
+    StoreLock() = default;
+    std::intptr_t native_ = -1;
+};
+
 } // namespace sld::store

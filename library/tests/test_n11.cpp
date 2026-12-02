@@ -66,6 +66,15 @@ int child (int argc, char** argv)
         m.addSource (argv[4]);
         return 3;                                   // not reached when the commit succeeded
     }
+    if (argc >= 6 && std::string (argv[2]) == "n13-two-commits-then-exit")
+    {   // two committed root transactions left in the WAL (the second is added from inside the first one's hook)
+        app::AppModel m; std::string err;
+        if (! m.open (argv[3], kExe, err)) { std::fprintf (stderr, "child open: %s\n", err.c_str()); return 2; }
+        int n = 0; const std::string second = argv[5];
+        m.testAfterRootCommit = [&] { if (++n == 1) m.addSource (second); else { std::fflush (nullptr); std::_Exit (0); } };
+        m.addSource (argv[4]);
+        return 3;
+    }
     return 64;
 }
 struct InstallChild { InstallChild() { sldt::childEntry = &child; } } installChild;
@@ -265,8 +274,9 @@ TEST (N11, R018_TornAndForeignWalNeverYieldsAPartialRootSet)
     // the commit frame torn (last frame cut): the transaction never committed; no root, but no partial state either
     const auto torn = variant ("torn_commit_frame", [n] (const fsys::path& p) { fsys::resize_file (p, n - 100); });
     CHECK (torn.find ("opened sources=0") == 0);
-    // WAL header damaged: SQLite itself would ignore the whole WAL; the bootstrap does the same (committed main file)
-    CHECK (variant ("bad_header", [] (const fsys::path& p) { std::fstream f (p, std::ios::binary | std::ios::in | std::ios::out); f.seekp (0); f.write ("XXXX", 4); }).find ("opened sources=0") == 0);
+    // WAL header damaged: SQLite would ignore the whole WAL, but it may have held an acknowledged root -> N13
+    // SLD-G1a-020: the bootstrap refuses to start rather than run with possibly incomplete protection
+    CHECK (variant ("bad_header", [] (const fsys::path& p) { std::fstream f (p, std::ios::binary | std::ios::in | std::ios::out); f.seekp (0); f.write ("XXXX", 4); }).find ("refused") == 0);
 }
 
 TEST (N11, R018_ASecondConnectionCannotHideARootOrShareTheStore)
