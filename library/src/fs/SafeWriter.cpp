@@ -871,23 +871,33 @@ Status SafeWriter::publishOwned (const std::string& rootId, const std::string& f
     if (rs < 0) return Status::fail ("publish_failed", privRel);
     if (testHook) testHook ("published");
     std::string where = privRel;
+    std::vector<Handle> held;
     auto back = [&] (const std::string& code, const std::string& why) -> Status
     {
+        held.clear();
         const LONG rb = renameRelative (h.h, from.dir.h, from.leaf, false);
         if (rb >= 0) return Status::fail (code, why + " (moved back to " + fromRel + ")");
+        if (where == toRel)
+        {   // never left at the export name: a fresh private name in the destination folder (no-replace)
+            const std::string fresh = ".sld-pub-" + randomToken();
+            if (renameRelative (h.h, to.dir.h, widen (fresh), false) >= 0)
+                where = (tc.size() > 1 ? toRel.substr (0, toRel.size() - tc.back().size()) : std::string()) + fresh;
+        }
         return Status::fail ("publish_rollback_failed", code + ": " + why + "; NOT moved back (" + (rb == kSTATUS_OBJECT_NAME_COLLISION ? std::string ("the original name is now taken") : std::string ("move failed"))
                                                          + ") - the publication is retained at " + where + ", nothing was replaced or deleted");
     };
     if (! containedWin (to.dir.h, root->identity)) return back ("containment_changed", toRel + " (after publish)");
     if (auto s = validate(); ! s.ok) return back ("foreign_content", s.detail + " (inserted during publication)");
-    std::vector<Handle> held;
-    if (auto s = contentCheckWin (h.h, to.dir.h, widen (privName), isDir, l.entries, inside, toRel, &held); ! s.ok) return back ("content_changed", s.detail);
+    // a single file stays open deny-write (rename allowed) from its hash until after the final rename; NTFS does not
+    // rename a FOLDER while files inside it are open, so a folder's files are re-hashed once more after the rename
+    if (auto s = contentCheckWin (h.h, to.dir.h, widen (privName), isDir, l.entries, inside, toRel, isDir ? nullptr : &held); ! s.ok) return back ("content_changed", s.detail);
     if (testHook) testHook ("publish_verified");
     const LONG rf = renameRelative (h.h, to.dir.h, to.leaf, false);
     if (rf < 0) return back (rf == kSTATUS_OBJECT_NAME_COLLISION ? "exists" : "publish_failed", toRel);
     where = toRel;
     if (! containedWin (to.dir.h, root->identity)) return back ("containment_changed", toRel + " (after publish)");
     if (auto s = validate(); ! s.ok) return back ("foreign_content", s.detail + " (inserted during publication)");
+    if (isDir) { if (auto s = contentCheckWin (h.h, to.dir.h, to.leaf, true, l.entries, inside, toRel); ! s.ok) return back ("content_changed", s.detail); }
     held.clear();
     ledgerMoved (rootId, fromRel, toRel, l, inside);
     return Status::good();
@@ -1553,6 +1563,12 @@ Status SafeWriter::publishOwned (const std::string& rootId, const std::string& f
             return Status::fail ("publish_rollback_failed", code + ": " + why + "; moved, but " + fromRel + " no longer names the publication - nothing was replaced or deleted");
         }
         const int e2 = errno;
+        if (where == toRel)
+        {   // never left at the export name: a fresh private name in the destination folder (no-replace)
+            const std::string fresh = ".sld-pub-" + randomToken();
+            if (::syscall (SYS_renameat2, to.fd, curName.c_str(), to.fd, fresh.c_str(), 1u /* RENAME_NOREPLACE */) == 0)
+            { curName = fresh; where = (tc.size() > 1 ? toRel.substr (0, toRel.size() - tc.back().size()) : std::string()) + fresh; }
+        }
         return Status::fail ("publish_rollback_failed", code + ": " + why + "; NOT moved back (" + (e2 == EEXIST ? std::string ("the original name is now taken") : std::string ("move failed: ") + std::strerror (e2))
                                                          + ") - the publication is retained at " + where + ", nothing was replaced or deleted");
     };
@@ -1565,6 +1581,7 @@ Status SafeWriter::publishOwned (const std::string& rootId, const std::string& f
     curName = tc.back(); where = toRel;
     if (! containedPosix (to.fd, root->identity)) return back ("containment_changed", toRel + " (after publish)");
     if (auto s = validate (to.fd, curName, toRel); ! s.ok) return back ("foreign_content", s.detail + " (inserted during publication)");
+    if (auto s = contentCheckP (to.fd, curName, isDir, l.entries, inside, toRel); ! s.ok) return back ("content_changed", s.detail);
 #endif
     ledgerMoved (rootId, fromRel, toRel, l, inside);
     return Status::good();
