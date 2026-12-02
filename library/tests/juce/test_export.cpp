@@ -638,7 +638,7 @@ TEST (Export, ADV18_ArchiveChangedAfterVerificationIsPublished)
     World W ("x-adv18-postverify");
     auto B = buildKit (W);
     kit::Exporter x (W.reg, *W.w, *W.pool, "data");
-    fsys::path stagedDir; std::string verified;
+    fsys::path stagedDir; std::string verified; bool appended = false;
     x.testHook = [&] (const std::string& stage, const std::string& abs)
     {
         if (stage == "staged") stagedDir = fsys::path (abs);
@@ -771,4 +771,91 @@ TEST (Export, ADV18_ArchiveEqualsCoreWithDuplicatesAndNameCollisions)
     sldt::note ("entries", names);
     sldt::note ("copied_shared", std::to_string (res.copied) + " / " + std::to_string (res.shared));
     CHECK (! a.empty()); CHECK (a == b);
+}
+
+// ================================================================================================= ADV18R3 (N18 review, round 3)
+// Independent adversarial review of 2c86974. A test that demonstrates a counterexample FAILS against 2c86974.
+namespace
+{
+void r3Notes (const kit::ExportResult& r, const std::string& tag)
+{
+    for (auto& i : r.issues) sldt::note (tag + "_issue", i.where + " " + i.code + " " + i.detail.substr (0, 220));
+    for (auto& i : r.retained) sldt::note (tag + "_retained", i.where + " " + i.code + " " + i.detail.substr (0, 220));
+}
+std::string r3Bytes (const fsys::path& p) { std::ifstream f (p, std::ios::binary); return std::string ((std::istreambuf_iterator<char> (f)), {}); }
+} // namespace
+
+// ADV18R3-1 (G6, end to end). The archive is re-hashed only after it is visible under the export name. If that check
+// fails and the private original name is occupied meanwhile (same-user process), the move back is refused (correctly,
+// no replace) and the UNVERIFIED archive stays under the user's export name; the export reports failure.
+TEST (Export, ADV18R3_BlockedMoveBackLeavesAnUnverifiedArchiveAtTheExportName)
+{
+    World W ("x-r3-rbblock");
+    auto B = buildKit (W);
+    kit::Exporter x (W.reg, *W.w, *W.pool, "data");
+    fsys::path stagedDir; std::string verified; bool appended = false;
+    x.testHook = [&] (const std::string& stage, const std::string& abs)
+    {
+        if (stage == "staged") stagedDir = fsys::path (abs);
+        if (stage == "scratch") verified = r3Bytes (stagedDir / "kit.dudukitz");
+    };
+    W.w->testHook = [&] (const std::string& at)
+    {
+        if (at != "published" || stagedDir.empty()) return;
+        // N18 adaptation: the publication now sits under its private ".sld-pub-*" name here (see test_adversarial_n18r3)
+        fsys::path priv; for (auto& e : fsys::directory_iterator (W.exp1)) if (e.path().filename().string().rfind (".sld-pub-", 0) == 0) priv = e.path();
+        { std::ofstream o (priv, std::ios::binary | std::ios::app); o << "FOREIGN BYTES"; o.flush(); appended = ! priv.empty() && o.good(); }
+        { std::ofstream o (stagedDir / "kit.dudukitz", std::ios::binary); o << "occupies the private name"; }
+    };
+    auto r = x.monolith (B.kit, "exp1", "Blocked.dudukitz");
+    W.w->testHook = nullptr;
+    r3Notes (r, "monolith");
+    const bool there = fsys::exists (W.exp1 / "Blocked.dudukitz");
+    sldt::note ("export", r.ok ? "ok" : "refused");
+    sldt::note ("foreign_append", appended ? "written (POSIX: no deny-write)" : "denied (the archive is held deny-write)");
+    sldt::note ("export_name", there ? (r3Bytes (W.exp1 / "Blocked.dudukitz") == verified ? "verified bytes" : "UNVERIFIED bytes (" + std::to_string (fsys::file_size (W.exp1 / "Blocked.dudukitz")) + " B)") : "(nothing)");
+    if (appended) CHECK (! r.ok);
+    CHECK (! there || r3Bytes (W.exp1 / "Blocked.dudukitz") == verified);
+}
+
+// held (G6): a staged sample changed in place right AFTER the rename of the collected folder (before the content
+// check) - the folder is moved back, nothing is published, the staging is cleaned (the changed file is the app's own)
+TEST (Export, ADV18R3_CollectedSampleChangedAfterTheRenameIsMovedBack)
+{
+    World W ("x-r3-collected");
+    auto B = buildKit (W);
+    kit::Exporter x (W.reg, *W.w, *W.pool, "data");
+    std::string changed;
+    W.w->testHook = [&] (const std::string& at)
+    {
+        if (at != "published" || ! changed.empty()) return;
+        fsys::path priv; for (auto& e : fsys::directory_iterator (W.exp1)) if (e.path().filename().string().rfind (".sld-pub-", 0) == 0) priv = e.path();   // N18 adaptation
+        if (priv.empty()) return;
+        for (auto& e : fsys::recursive_directory_iterator (priv))
+            if (e.path().extension() == ".wav") { changed = e.path().filename().string(); std::fstream f (e.path(), std::ios::in | std::ios::out | std::ios::binary); f.seekp (200); f.put ('\x11'); break; }
+    };
+    auto r = x.collected (B.kit, "exp1", "Coll");
+    W.w->testHook = nullptr;
+    r3Notes (r, "collected");
+    sldt::note ("changed", changed);
+    CHECK (! changed.empty());
+    CHECK (! r.ok);
+    CHECK (! fsys::exists (W.exp1 / "Coll"));
+    std::string left; for (auto& e : fsys::directory_iterator (W.exp1)) left += e.path().filename().string() + " ";
+    sldt::note ("export_root_after", left);
+    CHECK (left.empty());
+}
+
+// held (G6 / G1): a clean monolith export publishes the verified bytes and leaves nothing in the export root
+TEST (Export, ADV18R3_MonolithLeavesOnlyThePublication)
+{
+    World W ("x-r3-clean");
+    auto B = buildKit (W);
+    kit::Exporter x (W.reg, *W.w, *W.pool, "data");
+    auto r = x.monolith (B.kit, "exp1", "Clean.dudukitz");
+    r3Notes (r, "monolith");
+    CHECK (r.ok); CHECK (r.retained.empty());
+    std::string left; for (auto& e : fsys::directory_iterator (W.exp1)) left += e.path().filename().string() + " ";
+    sldt::note ("export_root_after", left);
+    CHECK_EQ (left, std::string ("Clean.dudukitz "));
 }

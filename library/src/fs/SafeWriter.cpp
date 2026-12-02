@@ -695,25 +695,36 @@ SafeWriter::DirResult SafeWriter::makePrivateDir (const std::string& rootId, con
     Handle h = openRel (parent.dir.h, parent.leaf, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_OWNER | WRITE_DAC,
                         kFILE_CREATE, kFILE_DIRECTORY_FILE, kLockShare, &st);
     if (! h.valid()) { d.status = Status::fail (st == kSTATUS_OBJECT_NAME_COLLISION ? "exists" : "create_failed", rel); return d; }
+    // N18 (ADV18R3-2): a refusal after the folder was created removes it through the creating handle (it can only hold
+    // what this call created); if that fails the report says it was retained
+    auto refuse = [&] (const std::string& code, const std::string& detail) -> DirResult
+    {   // re-opened with DELETE (the creating handle shares no delete); removed only if it is still the new folder
+        h = Handle();
+        Handle del = openRel (parent.dir.h, parent.leaf, DELETE | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY, kFILE_OPEN, kFILE_DIRECTORY_FILE, kLockShare);
+        FileIdentity now; DWORD na = 0;
+        const bool removed = del.valid() && sld::fs::identityOf (del.h, now, &na) && now == d.identity && ! (na & FILE_ATTRIBUTE_REPARSE_POINT) && deleteByHandle (del.h);
+        d.status = Status::fail (code, detail + (removed ? " (the new folder was removed)" : " (the new folder was retained: " + rel + ")"));
+        return d;
+    };
     DWORD a = 0; sld::fs::identityOf (h.h, d.identity, &a);
     if (lowLabel)
     {
         PSECURITY_DESCRIPTOR sd = nullptr;
-        if (! ConvertStringSecurityDescriptorToSecurityDescriptorW (L"S:(ML;OICI;NW;;;LW)", SDDL_REVISION_1, &sd, nullptr)) { d.status = Status::fail ("sddl_failed"); return d; }
+        if (! ConvertStringSecurityDescriptorToSecurityDescriptorW (L"S:(ML;OICI;NW;;;LW)", SDDL_REVISION_1, &sd, nullptr)) return refuse ("sddl_failed", rel);
         PACL sacl = nullptr; BOOL present = FALSE, defaulted = FALSE;
         GetSecurityDescriptorSacl (sd, &present, &sacl, &defaulted);
         const DWORD rc = SetSecurityInfo (h.h, SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION, nullptr, nullptr, nullptr, sacl);
         LocalFree (sd);
-        if (rc != ERROR_SUCCESS) { d.status = Status::fail ("label_failed", std::to_string (rc)); return d; }
+        if (rc != ERROR_SUCCESS) return refuse ("label_failed", std::to_string (rc));
     }
-    if (! containedWin (parent.dir.h, root->identity)) { deleteByHandle (h.h); d.status = Status::fail ("containment_changed", rel); return d; }
+    if (! containedWin (parent.dir.h, root->identity)) return refuse ("containment_changed", rel);
     const std::int64_t born = bornOf (h.h);
-    if (born == 0) { d.status = Status::fail ("creation_time_unavailable", rel); return d; }
+    if (born == 0) return refuse ("creation_time_unavailable", rel);
     openLedger (rootId, rel, d.identity, born);
     d.token = randomToken() + randomToken();
     {
         const auto wr = createNew (rootId, rel + "/.sld-owned", std::vector<std::uint8_t> (d.token.begin(), d.token.end()));
-        if (! wr.status.ok) { d.status = Status::fail ("marker_failed", wr.status.error); return d; }
+        if (! wr.status.ok) { dropLedger (rootId, d.identity); return refuse ("marker_failed", wr.status.error); }
     }
     d.absPath = joinWin (root->path, rel); d.status = Status::good();
     return d;
@@ -783,18 +794,19 @@ std::string hashHandleWin (HANDLE f)
     for (;;) { DWORD got = 0; if (! ReadFile (f, buf.data(), (DWORD) buf.size(), &got, nullptr)) return {}; if (got == 0) break; sha.update (buf.data(), got); }
     return sha.finishHex();
 }
-Status contentFileWin (HANDLE parent, const std::wstring& name, const SafeWriter::OwnedEntry& e, const std::string& shown)
+Status contentFileWin (HANDLE parent, const std::wstring& name, const SafeWriter::OwnedEntry& e, const std::string& shown, std::vector<Handle>* hold = nullptr)
 {
     Handle f = openRel (parent, name, FILE_READ_DATA | FILE_READ_ATTRIBUTES, kFILE_OPEN, kFILE_NON_DIRECTORY_FILE, FILE_SHARE_READ | FILE_SHARE_DELETE);
     FileIdentity id; DWORD a = 0, l = 0;
     if (! f.valid() || ! identityOf (f.h, id, &a, &l) || id != e.id || l != 1 || (a & FILE_ATTRIBUTE_REPARSE_POINT)) return Status::fail ("content_changed", shown + " (missing, busy or replaced)");
     if (e.sha.empty() || hashHandleWin (f.h) != e.sha) return Status::fail ("content_changed", shown + " (bytes differ from what the app wrote and verified)");
+    if (hold) hold->push_back (std::move (f));   // stays deny-write until the caller releases it
     return Status::good();
 }
 Status contentCheckWin (HANDLE dirRoot, HANDLE fileParent, const std::wstring& fileLeaf, bool isDir, const std::map<std::string, SafeWriter::OwnedEntry>& entries,
-                        const std::string& inside, const std::string& shown)
+                        const std::string& inside, const std::string& shown, std::vector<Handle>* hold = nullptr)
 {
-    if (! isDir) return contentFileWin (fileParent, fileLeaf, entries.at (inside), shown);
+    if (! isDir) return contentFileWin (fileParent, fileLeaf, entries.at (inside), shown, hold);
     const std::string prefix = inside.empty() ? std::string() : inside + "/";
     for (auto& [k, e] : entries)
     {
@@ -807,7 +819,7 @@ Status contentCheckWin (HANDLE dirRoot, HANDLE fileParent, const std::wstring& f
             if (! n.valid()) return Status::fail ("content_changed", shown + "/" + k.substr (prefix.size()) + " (missing)");
             at = n.h; chain.push_back (std::move (n));
         }
-        if (auto st = contentFileWin (at, widen (parts.back()), e, shown + "/" + k.substr (prefix.size())); ! st.ok) return st;
+        if (auto st = contentFileWin (at, widen (parts.back()), e, shown + "/" + k.substr (prefix.size()), hold); ! st.ok) return st;
     }
     return Status::good();
 }
@@ -848,23 +860,35 @@ Status SafeWriter::publishOwned (const std::string& rootId, const std::string& f
     if (auto s = validate(); ! s.ok) return s;
     if (testHook) testHook ("publish_validated");
     if (! containedWin (to.dir.h, root->identity)) return Status::fail ("containment_changed", toRel);
-    const LONG rs = renameRelative (h.h, to.dir.h, to.leaf, false);
-    if (rs < 0) return Status::fail (rs == kSTATUS_OBJECT_NAME_COLLISION ? "exists" : "publish_failed", toRel);
+    // N18 (ADV18R3-1): the publication first moves (no-replace) to a PRIVATE name in the destination folder and is
+    // re-validated and re-hashed THERE; the export name is used only by a final no-replace rename of content that was
+    // verified at the destination and is held deny-write (Windows) until after that rename. A failed check moves it
+    // back to the staging name; if that is blocked it stays under the private name and the report says so - the
+    // export name never holds unverified content.
+    const std::string privName = ".sld-pub-" + randomToken();
+    const std::string privRel = (tc.size() > 1 ? toRel.substr (0, toRel.size() - tc.back().size()) : std::string()) + privName;
+    const LONG rs = renameRelative (h.h, to.dir.h, widen (privName), false);
+    if (rs < 0) return Status::fail ("publish_failed", privRel);
     if (testHook) testHook ("published");
-    // re-validated at the destination through the same handle: anything inserted after the first validation moves
-    // the publication back - a NO-REPLACE move of exactly this object, never a deletion. N17 (023): the outcome is
-    // verified; if the original name is taken meanwhile (or the move fails) nothing is replaced and the report says
-    // where the publication actually is.
+    std::string where = privRel;
     auto back = [&] (const std::string& code, const std::string& why) -> Status
     {
         const LONG rb = renameRelative (h.h, from.dir.h, from.leaf, false);
         if (rb >= 0) return Status::fail (code, why + " (moved back to " + fromRel + ")");
         return Status::fail ("publish_rollback_failed", code + ": " + why + "; NOT moved back (" + (rb == kSTATUS_OBJECT_NAME_COLLISION ? std::string ("the original name is now taken") : std::string ("move failed"))
-                                                         + ") - the publication is retained at " + toRel + ", nothing was replaced or deleted");
+                                                         + ") - the publication is retained at " + where + ", nothing was replaced or deleted");
     };
     if (! containedWin (to.dir.h, root->identity)) return back ("containment_changed", toRel + " (after publish)");
     if (auto s = validate(); ! s.ok) return back ("foreign_content", s.detail + " (inserted during publication)");
-    if (auto s = contentCheckWin (h.h, to.dir.h, to.leaf, isDir, l.entries, inside, toRel); ! s.ok) return back ("content_changed", s.detail);
+    std::vector<Handle> held;
+    if (auto s = contentCheckWin (h.h, to.dir.h, widen (privName), isDir, l.entries, inside, toRel, &held); ! s.ok) return back ("content_changed", s.detail);
+    if (testHook) testHook ("publish_verified");
+    const LONG rf = renameRelative (h.h, to.dir.h, to.leaf, false);
+    if (rf < 0) return back (rf == kSTATUS_OBJECT_NAME_COLLISION ? "exists" : "publish_failed", toRel);
+    where = toRel;
+    if (! containedWin (to.dir.h, root->identity)) return back ("containment_changed", toRel + " (after publish)");
+    if (auto s = validate(); ! s.ok) return back ("foreign_content", s.detail + " (inserted during publication)");
+    held.clear();
     ledgerMoved (rootId, fromRel, toRel, l, inside);
     return Status::good();
 }
@@ -1346,13 +1370,23 @@ SafeWriter::DirResult SafeWriter::makePrivateDir (const std::string& rootId, con
     if (! h.valid() || ::fstat (h.fd, &st) != 0) { d.status = Status::fail ("create_failed", rel); return d; }
     d.identity = sld::fs::identityOf (st);
     if (! containedPosix (parent.fd, root->identity)) { ::unlinkat (parent.fd, comps.back().c_str(), AT_REMOVEDIR); d.status = Status::fail ("containment_changed", rel); return d; }
+    // N18 (ADV18R3-2): a refusal after the folder was created removes it again (empty folder, rmdir semantics: a
+    // non-empty or replaced folder is never removed) and says whether it did
+    auto refuse = [&] (const std::string& code, const std::string& detail) -> DirResult
+    {
+        struct stat again {};
+        const bool removed = ::fstatat (parent.fd, comps.back().c_str(), &again, AT_SYMLINK_NOFOLLOW) == 0 && sld::fs::identityOf (again) == d.identity
+                             && ::unlinkat (parent.fd, comps.back().c_str(), AT_REMOVEDIR) == 0;
+        d.status = Status::fail (code, detail + (removed ? " (the new folder was removed)" : " (the new folder was retained: " + rel + ")"));
+        return d;
+    };
     const std::int64_t born = bornOfFd (h.fd);   // N18 (ADV18-1): the owned folder's own creation instant
-    if (born == 0) { d.status = Status::fail ("creation_time_unavailable", rel + " (this file system records no creation time)"); return d; }
+    if (born == 0) return refuse ("creation_time_unavailable", rel + " (this file system records no creation time)");
     openLedger (rootId, rel, d.identity, born);
     d.token = randomToken() + randomToken();
     {
         const auto wr = createNew (rootId, rel + "/.sld-owned", std::vector<std::uint8_t> (d.token.begin(), d.token.end()));
-        if (! wr.status.ok) { d.status = Status::fail ("marker_failed", wr.status.error); return d; }
+        if (! wr.status.ok) { dropLedger (rootId, d.identity); return refuse ("marker_failed", wr.status.error); }
     }
     d.absPath = root->path + "/" + rel; d.status = Status::good();
     return d;
@@ -1492,26 +1526,25 @@ Status SafeWriter::publishOwned (const std::string& rootId, const std::string& f
     if (auto s = validate (from.fd, fc.back(), fromRel); ! s.ok) return s;
     if (testHook) testHook ("publish_validated");
     if (! containedPosix (to.fd, root->identity) || ! containedPosix (from.fd, root->identity)) return Status::fail ("containment_changed", toRel);
-#if defined(__linux__) && defined(SYS_renameat2)
-    if (::syscall (SYS_renameat2, from.fd, fc.back().c_str(), to.fd, tc.back().c_str(), 1u /* RENAME_NOREPLACE */) != 0)
-        return Status::fail (errno == EEXIST ? "exists" : "publish_failed", toRel);
-#else
+#if ! (defined(__linux__) && defined(SYS_renameat2))
     return Status::fail ("publish_unsupported", toRel);
-#endif
+#else
+    // N18 (ADV18R3-1): first a no-replace move to a PRIVATE name in the destination folder, validated and re-hashed
+    // there; the export name is used only by a final no-replace rename. A failed check moves it back; if that is
+    // blocked it stays under the private name and the report says so. (POSIX cannot hold the bytes deny-write between
+    // the hash and the final rename: disclosed residual window; Linux is CI-only.)
+    std::string curName = ".sld-pub-" + randomToken();
+    const std::string privRel = (tc.size() > 1 ? toRel.substr (0, toRel.size() - tc.back().size()) : std::string()) + curName;
+    if (::syscall (SYS_renameat2, from.fd, fc.back().c_str(), to.fd, curName.c_str(), 1u /* RENAME_NOREPLACE */) != 0)
+        return Status::fail ("publish_failed", privRel);
+    std::string where = privRel;
     if (testHook) testHook ("published");
-    // N17 (023): the move back is NO-REPLACE and its outcome is verified; a taken original name, a failed move or an
-    // object at the destination that is no longer the publication is reported with the actual location - nothing is
-    // ever replaced or deleted
     auto back = [&] (const std::string& code, const std::string& why) -> Status
     {
         struct stat now {};
-        if (::fstatat (to.fd, tc.back().c_str(), &now, AT_SYMLINK_NOFOLLOW) != 0 || sld::fs::identityOf (now) != expected)
-            return Status::fail ("publish_rollback_failed", code + ": " + why + "; NOT moved back (" + toRel + " no longer names the publication) - nothing was replaced or deleted");
-#if defined(__linux__) && defined(SYS_renameat2)
-        const bool movedBack = ::syscall (SYS_renameat2, to.fd, tc.back().c_str(), from.fd, fc.back().c_str(), 1u /* RENAME_NOREPLACE */) == 0;
-#else
-        errno = ENOSYS; const bool movedBack = false;
-#endif
+        if (::fstatat (to.fd, curName.c_str(), &now, AT_SYMLINK_NOFOLLOW) != 0 || sld::fs::identityOf (now) != expected)
+            return Status::fail ("publish_rollback_failed", code + ": " + why + "; NOT moved back (" + where + " no longer names the publication) - nothing was replaced or deleted");
+        const bool movedBack = ::syscall (SYS_renameat2, to.fd, curName.c_str(), from.fd, fc.back().c_str(), 1u /* RENAME_NOREPLACE */) == 0;
         if (movedBack)
         {
             struct stat moved {};
@@ -1521,11 +1554,18 @@ Status SafeWriter::publishOwned (const std::string& rootId, const std::string& f
         }
         const int e2 = errno;
         return Status::fail ("publish_rollback_failed", code + ": " + why + "; NOT moved back (" + (e2 == EEXIST ? std::string ("the original name is now taken") : std::string ("move failed: ") + std::strerror (e2))
-                                                         + ") - the publication is retained at " + toRel + ", nothing was replaced or deleted");
+                                                         + ") - the publication is retained at " + where + ", nothing was replaced or deleted");
     };
     if (! containedPosix (to.fd, root->identity)) return back ("containment_changed", toRel + " (after publish)");
-    if (auto s = validate (to.fd, tc.back(), toRel); ! s.ok) return back ("foreign_content", s.detail + " (inserted during publication)");
-    if (auto s = contentCheckP (to.fd, tc.back(), isDir, l.entries, inside, toRel); ! s.ok) return back ("content_changed", s.detail);
+    if (auto s = validate (to.fd, curName, toRel); ! s.ok) return back ("foreign_content", s.detail + " (inserted during publication)");
+    if (auto s = contentCheckP (to.fd, curName, isDir, l.entries, inside, toRel); ! s.ok) return back ("content_changed", s.detail);
+    if (testHook) testHook ("publish_verified");
+    if (::syscall (SYS_renameat2, to.fd, curName.c_str(), to.fd, tc.back().c_str(), 1u /* RENAME_NOREPLACE */) != 0)
+        return back (errno == EEXIST ? "exists" : "publish_failed", toRel);
+    curName = tc.back(); where = toRel;
+    if (! containedPosix (to.fd, root->identity)) return back ("containment_changed", toRel + " (after publish)");
+    if (auto s = validate (to.fd, curName, toRel); ! s.ok) return back ("foreign_content", s.detail + " (inserted during publication)");
+#endif
     ledgerMoved (rootId, fromRel, toRel, l, inside);
     return Status::good();
 }

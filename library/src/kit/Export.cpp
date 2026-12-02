@@ -584,7 +584,7 @@ void Exporter::monolithImpl (const sd::Kit& kit, const std::string& exportRootId
     // 2. the very object we created (held open by handle, deny-write on Windows) is validated by the pinned core
     //    validator (read-only) and re-read: its bytes must be those written, every entry is extracted exclusively into
     //    a private scratch folder of the data root and re-verified (ContentHash + PcmId) layer by layer
-    fs::ReadHandle ah = fs::openReadBeneath (er->path, er->identity, stagedRel, true);   // held (deny-write) through publication
+    fs::ReadHandle ah = fs::openReadBeneath (er->path, er->identity, stagedRel);   // deny-write AND deny-rename while verified (N18, ADV18R3-3)
     struct Closer { fs::ReadHandle& h; ~Closer() { if (h.status.ok) fs::closeReadHandle (h); } } closer { ah };
     if (! ah.status.ok || ah.identity != wr.identity) { res.issues.push_back ({ "monolith", "staged_archive_replaced", ah.status.error }); return; }
     const juce::File staged (j (absPathIn (reg_, exportRootId, stagedRel)));
@@ -654,9 +654,14 @@ void Exporter::monolithImpl (const sd::Kit& kit, const std::string& exportRootId
         // N18 (ADV18-7): what was extracted and verified was still the app's bytes
         if (! unchanged()) { res.issues.push_back ({ "monolith", "staged_archive_changed", "during verification" }); return; }
     }
-    // 3. publish exactly the object we created, with one no-replace rename. The read handle stays open (Windows:
-    //    deny-write, rename allowed); publishOwned re-hashes the file at its destination against the bytes recorded
-    //    when the app wrote it and moves it back otherwise (N18, ADV18-6).
+    // 3. publish exactly the object we created. Hand-over (N18, ADV18R3-3): a second deny-write handle that allows
+    //    the rename is opened on the same object BEFORE the verification handle is closed, so writes stay denied
+    //    (Windows) throughout; publishOwned re-hashes the file at its destination against the bytes recorded when the
+    //    app wrote it and moves it back otherwise (N18, ADV18-6).
+    fs::ReadHandle ph = fs::openReadBeneath (er->path, er->identity, stagedRel, true);
+    struct Closer2 { fs::ReadHandle& h; ~Closer2() { if (h.status.ok) fs::closeReadHandle (h); } } closer2 { ph };
+    if (! ph.status.ok || ph.identity != wr.identity) { res.issues.push_back ({ "monolith", "staged_archive_replaced", ph.status.error }); return; }
+    fs::closeReadHandle (ah); ah.status.ok = false;
     lock.reset();
     if (auto s2 = w_.publishOwned (exportRootId, stagedRel, fileRel, wr.identity); ! s2.ok) { res.issues.push_back ({ "publish", s2.error, s2.detail }); return; }
     res.mainRel = fileRel; res.mainAbs = absPathIn (reg_, exportRootId, fileRel);

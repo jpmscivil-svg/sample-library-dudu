@@ -17,6 +17,12 @@ std::string s8 (const fsys::path& p) { const auto u = p.u8string(); return std::
 std::string bytesOf (const fsys::path& p) { std::ifstream f (p, std::ios::binary); return std::string ((std::istreambuf_iterator<char> (f)), {}); }
 void writeFile (const fsys::path& p, const std::string& bytes) { fsys::create_directories (p.parent_path()); std::ofstream (p, std::ios::binary) << bytes; }
 fs::FileIdentity idAt (fs::SafeWriter& w, const std::string& root, const std::string& rel) { fs::FileIdentity i; w.identityOf (root, rel, i); return i; }
+// N18: publication first moves to a private ".sld-pub-*" name in the destination folder (verified there)
+fsys::path privateIn (const fsys::path& dir)
+{
+    for (auto& e : fsys::directory_iterator (dir)) if (e.path().filename().string().rfind (".sld-pub-", 0) == 0) return e.path();
+    return {};
+}
 struct Env
 {
     fsys::path base; fs::RootRegistry reg; std::unique_ptr<fs::SafeWriter> w;
@@ -45,8 +51,9 @@ TEST (N17, R023_ForeignFileAtAnAnticipatedOutputNameSurvivesCleanup)
     CHECK (! fsys::exists (E.base / "Data" / "stage" / "own.bin"));             // what the app created is removed
 }
 
-// publication rollback, FILE: the post-rename validation fails (a second link appears) and a foreign file takes the
-// original name meanwhile. The move back must not replace it, and the report must say where the publication is.
+// publication rollback, FILE: the validation at the destination fails (a second link appears) and a foreign file takes
+// the original name meanwhile. The move back must not replace it, the report must say where the publication is, and
+// (N18, ADV18R3-1) the export name must never have held it.
 TEST (N17, R023_RollbackNeverReplacesAForeignFileAtTheOriginalName)
 {
     Env E ("n17-rb-file");
@@ -54,10 +61,12 @@ TEST (N17, R023_RollbackNeverReplacesAForeignFileAtTheOriginalName)
     CHECK (E.w->createNew ("data", "stage/kit.dudukitz", { 'O', 'U', 'R', 'S' }).status.ok);
     const auto id = idAt (*E.w, "data", "stage/kit.dudukitz");
     const auto from = E.base / "Data" / "stage" / "kit.dudukitz";
+    fsys::path priv;
     E.w->testHook = [&] (const std::string& at)
     {
         if (at != "published") return;
-        std::error_code ec; fsys::create_hard_link (E.base / "Data" / "Out.dudukitz", E.base / "Data" / "second-link", ec);
+        priv = privateIn (E.base / "Data");
+        std::error_code ec; fsys::create_hard_link (priv, E.base / "Data" / "second-link", ec);
         writeFile (from, "FOREIGN file at the original name");
     };
     const auto p = E.w->publishOwned ("data", "stage/kit.dudukitz", "Out.dudukitz", id);
@@ -65,9 +74,10 @@ TEST (N17, R023_RollbackNeverReplacesAForeignFileAtTheOriginalName)
     sldt::note ("publish", p.ok ? "ok" : p.error + " | " + p.detail);
     CHECK (! p.ok);
     CHECK_EQ (p.error, std::string ("publish_rollback_failed"));
-    CHECK (p.detail.find ("Out.dudukitz") != std::string::npos);
+    CHECK (! priv.empty()); CHECK (p.detail.find (priv.filename().string()) != std::string::npos);
     CHECK_EQ (bytesOf (from), std::string ("FOREIGN file at the original name"));     // never replaced
-    CHECK_EQ (bytesOf (E.base / "Data" / "Out.dudukitz"), std::string ("OURS"));     // the publication is where the report says
+    CHECK (! fsys::exists (E.base / "Data" / "Out.dudukitz"));                       // the export name never held it
+    CHECK_EQ (bytesOf (priv), std::string ("OURS"));                                 // the publication is where the report says
 }
 
 // publication rollback, DIRECTORY: a foreign EMPTY directory takes the original name (POSIX rename would silently
@@ -80,10 +90,12 @@ TEST (N17, R023_RollbackNeverReplacesAForeignEmptyDirectoryAtTheOriginalName)
     const auto id = idAt (*E.w, "data", "stage/kit");
     const auto from = E.base / "Data" / "stage" / "kit";
     fs::FileIdentity foreignDir;
+    fsys::path priv;
     E.w->testHook = [&] (const std::string& at)
     {
         if (at != "published") return;
-        writeFile (E.base / "Data" / "Published" / "intruder.wav", "inserted during publication");
+        priv = privateIn (E.base / "Data");
+        writeFile (priv / "intruder.wav", "inserted during publication");
         fsys::create_directory (from);
         foreignDir = idAt (*E.w, "data", "stage/kit");
     };
@@ -92,11 +104,12 @@ TEST (N17, R023_RollbackNeverReplacesAForeignEmptyDirectoryAtTheOriginalName)
     sldt::note ("publish", p.ok ? "ok" : p.error + " | " + p.detail);
     CHECK (! p.ok);
     CHECK_EQ (p.error, std::string ("publish_rollback_failed"));
-    CHECK (p.detail.find ("Published") != std::string::npos);
+    CHECK (! priv.empty()); CHECK (p.detail.find (priv.filename().string()) != std::string::npos);
     CHECK (fsys::is_directory (from)); CHECK (fsys::is_empty (from));
     CHECK (idAt (*E.w, "data", "stage/kit") == foreignDir);                         // the foreign directory itself
-    CHECK (fsys::exists (E.base / "Data" / "Published" / "a.bin"));
-    CHECK_EQ (bytesOf (E.base / "Data" / "Published" / "intruder.wav"), std::string ("inserted during publication"));
+    CHECK (! fsys::exists (E.base / "Data" / "Published"));                         // the export name never held it
+    CHECK (fsys::exists (priv / "a.bin"));
+    CHECK_EQ (bytesOf (priv / "intruder.wav"), std::string ("inserted during publication"));
 }
 
 // control: without a collision the publication is moved back and the report says so
@@ -106,7 +119,7 @@ TEST (N17, R023_RollbackWithoutCollisionMovesBackAndSaysSo)
     auto stage = E.w->makePrivateDir ("data", "stage");
     CHECK (E.w->createNew ("data", "stage/kit/a.bin", { 1 }).status.ok);
     const auto id = idAt (*E.w, "data", "stage/kit");
-    E.w->testHook = [&] (const std::string& at) { if (at == "published") writeFile (E.base / "Data" / "Published" / "intruder.wav", "x"); };
+    E.w->testHook = [&] (const std::string& at) { if (at == "published") writeFile (privateIn (E.base / "Data") / "intruder.wav", "x"); };
     const auto p = E.w->publishOwned ("data", "stage/kit", "Published", id);
     E.w->testHook = nullptr;
     sldt::note ("publish", p.ok ? "ok" : p.error + " | " + p.detail);

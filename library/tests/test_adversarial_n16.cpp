@@ -539,7 +539,8 @@ TEST (ADV16, G1_PublicationRollbackReplacesForeignObjectOrReportsAFalseMoveBack)
         CHECK (! p.ok);
         // N18: with the original name occupied the move back is refused (no-replace) and REPORTED with the actual
         // location; without a collision the publication is moved back
-        if (planted) { CHECK (visible); CHECK_EQ (p.error, std::string ("publish_rollback_failed")); CHECK (p.detail.find ("Published") != std::string::npos); CHECK (bytesOf (from / "other.wav") == foreignBytes); }
+        // N18 (ADV18R3-1): the unverified publication stays under its private ".sld-pub-*" name, never the export name
+        if (planted) { CHECK (! visible); CHECK_EQ (p.error, std::string ("publish_rollback_failed")); CHECK (p.detail.find (".sld-pub-") != std::string::npos); CHECK (bytesOf (from / "other.wav") == foreignBytes); }
         else { sldt::note ("race", "not hit"); CHECK (! visible); }
     }
 }
