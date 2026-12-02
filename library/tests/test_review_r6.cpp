@@ -371,8 +371,18 @@ TEST (ReviewR6, StreamingImportRefusesMalformedBackups)
     CHECK (refused (trailingComma, "trailing_comma_in_rows"));
     std::string badRow = json; { const auto r = badRow.find ("[1,\"x\"]"); badRow.replace (r, 7, "[1,x]"); }
     CHECK (refused (badRow, "bad_row_token"));
-    std::string reordered = json; { const auto c = reordered.find ("\"tags\":{\"columns\""); CHECK (c != std::string::npos); }
-    CHECK (refused (std::string (json).replace (json.find ("\"columns\":[\"id\",\"name\"],\"rows\":[[1,\"x\"]]"), 38, "\"rows\":[[1,\"x\"]],\"columns\":[\"id\",\"name\"]"), "keys_reordered (non-canonical: manifest no longer matches)"));
+    // N20 R7-09 (corrected): the earlier splice was malformed (refused for that, not for its stated reason). A correctly
+    // reordered table ("rows" before "columns") is the same data; like the former whole-document parse, it is accepted.
+    std::string reordered = json;
+    {
+        const auto t0 = reordered.find ("\"tags\":{\"columns\":");
+        CHECK (t0 != std::string::npos);
+        const auto cb = t0 + 8, ce = reordered.find ("],\"rows\":", cb) + 1;          // "columns":[...]
+        const auto rb = ce + 1, re = reordered.find ("]]}", rb) + 2;                   // "rows":[...]
+        const std::string cols = reordered.substr (cb, ce - cb), rows = reordered.substr (rb, re - rb);
+        reordered.replace (cb, re - cb, rows + "," + cols);
+    }
+    { store::UserData b; CHECK (b.open (reg, "a", "reordered.sqlite").ok); const auto r = b.importJson (reordered); sldt::note ("keys_reordered", r.ok ? "accepted" : r.message); CHECK (r.ok); }
 }
 
 // N20 R6 (author): the rule that replaces R5-02's time split. Rename-away + new file at the old name:

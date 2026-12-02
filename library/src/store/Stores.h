@@ -42,7 +42,9 @@ public:
     // Transaction-consistent JSON export of all user-data tables (with schema version and per-table SHA-256).
     DbResult exportJson (std::string& out);
     // Restore into an EMPTY database at the same schema version; verifies the manifest first; all-or-nothing.
-    DbResult importJson (const std::string& json, const RestoreLimits& lim = {});
+    // validateOnly (N20 R7-01/05/06): every check up to and including the manifest digests, nothing written - the store
+    // only supplies the schema (an empty in-memory store is enough). Foreign keys are checked by a real restore.
+    DbResult importJson (const std::string& json, const RestoreLimits& lim = {}, bool validateOnly = false);
     // N20 R6-05: one table of a backup (column names + rows), read without parsing the whole document
     static DbResult backupTable (const std::string& json, const std::string& table, std::vector<std::string>& columns, std::vector<mj::Value>& rows);
     // Writes a new backup file data/backups/userdata-<stamp>.json via SafeWriter (never overwrites).

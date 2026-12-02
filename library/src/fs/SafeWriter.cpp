@@ -1193,13 +1193,14 @@ bool mountRootIsWhole (const std::string& path)
             else o += x[i];
         return o;
     };
-    struct M { std::string dev, root, mnt; };
+    struct M { std::string dev, root, mnt, type; };
     std::vector<M> ms; std::map<std::string, int> devCount;
     std::string line;
     while (std::getline (mi, line))
     {
         std::istringstream ls (line); std::string id, parent; M m;
         if (! (ls >> id >> parent >> m.dev >> m.root >> m.mnt)) continue;
+        if (const auto dash = line.find (" - "); dash != std::string::npos) { std::istringstream ts (line.substr (dash + 3)); ts >> m.type; }
         m.root = unescape (m.root); m.mnt = unescape (m.mnt);
         ++devCount[m.dev]; ms.push_back (m);
     }
@@ -1214,13 +1215,22 @@ bool mountRootIsWhole (const std::string& path)
         }
         return best;
     };
-    if (const M* r = containing ("/"); ! r || r->root != "/" || devCount[r->dev] != 1) return false;
+    // N20 R7-02: a filesystem stacked on other directories (overlay upper/lower dirs, FUSE such as bindfs/mergerfs,
+    // network shares that may loop back) can show a source's folders under its own device: never provable
+    auto stacked = [] (const std::string& t)
+    {
+        static const char* bad[] = { "overlay", "aufs", "unionfs", "nfs", "nfs4", "cifs", "smb3", "smbfs", "9p", "virtiofs", "ceph", "glusterfs" };
+        if (t.empty() || t.rfind ("fuse", 0) == 0) return true;
+        for (auto* b : bad) if (t == b) return true;
+        return false;
+    };
+    if (const M* r = containing ("/"); ! r || r->root != "/" || devCount[r->dev] != 1 || stacked (r->type)) return false;
     for (size_t at = 0;;)
     {   // "/" (above), then each longer prefix up to the location itself
         const auto cut = target.find ('/', at + 1);
         const std::string prefix = target.substr (0, cut == std::string::npos ? target.size() : std::max<size_t> (cut, 1));
         const M* m = containing (prefix);
-        if (! m || m->root != "/" || devCount[m->dev] != 1) return false;
+        if (! m || m->root != "/" || devCount[m->dev] != 1 || stacked (m->type)) return false;
         if (cut == std::string::npos) break;
         at = cut;
     }

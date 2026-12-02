@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <limits>
+#include <unordered_set>
 #include "Stores.h"
 #include "sd/Sha256.h"
 #include "util/MiniJson.h"
@@ -499,6 +500,7 @@ struct JScan
     // the members of the object starting at i: key -> [begin, end) of its value; duplicate keys refused
     bool members (std::vector<std::pair<std::string, std::pair<size_t, size_t>>>& out)
     {
+        std::unordered_set<std::string> seen;
         ws(); if (i >= t.size() || t[i] != '{') return fail ("object expected");
         ++i; ws();
         if (i < t.size() && t[i] == '}') { ++i; return true; }
@@ -506,7 +508,7 @@ struct JScan
         {
             ws(); const size_t kb = i; if (! skipString()) return false;
             mj::Value k; std::string e; if (! mj::parse (t.substr (kb, i - kb), k, e) || k.type != mj::Type::String) return fail ("bad key");
-            for (auto& m : out) if (m.first == k.s) return fail ("duplicate key " + k.s);
+            if (! seen.insert (k.s).second) return fail ("duplicate key " + k.s);   // N20 R7-08: O(1), not a scan
             ws(); if (i >= t.size() || t[i] != ':') return fail ("':' expected"); ++i; ws();
             const size_t vb = i; if (! skipValue()) return false;
             out.push_back ({ k.s, { vb, i } });
@@ -556,7 +558,7 @@ DbResult UserData::backupTable (const std::string& json, const std::string& tabl
     return {};
 }
 
-DbResult UserData::importJson (const std::string& json, const RestoreLimits& lim)
+DbResult UserData::importJson (const std::string& json, const RestoreLimits& lim, bool validateOnly)
 {
     if (json.size() > lim.maxBytes) return { false, 0, "backup_too_large" };
     JScan top (json);
@@ -627,6 +629,7 @@ DbResult UserData::importJson (const std::string& json, const RestoreLimits& lim
         schema.push_back (std::move (cols));
         rowSpans.push_back (*rsp);
     }
+    if (validateOnly) return {};
     Db::Tx tx (db_);
     if (! tx.active()) return { false, tx.beginResult().code, "restore_begin_failed: " + tx.beginResult().message };
     if (auto r = db_.exec ("PRAGMA defer_foreign_keys=ON"); ! r.ok) return r;

@@ -1,6 +1,7 @@
 // L0b WP3: see Follow.h
 #include "Follow.h"
 #include <algorithm>
+#include <limits>
 #include "util/MiniJson.h"
 #include <chrono>
 
@@ -76,22 +77,48 @@ store::DbResult offer (store::Db& db, const std::string& loc, const std::string&
 // since - or rows of a location never checked (0/NULL) when an edit record exists - are "uncertain" (they may have been
 // made on the new file). Rows with no edit record (made before the edit log existed, restored, or moved here by the app)
 // count as certain. The favourite/protected row is one unit: if it changed since the check, all of it is uncertain.
-store::DbResult takeDeparted (store::Db& db, const std::string& loc, const Value& oldCheckedAt, const mj::Value& all, mj::Value& certain, mj::Value& uncertain, bool& anyUncertain)
+// N20 R7-03: rows the owner changed at or after `shownAt` (the moment the index started showing the NEW file there,
+// this machine's clock) were made on the new file: they stay. Only [oldCheckedAt, shownAt) is uncertain.
+store::DbResult takeDeparted (store::Db& db, const std::string& loc, const Value& oldCheckedAt, const Value& shownAt, const mj::Value& all, mj::Value& certain, mj::Value& uncertain, bool& anyUncertain)
 {
     certain = mj::Value::object(); uncertain = mj::Value::object(); anyUncertain = false;
     const std::int64_t checked = isNull (oldCheckedAt) ? 0 : asInt (oldCheckedAt);
-    auto since = [&] (const char* kind, std::int64_t ref) -> bool
+    const std::int64_t shown = isNull (shownAt) ? std::numeric_limits<std::int64_t>::max() : asInt (shownAt);
+    enum Where { Old, Unsure, New };
+    auto where = [&] (const char* kind, std::int64_t ref) -> Where
     {
-        return db.scalarInt ("SELECT count(*) FROM location_edits WHERE location = ? AND kind = ? AND ref = ? AND deleted = 0 AND at >= ?", { loc, std::string (kind), ref, checked }).value_or (1) > 0;
+        std::vector<Row> x;
+        if (! db.query ("SELECT at FROM location_edits WHERE location = ? AND kind = ? AND ref = ? AND deleted = 0", { loc, std::string (kind), ref }, x).ok) return Unsure;
+        if (x.empty()) return Old;                                     // no owner edit recorded: predates the check
+        const auto at = asInt (x[0][0]);
+        return at < checked ? Old : at >= shown ? New : Unsure;
     };
+    auto drop = [&] (const char* sql, Row params) { return db.run (sql, params); };
     const auto& lu = all.get ("location_user");
-    if (lu.type == mj::Type::Object) { if (since ("user", 0)) { uncertain.set ("location_user", lu); anyUncertain = true; } else certain.set ("location_user", lu); }
+    if (lu.type == mj::Type::Object)
+    {
+        const auto w = where ("user", 0);
+        if (w == Old) certain.set ("location_user", lu); else if (w == Unsure) { uncertain.set ("location_user", lu); anyUncertain = true; }
+        if (w != New) if (auto r = drop ("DELETE FROM location_user WHERE location = ?", { loc }); ! r.ok) return r;
+    }
     mj::Value cc = mj::Value::array(), uc = mj::Value::array(), ct = mj::Value::array(), ut = mj::Value::array();
-    for (auto& c : all.get ("collections").a) (since ("collection", c.get ("collection_id").i) ? (anyUncertain = true, uc) : cc).a.push_back (c);
-    for (auto& t : all.get ("tags").a) (since ("tag", t.i) ? (anyUncertain = true, ut) : ct).a.push_back (t);
+    for (auto& c : all.get ("collections").a)
+    {
+        const auto w = where ("collection", c.get ("collection_id").i);
+        if (w == New) continue;
+        (w == Old ? cc : (anyUncertain = true, uc)).a.push_back (c);
+        if (auto r = drop ("DELETE FROM collection_items WHERE scope = 'location' AND key = ? AND collection_id = ?", { loc, c.get ("collection_id").i }); ! r.ok) return r;
+    }
+    for (auto& t : all.get ("tags").a)
+    {
+        const auto w = where ("tag", t.i);
+        if (w == New) continue;
+        (w == Old ? ct : (anyUncertain = true, ut)).a.push_back (t);
+        if (auto r = drop ("DELETE FROM item_tags WHERE scope = 'location' AND key = ? AND tag_id = ?", { loc, t.i }); ! r.ok) return r;
+    }
     certain.set ("collections", cc); certain.set ("tags", ct);
     uncertain.set ("collections", uc); uncertain.set ("tags", ut);
-    return remove (db, loc);
+    return {};
 }
 } // namespace
 
@@ -120,7 +147,7 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Index& idx, Follow
   // that, which blocked every root behind one interrupted scan, and let a replaced file keep the old item's data while
   // the scan was open). A replaced event that later turns out to be a move is continued by a separate 'moved' event that
   // names it (from_event) and takes the data from the replaced offer.
-  const std::string cols = "SELECT id, kind, root_id, rel_path, from_root_id, from_rel_path, old_content_hash, old_pcm_id, scan_root, generation, from_event, old_checked_at FROM index_events";
+  const std::string cols = "SELECT id, kind, root_id, rel_path, from_root_id, from_rel_path, old_content_hash, old_pcm_id, scan_root, generation, from_event, old_checked_at, at FROM index_events";
   for (;;)
   {
     std::vector<Row> ev;
@@ -147,9 +174,10 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Index& idx, Follow
         ++out.replaced;
         if (! any) continue;
         mj::Value certain, uncertain; bool anyUncertain = false;
-        if (auto r = takeDeparted (u, to, e[11], data, certain, uncertain, anyUncertain); ! r.ok) return r;
+        if (auto r = takeDeparted (u, to, e[11], e[12], data, certain, uncertain, anyUncertain); ! r.ok) return r;
         data = std::move (certain);
         if (anyUncertain) data.set ("uncertain", uncertain);
+        if (! anyUncertain && data.get ("location_user").type != mj::Type::Object && data.get ("collections").a.empty() && data.get ("tags").a.empty()) continue;   // all made on the new file
         // N20 R4-01: the offer names the event that made it; a later move of this departed item takes exactly this offer
         data.set ("source_event", mj::Value::string (std::to_string (*inst) + ":" + std::to_string (asInt (e[0]))));
         if (auto r = offer (u, to, "replaced", e[6], e[7], data); ! r.ok) return r;
@@ -214,9 +242,13 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Index& idx, Follow
         ++out.moved;
         if (! m.any) continue;
         if (m.anyUncertain)
-        {
-            if (auto r = offer (u, m.to, "edited_since_last_check (from " + m.from + "; may belong to the file now there)", (*m.e)[6], (*m.e)[7], m.uncertain); ! r.ok) return r;
-            ++out.offers;
+        {   // N20 R7-03: uncertain rows are offered at BOTH candidates - the moved old item and the new file at the old
+            // location; accepting one withdraws the other (same "group")
+            mj::Value un = m.uncertain;
+            un.set ("group", mj::Value::string (std::to_string (*inst) + ":" + std::to_string (asInt ((*m.e)[0])) + ":uncertain"));
+            if (auto r = offer (u, m.to, "edited_since_last_check (from " + m.from + "; may belong to the file now there)", (*m.e)[6], (*m.e)[7], un); ! r.ok) return r;
+            if (auto r = offer (u, m.from, "edited_since_last_check (the earlier file here moved to " + m.to + "; may belong to it)", (*m.e)[6], (*m.e)[7], un); ! r.ok) return r;
+            out.offers += 2;
             const auto& d = m.data;
             if (d.get ("location_user").type != mj::Type::Object && d.get ("collections").a.empty() && d.get ("tags").a.empty()) continue;   // nothing certain
         }
@@ -248,12 +280,26 @@ store::DbResult reattach (store::UserData& ud, std::int64_t offerId, bool accept
     if (accept)
     {
         const auto loc = asText (o[0][0]);
-        mj::Value existing; bool any = false;
-        if (auto r = collect (u, loc, existing, any); ! r.ok) return r;
-        if (any) return { false, 0, "location_has_its_own_data" };
         mj::Value payload; std::string perr;
         if (! mj::parse (asText (o[0][1]), payload, perr)) return { false, 0, "offer_unreadable: " + perr };
+        // N20 R7-04: tags and collections MERGE with the location's own (sets - nothing is overwritten); only a second
+        // favourite/protected state is a real conflict
+        const bool offersUser = payload.get ("location_user").type == mj::Type::Object || payload.get ("uncertain").get ("location_user").type == mj::Type::Object;
+        if (offersUser && u.scalarInt ("SELECT count(*) FROM location_user WHERE location = ?", { loc }).value_or (1) > 0)
+            return { false, 0, "location_has_its_own_favourite_state" };
         if (auto r = restore (u, loc, payload); ! r.ok) return r;
+        // N20 R7-03: the twin offer of the same uncertain rows (at the other candidate) is withdrawn
+        if (const auto& g = payload.get ("group"); g.type == mj::Type::String)
+        {
+            std::vector<Row> twins;
+            if (auto r = u.query ("SELECT id, payload FROM reattach_offers WHERE id <> ? AND reason LIKE 'edited_since_last_check%'", { offerId }, twins); ! r.ok) return r;
+            for (auto& t : twins)
+            {
+                mj::Value tp; std::string te;
+                if (mj::parse (asText (t[1]), tp, te) && tp.get ("group").type == mj::Type::String && tp.get ("group").s == g.s)
+                    if (auto r = u.run ("DELETE FROM reattach_offers WHERE id = ?", { t[0] }); ! r.ok) return r;
+            }
+        }
     }
     if (auto r = u.run ("DELETE FROM reattach_offers WHERE id = ?", { offerId }); ! r.ok) return r;
     return tx.commit();

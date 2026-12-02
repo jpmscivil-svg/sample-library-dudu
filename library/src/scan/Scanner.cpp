@@ -338,6 +338,7 @@ ScanReport Scanner::scanRoot (const std::string& rootId, const ScanOptions& opt)
             for (auto& th : pool) th.join();
 
             store::Db::Tx tx (db);
+            const std::int64_t eventsBefore = db.scalarInt ("SELECT coalesce (max (id), 0) FROM index_events").value_or (0);   // N20 R7-03
             if (! tx.active()) return storeFail (tx.beginResult(), "begin");
             for (size_t k = 0; k < n; ++k)
             {
@@ -414,6 +415,9 @@ ScanReport Scanner::scanRoot (const std::string& rootId, const ScanOptions& opt)
                     if (auto r = db.run ("INSERT OR IGNORE INTO container_facts (content_hash, format, json, facts_version) VALUES (?, ?, ?, 1)", { res[k].contentHash, res[k].format, res[k].factsJson }); ! r.ok) return storeFail (r, "facts");
             }
             point ("before_batch_commit");
+            // N20 R7-03: a replaced event's `at` = when the index starts SHOWING the new file (just before this commit):
+            // owner edits from then on were made on the new file
+            if (auto r = db.run ("UPDATE index_events SET at = ? WHERE id > ? AND kind = 'replaced'", { wallMs(), eventsBefore }); ! r.ok) return storeFail (r, "event");
             if (auto r = tx.commit(); ! r.ok) return storeFail (r, "commit");
             prog.filesDone += (std::int64_t) n;
             // N20 R1-10 (L-P7 peak): fold the WAL back while indexing - every 250 ms, and sooner once the WAL passes 8 MB

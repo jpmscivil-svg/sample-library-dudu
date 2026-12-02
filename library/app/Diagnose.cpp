@@ -23,6 +23,7 @@ fsys::path p8 (const std::string& s) { return fsys::path (std::u8string (s.begin
 std::string s8 (const fsys::path& p) { const auto u = p.u8string(); return std::string (u.begin(), u.end()); }
 mj::Value str (const std::string& s) { return mj::Value::string (s); }
 struct SavedRoot;
+std::vector<SavedRoot> savedRoots (const std::string& json, bool* ok);
 std::vector<std::string> savedRootPaths (const std::string& json);
 std::string verifyBackup (const std::string& json, const std::vector<std::string>& roots);
 std::int64_t sizeOr (const fsys::path& p, std::int64_t none = -1) { std::error_code ec; const auto n = fsys::file_size (p, ec); return ec ? none : (std::int64_t) n; }
@@ -30,8 +31,11 @@ bool readSmall (const fsys::path& p, std::string& out, std::uint64_t cap)
 {
     std::error_code ec; const auto n = fsys::file_size (p, ec);
     if (ec || n > cap) return false;
-    std::ifstream in (p, std::ios::binary); out.assign ((std::istreambuf_iterator<char> (in)), {});
-    return (bool) in || in.eof();
+    // N20 R7-05: read into a buffer of exactly the file's size (growing by doubling peaked at twice the size)
+    std::ifstream in (p, std::ios::binary);
+    out.clear(); out.resize ((size_t) n);
+    if (n > 0 && ! in.read (out.data(), (std::streamsize) n)) { out.clear(); return false; }
+    return in.peek() == std::char_traits<char>::eof();                // nothing beyond the size seen
 }
 // a running session holds the store without read sharing (Windows): that is "in use", not damage
 bool inUseByAnotherOpen (const fsys::path& p)
@@ -162,19 +166,18 @@ Diagnosis diagnose (const std::string& dataDir, int verifyBackups)
         mj::Value o = mj::Value::object(); o.set ("file", str (s8 (backups[i]))); o.set ("bytes", mj::Value::integer (sizeOr (backups[i])));
         if ((int) i < verifyBackups)
         {
-            // N20 R5-08/R6-05: in-memory verification needs about 2.3x the backup's size since the import is streamed
-            // (measured +96 MB for a 41.7 MB backup). The diagnostic verifies backups up to 256 MiB (~600 MB, within the
-            // 800 MB budget); a larger one is reported as such - not as "unreadable" - and `--recover` (up to
-            // RestoreLimits.maxBytes) verifies it before writing.
-            constexpr std::int64_t kVerifyInDiagnoseMax = (std::int64_t) 256 << 20;
+            // N20 R7-05/06/07: verification is streamed and writes nothing (about 1x the backup's size in memory), so the
+            // diagnostic checks every backup the restore can read (RestoreLimits.maxBytes); a larger one is reported as
+            // too large to restore by this version - and is never named in the advice.
+            const std::int64_t limit = (std::int64_t) store::RestoreLimits().maxBytes;
             std::string json, verdict = "unreadable";
             const auto bytes = sizeOr (backups[i]);
-            if (bytes > kVerifyInDiagnoseMax) verdict = "not_verified_here: " + std::to_string (bytes >> 20) + " MiB is above the diagnostic's 256 MiB verification limit (use --recover, which verifies it first)";
-            else if (readSmall (backups[i], json, (std::uint64_t) kVerifyInDiagnoseMax)) verdict = verifyBackup (json, savedRootPaths (json));
+            if (bytes > limit) verdict = "too_large_to_restore: " + std::to_string (bytes >> 20) + " MiB is above the restore limit of " + std::to_string (limit >> 20) + " MiB";
+            else if (readSmall (backups[i], json, (std::uint64_t) limit)) verdict = verifyBackup (json, {});
             o.set ("restore_check", str (verdict));
             if (verdict == "verified" && goodBackup.empty()) goodBackup = s8 (backups[i]);
-            // N20 R6-04: a NEWER backup that was only too large to verify here must not be passed over silently
-            if (verdict.rfind ("not_verified_here", 0) == 0 && goodBackup.empty() && newerUnverified.empty()) newerUnverified = s8 (backups[i]);
+            // N20 R6-04/R7-07: a NEWER backup that cannot be restored by this version is named as such, not passed over
+            if (verdict.rfind ("too_large_to_restore", 0) == 0 && goodBackup.empty() && newerUnverified.empty()) newerUnverified = s8 (backups[i]);
         }
         ba.a.push_back (o);
     }
@@ -185,13 +188,13 @@ Diagnosis diagnose (const std::string& dataDir, int verifyBackups)
     else
     {
         d.advice.push_back ("Nothing in this folder was changed by this check, and the app will not repair it automatically.");
-        if (! okU && ! newerUnverified.empty())
-            d.advice.push_back ("The NEWEST backup could not be verified by this check only because of its size; it is the one to restore first: SampleLibraryDudu --recover \""
-                                + newerUnverified + "\" \"<new empty folder>\" (the recovery verifies it before writing anything). Use an older verified backup only if that fails - it lacks your later changes.");
         if (! okU && ! goodBackup.empty())
             d.advice.push_back ("Your user data can be restored from the newest verified backup into a NEW folder: SampleLibraryDudu --recover \"" + goodBackup
                                 + "\" \"<new data folder>\" - then start the app with --data \"<new data folder>\". Sources are re-checked by identity; the index is rebuilt by indexing.");
-        else if (! okU && newerUnverified.empty()) d.advice.push_back ("No verified backup was found. Keep this folder as it is and ask for help before changing anything in it.");
+        else if (! okU) d.advice.push_back ("No verified backup that this version can restore was found. Keep this folder as it is and ask for help before changing anything in it.");
+        if (! okU && ! newerUnverified.empty())   // N20 R7-07: after the restore instruction, never as the one to restore
+            d.advice.push_back ("Note: a newer backup exists but is larger than this version can restore (" + fsys::path (p8 (newerUnverified)).filename().string()
+                                + "); keep it. A restore from an older backup lacks the changes made after that backup.");
         if (okU && ! okI) d.advice.push_back ("Only the index is affected. User data is intact. The index can be rebuilt from your sources by restoring the newest verified backup into a new folder (as above) and indexing again.");
         d.advice.push_back ("Keep the original folder until the restored library has been checked.");
     }
@@ -205,10 +208,12 @@ namespace
 {
 // the roots a backup records (every kind): path and, when recorded, identity (volume + file id)
 struct SavedRoot { std::string path; bool haveId = false; fs::FileIdentity id; };
-std::vector<SavedRoot> savedRoots (const std::string& json)
+std::vector<SavedRoot> savedRoots (const std::string& json, bool* ok = nullptr)
 {
     // N20 R6-05: only the roots table is read (the whole-document parse was most of recover's memory)
+    // N20 R7-01: `ok` is false when the roots cannot be read - callers that must prove a location then refuse
     std::vector<SavedRoot> out; std::vector<std::string> cols; std::vector<mj::Value> rows;
+    if (ok) *ok = false;
     if (! store::UserData::backupTable (json, "roots", cols, rows).ok) return out;
     int cp = -1, cv = -1, ch = -1, cl = -1;
     for (size_t i = 0; i < cols.size(); ++i)
@@ -217,6 +222,7 @@ std::vector<SavedRoot> savedRoots (const std::string& json)
         if (n == "path") cp = (int) i; else if (n == "fs_volume") cv = (int) i; else if (n == "fs_id_hi") ch = (int) i; else if (n == "fs_id_lo") cl = (int) i;
     }
     if (cp < 0) return out;
+    if (ok) *ok = true;
     for (auto& r : rows)
     {
         SavedRoot sr;
@@ -238,13 +244,14 @@ bool insideSavedRoot (const std::string& path, const std::vector<SavedRoot>& roo
         if ((! r.path.empty() && fs::insideByIdentity (path, r.path)) || (r.haveId && fs::insideIdentity (path, r.id))) { which = r.path; return true; }
     return false;
 }
-// a backup is verified by a restore into a private IN-MEMORY database (N20 R4-02: no folder is created anywhere, so no
-// location has to be proven outside the saved roots - the read-only diagnostic writes nothing)
+// a backup is verified by the restore's own checks without writing anything (N20 R7-05/06: validate-only, streamed - no
+// copy of the store is built; an empty in-memory store only supplies the schema). Structure, columns, value types,
+// limits and every table's manifest digest are checked; foreign keys are checked when the backup is actually restored.
 std::string verifyBackup (const std::string& json, const std::vector<std::string>&)
 {
     store::UserData u;
     if (auto o = u.openInMemory(); ! o.ok) return "unverified: " + o.message;
-    const auto r = u.importJson (json);
+    const auto r = u.importJson (json, {}, true);
     return r.ok ? "verified" : "rejected: " + r.message;
 }
 } // namespace
@@ -266,9 +273,21 @@ RecoverResult recoverInto (const std::string& backupFile, const std::string& new
     const auto where = existed ? newDataDirN : s8 (dst.parent_path());
     if (auto v = fs::checkWritableVolume (where); ! v.ok) { r.error = v.error; r.detail = v.detail; return r; }
     std::string json;
+    // N20 R7-07: a backup above the restore limit is refused with its reason, not as "unreadable"
+    if (std::error_code sec; fsys::file_size (p8 (backupFile), sec) > store::RestoreLimits().maxBytes && ! sec)
+    { r.error = "backup_too_large"; r.detail = backupFile + " is above the restore limit of " + std::to_string (store::RestoreLimits().maxBytes >> 20) + " MiB"; return r; }
     // N20 R5-08: the same size limit as the restore itself (it was 64 MiB here vs 512 MiB in RestoreLimits)
     if (! readSmall (p8 (backupFile), json, store::RestoreLimits().maxBytes)) { r.error = "backup_unreadable"; r.detail = backupFile; return r; }
-    const auto saved = savedRoots (json);                       // parsed once (each parse builds the whole tree)
+    // N20 R7-01: nothing is created until the WHOLE backup has passed the restore's checks (streamed, validate-only) and
+    // its saved roots could be read - a damaged backup is refused here, before any folder exists
+    {
+        store::UserData probe;
+        if (auto o = probe.openInMemory(); ! o.ok) { r.error = "backup_rejected"; r.detail = o.message; return r; }
+        if (auto v = probe.importJson (json, {}, true); ! v.ok) { r.error = "backup_rejected"; r.detail = v.message; return r; }
+    }
+    bool rootsOk = false;
+    const auto saved = savedRoots (json, &rootsOk);             // parsed once
+    if (! rootsOk) { r.error = "backup_rejected"; r.detail = "saved roots unreadable"; return r; }
     {   // the target (or, before it exists, its parent) lies in a saved root - by path or by identity (N20 R2-03)
         std::string which;
         if (insideSavedRoot (where, saved, which)) { r.error = "target_inside_saved_root"; r.detail = newDataDirN + " / " + which; return r; }
