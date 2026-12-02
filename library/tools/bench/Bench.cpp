@@ -1,0 +1,214 @@
+// L0b WP7 - budget measurements on a synthetic library (N01 §10, T-L11; owner budget: 2 workers x 512 MB, UI 800 MB,
+// audition cache 256 MB). Everything runs through the product AppModel and real workers (the product exe).
+//   sld_bench --exe <SampleLibraryDudu> --dir <empty work folder> [--files 100000] [--queries 200]
+// Prints one JSON object. Synthetic material only. Real-PC figures are P-1a; these are CI/build-machine figures.
+#include "AppModel.h"
+#include "Corpus.h"
+#include "util/Platform.h"
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <thread>
+#ifdef _WIN32
+ #ifndef NOMINMAX
+  #define NOMINMAX
+ #endif
+ #include <windows.h>
+ #include <psapi.h>
+#else
+ #include <sys/resource.h>
+ #include <unistd.h>
+#endif
+
+namespace fsys = std::filesystem;
+using namespace sld;
+using Clock = std::chrono::steady_clock;
+
+namespace
+{
+double msSince (Clock::time_point t) { return std::chrono::duration<double, std::milli> (Clock::now() - t).count(); }
+std::string s8 (const fsys::path& p) { const auto u = p.u8string(); return std::string (u.begin(), u.end()); }
+std::uint64_t rssBytes()
+{
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS c {}; GetProcessMemoryInfo (GetCurrentProcess(), &c, sizeof c); return c.WorkingSetSize;
+#else
+    long pages = 0, rss = 0; std::ifstream f ("/proc/self/statm"); f >> pages >> rss; return (std::uint64_t) rss * (std::uint64_t) sysconf (_SC_PAGESIZE);
+#endif
+}
+std::uint64_t peakRssBytes()
+{
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS c {}; GetProcessMemoryInfo (GetCurrentProcess(), &c, sizeof c); return c.PeakWorkingSetSize;
+#else
+    rusage u {}; getrusage (RUSAGE_SELF, &u); return (std::uint64_t) u.ru_maxrss * 1024;
+#endif
+}
+double cpuSeconds()
+{
+#ifdef _WIN32
+    FILETIME a, b, k, u; GetProcessTimes (GetCurrentProcess(), &a, &b, &k, &u);
+    auto t = [] (FILETIME f) { return (double) (((std::uint64_t) f.dwHighDateTime << 32) | f.dwLowDateTime) / 1e7; };
+    return t (k) + t (u);
+#else
+    rusage u {}; getrusage (RUSAGE_SELF, &u);
+    return (double) u.ru_utime.tv_sec + u.ru_utime.tv_usec / 1e6 + (double) u.ru_stime.tv_sec + u.ru_stime.tv_usec / 1e6;
+#endif
+}
+std::string pct (std::vector<double> v)
+{
+    if (v.empty()) return "null";
+    std::sort (v.begin(), v.end());
+    auto at = [&] (double q) { return v[std::min (v.size() - 1, (size_t) (q * (double) (v.size() - 1) + 0.5))]; };
+    char b[160]; std::snprintf (b, sizeof b, "{\"n\":%zu,\"p50\":%.2f,\"p95\":%.2f,\"p99\":%.2f,\"max\":%.2f}", v.size(), at (0.5), at (0.95), at (0.99), v.back());
+    return b;
+}
+std::vector<double> queries (app::AppModel& m, int n, std::uint64_t seed)
+{
+    static const char* words[] = { "g", "pad", "tone", "hit", "voice", "drone", "bell", "-near", "renamed", "g1/g2", "g3 pad", "x", "click 7", "swell" };
+    static const char* facts[] = { "", "", "", "digital_silence", "float", "identical_channels", "grid_below_container" };
+    std::vector<double> ms;
+    std::uint64_t r = seed;
+    for (int i = 0; i < n; ++i)
+    {
+        r = r * 6364136223846793005ull + 1442695040888963407ull;
+        app::AppModel::DiscoverFilter f;
+        f.text = words[(r >> 33) % 14]; f.fact = facts[(r >> 40) % 7]; f.duplicatesOnly = ((r >> 50) & 7) == 0; f.format = ((r >> 54) & 3) == 0 ? "aiff" : "";
+        const auto t0 = Clock::now();
+        const auto total = m.discoverCount (f);
+        const auto offset = total > 200 ? (std::int64_t) ((r >> 20) % (std::uint64_t) (total - 200)) : 0;
+        m.discoverPage (f, offset, 200);
+        ms.push_back (msSince (t0));
+    }
+    return ms;
+}
+} // namespace
+
+int main (int argc, char** argv)
+{
+    std::string exe, dir; int files = 100000, nq = 200;
+    for (int i = 1; i + 1 < argc; i += 2)
+    {
+        const std::string k = argv[i], v = argv[i + 1];
+        if (k == "--exe") exe = v; else if (k == "--dir") dir = v; else if (k == "--files") files = std::stoi (v); else if (k == "--queries") nq = std::stoi (v);
+    }
+    if (exe.empty() || dir.empty()) { std::fprintf (stderr, "usage: sld_bench --exe <product> --dir <empty folder> [--files N] [--queries N]\n"); return 2; }
+    const fsys::path base = fsys::u8path (dir);
+    fsys::create_directories (base / "Src"); fsys::create_directories (base / "Src2"); fsys::create_directories (base / "Src3");
+    std::map<std::string, std::string> out;
+    auto put = [&] (const std::string& k, const std::string& v) { out[k] = v; std::fprintf (stderr, "%s = %s\n", k.c_str(), v.c_str()); };
+    auto num = [] (double d) { char b[64]; std::snprintf (b, sizeof b, "%.3f", d); return std::string (b); };
+
+    // corpus
+    sldc::Spec sp; sp.files = files; sp.depth = 3; sp.fanout = 10; sp.perDir = 120;
+    sldc::Manifest man; std::string e;
+    auto t = Clock::now();
+    if (! sldc::synthetic (s8 (base / "Src"), sp, man, e)) { std::fprintf (stderr, "corpus: %s\n", e.c_str()); return 1; }
+    put ("corpus_files", std::to_string (files)); put ("corpus_bytes", std::to_string (man.totalBytes)); put ("corpus_digest", "\"" + man.digest() + "\"");
+    put ("corpus_generate_s", num (msSince (t) / 1000));
+    sldc::Spec sp2 = sp; sp2.files = std::max (2000, files / 5); sp2.seed = 77;
+    sldc::Manifest man2; if (! sldc::synthetic (s8 (base / "Src2"), sp2, man2, e)) return 1;
+    sldc::Spec sp3 = sp2; sp3.seed = 78; sldc::Manifest man3; if (! sldc::synthetic (s8 (base / "Src3"), sp3, man3, e)) return 1;   // never indexed before the cancel test
+
+    std::string src1, src2, src3;
+    {
+        app::AppModel m; std::string err;
+        t = Clock::now();
+        if (! m.open (s8 (base / "Data"), exe, err)) { std::fprintf (stderr, "open: %s\n", err.c_str()); return 1; }
+        put ("open_first_ms", num (msSince (t)));
+        for (auto d : { "Src", "Src2", "Src3" }) { const auto a = m.addSource (s8 (base / d)); put (std::string ("add_") + d, a.ok ? "\"ok\"" : "\"" + a.error + "\""); }
+        for (auto& r : m.roots()) if (r.kind == "source") (r.path.find ("Src2") != std::string::npos ? src2 : r.path.find ("Src3") != std::string::npos ? src3 : src1) = r.id;
+        // L-P5 indexing rate (real workers, 2 max)
+        t = Clock::now();
+        const auto rep = m.scanSource (src1);
+        const double secs = msSince (t) / 1000;
+        put ("scan_completed", rep.completed ? "true" : "false");
+        put ("scan_identified", std::to_string (rep.identified));
+        put ("scan_s", num (secs)); put ("LP5_files_per_s", num ((double) rep.identified / secs));
+        m.applyIndexEvents();
+        put ("worker_cap", std::to_string (m.pool().maxWorkers()));
+        // L-P2 idle
+        put ("LP2_filter_idle_ms", pct (queries (m, nq, 1)));
+        // L-P2 while indexing: the second source is indexed while queries run
+        std::atomic<bool> done { false };
+        std::thread idx ([&] { m.scanSource (src2); done = true; });
+        std::vector<double> during;
+        while (! done) { auto q = queries (m, 10, (std::uint64_t) during.size() + 7); during.insert (during.end(), q.begin(), q.end()); }
+        idx.join();
+        m.applyIndexEvents();
+        put ("LP2_filter_while_indexing_ms", pct (during));
+        // L-P4 audition: cold (never decoded) and prefetched
+        app::AppModel::DiscoverFilter all;
+        const auto page = m.discoverPage (all, 5000 % std::max<std::int64_t> (1, m.discoverCount (all)), 60);
+        std::vector<audition::Item> items;
+        for (auto& r : page) { audition::Item it; std::string ie; if (m.auditionItem (r.id, it, ie)) items.push_back (it); }
+        std::vector<double> cold, pre;
+        if (items.size() >= 60)
+        {
+            put ("LP4_first_audition_after_start_ms", num (m.auditioner().fetch (items[0], 0, audition::kFirstChunkFrames).ms));   // includes the audition worker's start
+            for (int i = 1; i < 30; ++i) cold.push_back (m.auditioner().fetch (items[(size_t) i], 0, audition::kFirstChunkFrames).ms);
+            m.auditioner().prefetch (std::vector<audition::Item> (items.begin() + 30, items.end()));
+            std::this_thread::sleep_for (std::chrono::seconds (3));
+            for (size_t i = 30; i < items.size(); ++i) pre.push_back (m.auditioner().fetch (items[i], 0, audition::kFirstChunkFrames).ms);
+        }
+        put ("LP4_audition_cold_ms", pct (cold)); put ("LP4_audition_prefetched_ms", pct (pre));
+        put ("audition_cache_bytes", std::to_string (m.auditionCache().bytes())); put ("audition_cache_budget", std::to_string (m.auditionCache().budget()));
+        // L-P12 cancel: indexing of a root never indexed before is cancelled after 300 ms
+        {
+            std::atomic<bool> fin { false }; Clock::time_point cancelAt; scan::ScanReport cr;
+            std::thread s ([&] { cr = m.scanSource (src3); fin = true; });
+            std::this_thread::sleep_for (std::chrono::milliseconds (300));
+            cancelAt = Clock::now(); m.cancelScan(); const double signalled = msSince (cancelAt);
+            s.join(); put ("LP12_cancel_signalled_ms", num (signalled)); put ("LP12_cancel_quiescent_ms", num (msSince (cancelAt)));
+            put ("LP12_cancel_was_running", fin && cr.cancelled ? "true" : "false"); put ("LP12_files_before_cancel", std::to_string (cr.identified));
+        }
+        // L-P13 idle CPU over 5 s with the session open (prefetcher and pool idle)
+        const double c0 = cpuSeconds(); std::this_thread::sleep_for (std::chrono::seconds (5));
+        put ("LP13_idle_cpu_percent", num ((cpuSeconds() - c0) / 5.0 * 100.0));
+        // L-P8 UI process memory (this process holds the session, Discover connection, cache)
+        put ("LP8_ui_rss_mb", num ((double) rssBytes() / 1048576.0)); put ("LP8_ui_peak_rss_mb", num ((double) peakRssBytes() / 1048576.0));
+        // L-P7 index size per file
+        std::error_code ec;
+        const auto db = (double) fsys::file_size (base / "Data" / "index.sqlite", ec);
+        const auto total = (double) m.discoverCount (all);
+        put ("indexed_files", num (total));
+        put ("LP7_index_bytes_per_file", num (db / std::max (1.0, total)));
+        std::uint64_t side = 0; for (auto& n : { "index.sqlite-wal", "index.sqlite-shm" }) { const auto s = fsys::file_size (base / "Data" / n, ec); if (! ec) side += s; }
+        put ("LP7_wal_shm_bytes", std::to_string (side));
+        // L-P12 shutdown: the session is destroyed at the end of this scope
+        t = Clock::now();
+    }
+    put ("LP12_shutdown_ms", num (msSince (t)));
+#ifndef _WIN32
+    { rusage u {}; getrusage (RUSAGE_CHILDREN, &u); put ("worker_peak_rss_mb", num ((double) u.ru_maxrss / 1024.0)); }
+#endif
+    // L-P5 with realistic file sizes: 300 files of ~0.75-2.25 MB (one-shots and loops), indexed by real workers
+    {
+        const fsys::path big = base / "Big"; fsys::create_directories (big);
+        sldc::Spec bs; bs.files = 300; bs.seed = 31; bs.minFrames = 200000; bs.maxFrames = 600000; bs.byteCopies = bs.renamedCopies = bs.crossContainer = bs.nearNeighbours = 0;
+        sldc::Manifest bm; if (! sldc::synthetic (s8 (big), bs, bm, e)) return 1;
+        app::AppModel m; std::string err; m.open (s8 (base / "Data"), exe, err);
+        m.addSource (s8 (big)); std::string bid; for (auto& r : m.roots()) if (r.path.find ("Big") != std::string::npos) bid = r.id;
+        t = Clock::now(); const auto rep = m.scanSource (bid); const double secs = msSince (t) / 1000;
+        put ("LP5_large_files", std::to_string (rep.identified)); put ("LP5_large_mb", num ((double) bm.totalBytes / 1048576.0));
+        put ("LP5_large_files_per_s", num ((double) rep.identified / secs)); put ("LP5_large_mb_per_s", num ((double) bm.totalBytes / 1048576.0 / secs));
+    }
+    // L-P1 start: reopen (warm: just used) and the first Discover page
+    {
+        app::AppModel m; std::string err;
+        t = Clock::now();
+        m.open (s8 (base / "Data"), exe, err);
+        app::AppModel::DiscoverFilter all; m.discoverCount (all); m.discoverPage (all, 0, 200);
+        put ("LP1_start_warm_ms", num (msSince (t)));
+        put ("ui_rss_after_start_mb", num ((double) rssBytes() / 1048576.0));
+    }
+    std::printf ("{");
+    bool first = true;
+    for (auto& [k, v] : out) { std::printf ("%s\"%s\":%s", first ? "" : ",", k.c_str(), v.c_str()); first = false; }
+    std::printf ("}\n");
+    return 0;
+}

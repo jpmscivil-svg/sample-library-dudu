@@ -127,6 +127,22 @@ ALTER TABLE files ADD COLUMN new_location INTEGER NOT NULL DEFAULT 0;
 CREATE TABLE index_events (id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('moved','replaced')),
   root_id TEXT NOT NULL, rel_path TEXT NOT NULL, from_root_id TEXT, from_rel_path TEXT,
   old_content_hash TEXT, old_pcm_id TEXT, new_content_hash TEXT, new_pcm_id TEXT, generation INTEGER NOT NULL, at INTEGER NOT NULL);
+)SQL" },
+        { 6, R"SQL(
+-- L0b WP7 (L-P2 at 100 k): measured flags as bits on the file row (store::kFact*), written by the scanner, so Discover
+-- never parses JSON per row; and the set of PcmIds shared by more than one present file, rebuilt after every scan.
+ALTER TABLE files ADD COLUMN facts_flags INTEGER;
+UPDATE files SET facts_flags = (SELECT
+    (json_extract(c.json, '$.digital_silence') = 1) * 1
+  | (json_extract(c.json, '$.identical_channels') = 1) * 2
+  | (json_extract(c.json, '$.inverted_copy') = 1) * 4
+  | (json_array_length(c.json, '$.silent_channels') > 0) * 8
+  | (EXISTS (SELECT 1 FROM json_each(c.json, '$.flat_top_runs') WHERE value > 0)) * 16
+  | (json_extract(c.json, '$.float') = 1) * 32
+  | (json_extract(c.json, '$.grid') LIKE '%grid in%') * 64
+  FROM container_facts c WHERE c.content_hash = files.content_hash);
+CREATE TABLE dup_pcm (pcm_id TEXT PRIMARY KEY) WITHOUT ROWID;
+INSERT INTO dup_pcm SELECT pcm_id FROM files WHERE state = 'present' AND pcm_id IS NOT NULL GROUP BY pcm_id HAVING count(*) > 1;
 )SQL" } };
     return steps;
 }
@@ -168,6 +184,33 @@ DbResult Index::exactGroups (bool byPcm, const GroupPage& page, std::vector<Dupl
         out.push_back (std::move (g));
     }
     return {};
+}
+
+DbResult Index::rebuildDuplicates()
+{
+    Db::Tx tx (db_);
+    if (! tx.active()) return tx.beginResult();
+    if (auto r = db_.exec ("DELETE FROM dup_pcm; INSERT INTO dup_pcm SELECT pcm_id FROM files WHERE state = 'present' AND pcm_id IS NOT NULL"
+                           " GROUP BY pcm_id HAVING count(*) > 1;"); ! r.ok) return r;
+    return tx.commit();
+}
+
+int factsFlags (const std::string& factsJson)
+{
+    mj::Value v; std::string e;
+    if (factsJson.empty() || ! mj::parse (factsJson, v, e) || v.type != mj::Type::Object) return 0;
+    auto b = [&] (const char* k) { const auto& x = v.get (k); return x.type == mj::Type::Bool && x.b; };
+    auto anyPositive = [&] (const char* k) { const auto& x = v.get (k); if (x.type != mj::Type::Array) return false; for (auto& e2 : x.a) if (e2.type == mj::Type::Int && e2.i > 0) return true; return false; };
+    const auto& sc = v.get ("silent_channels"); const auto& g = v.get ("grid");
+    int f = 0;
+    if (b ("digital_silence")) f |= kFactDigitalSilence;
+    if (b ("identical_channels")) f |= kFactIdenticalChannels;
+    if (b ("inverted_copy")) f |= kFactInvertedCopy;
+    if (sc.type == mj::Type::Array && ! sc.a.empty()) f |= kFactSilentChannel;
+    if (anyPositive ("flat_top_runs")) f |= kFactFlatTop;
+    if (b ("float")) f |= kFactFloat;
+    if (g.type == mj::Type::String && g.s.find ("grid in") != std::string::npos) f |= kFactGridBelowContainer;
+    return f;
 }
 
 std::vector<DuplicateGroup> Index::exactGroups (bool byPcm, int limitGroups)

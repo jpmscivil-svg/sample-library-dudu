@@ -238,13 +238,14 @@ ScanReport Scanner::scanRoot (const std::string& rootId, const ScanOptions& opt)
                                          { rootId, join (D, e.name), res[k].contentHash, res[k].pcmId, G, wallMs(), prev->second.rowId }); ! r.ok) return storeFail (r, "event");
                 const Row row { rootId, join (D, e.name), D, i64 (e.id.volume), i64 (e.id.idHigh), i64 (e.id.idLow), i64 (e.size), e.mtimeNs, e.ctimeNs,
                                 (std::int64_t) (e.weakId ? 1 : 0), keepContent ? textOrNull (res[k].contentHash) : Value {}, v.verified ? textOrNull (res[k].pcmId) : Value {},
-                                keepContent ? textOrNull (res[k].format) : Value {}, G, v.state, textOrNull (v.detail), (std::int64_t) (prev == known.end() ? 1 : 0) };
-                if (auto r = db.run ("INSERT INTO files (root_id, rel_path, dir_rel, fs_volume, fs_id_hi, fs_id_lo, size, mtime_ns, ctime_ns, weak_id, content_hash, pcm_id, format, generation, state, detail, new_location)"
-                                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                                keepContent ? textOrNull (res[k].format) : Value {}, G, v.state, textOrNull (v.detail), (std::int64_t) (prev == known.end() ? 1 : 0),
+                                v.verified ? Value { (std::int64_t) store::factsFlags (res[k].factsJson) } : Value {} };
+                if (auto r = db.run ("INSERT INTO files (root_id, rel_path, dir_rel, fs_volume, fs_id_hi, fs_id_lo, size, mtime_ns, ctime_ns, weak_id, content_hash, pcm_id, format, generation, state, detail, new_location, facts_flags)"
+                                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                                      " ON CONFLICT (root_id, rel_path) DO UPDATE SET dir_rel = excluded.dir_rel, fs_volume = excluded.fs_volume, fs_id_hi = excluded.fs_id_hi,"
                                      " fs_id_lo = excluded.fs_id_lo, size = excluded.size, mtime_ns = excluded.mtime_ns, ctime_ns = excluded.ctime_ns, weak_id = excluded.weak_id,"
                                      " content_hash = excluded.content_hash, pcm_id = excluded.pcm_id, format = excluded.format, generation = excluded.generation,"
-                                     " state = excluded.state, detail = excluded.detail", row); ! r.ok) return storeFail (r, "file");
+                                     " state = excluded.state, detail = excluded.detail, facts_flags = excluded.facts_flags", row); ! r.ok) return storeFail (r, "file");
                 if (res[k].status == IdentifyResult::Quarantined)
                     if (auto r = db.run ("INSERT OR REPLACE INTO quarantine (fs_volume, fs_id_hi, fs_id_lo, size, mtime_ns, location, op, reason, detail, at) VALUES (?, ?, ?, ?, ?, ?, 'identify', ?, NULL, ?)",
                                          { i64 (e.id.volume), i64 (e.id.idHigh), i64 (e.id.idLow), i64 (e.size), e.mtimeNs, rootId + ":" + join (D, e.name), res[k].detail, wallMs() }); ! r.ok) return storeFail (r, "quarantine");

@@ -105,7 +105,9 @@ TEST (AppModel, TID4_RelabelledDriveIsRecognisedAndACloneIsAskedAbout)
 {
     const auto base = fsys::path (sldt::tempDir ("am-tid4"));
     for (auto d : { "Kicks", "Snares", "Pads" }) fsys::create_directories (base / "E-Drive" / "Library" / d);
-    for (auto f : { "Kicks/k1.wav", "Snares/s1.wav", "Pads/p1.wav", "readme.txt" }) std::ofstream (base / "E-Drive" / "Library" / f, std::ios::binary) << "data-" << f;
+    for (auto d : { "Kicks", "Snares", "Pads" })
+        for (int i = 0; i < 3; ++i) std::ofstream (base / "E-Drive" / "Library" / d / (std::string (d) + std::to_string (i) + ".wav"), std::ios::binary) << "data-" << d << i;
+    std::ofstream (base / "E-Drive" / "Library" / "readme.txt", std::ios::binary) << "readme";
     std::string firstId;
     {
         app::AppModel m; std::string err;
@@ -137,6 +139,18 @@ TEST (AppModel, TID4_RelabelledDriveIsRecognisedAndACloneIsAskedAbout)
     CHECK (m.addSource (s8 (base / "Backup" / "Library"), app::AppModel::SameAs::NewRoot).ok);
     sources = 0; for (auto& r : m.roots()) if (r.kind == "source") ++sources;
     CHECK_EQ (sources, 2);
+    // N20 self-test finding W3: two DIFFERENT libraries with the same folder skeleton are not clones of each other
+    // (the files sit three levels down, below a shared folder skeleton - the shape that defeated the first signature)
+    for (auto lib : { "VendorA", "VendorB" })
+        for (auto d : { "Drums/Kicks", "Drums/Snares", "Tonal/Keys", "Tonal/Pads" })
+        {
+            fsys::create_directories (base / lib / "Library" / d);
+            for (int i = 0; i < 4; ++i) std::ofstream (base / lib / "Library" / d / (std::string (lib) + "-" + std::to_string (i) + ".wav"), std::ios::binary) << lib << d << i << std::string ((size_t) (i + 1) * (lib[6] == 'A' ? 3 : 5), 'x');
+        }
+    for (auto lib : { "VendorA", "VendorB" }) std::ofstream (base / lib / "Library" / "License.txt", std::ios::binary) << "Royalty-free licence: see the vendor site.\n";   // same file in both packs
+    const auto va = m.addSource (s8 (base / "VendorA" / "Library")), vb = m.addSource (s8 (base / "VendorB" / "Library"));
+    sldt::note ("same_skeleton", std::string (va.ok ? "ok" : va.error) + " / " + (vb.ok ? "ok" : vb.error));
+    CHECK (va.ok); CHECK (vb.ok);
     // two unrelated EMPTY folders are never "the same"
     fsys::create_directories (base / "EmptyA"); fsys::create_directories (base / "EmptyB");
     CHECK (m.addSource (s8 (base / "EmptyA")).ok); CHECK (m.addSource (s8 (base / "EmptyB")).ok);

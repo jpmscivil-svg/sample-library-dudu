@@ -133,6 +133,11 @@ jobs:
           xvfb-run -a "$P" --selftest "$RUNNER_TEMP/shell/data" "$RUNNER_TEMP/shell/src" | tee out/shell-selftest-linux.json
           grep -q '"ok":true' out/shell-selftest-linux.json && grep -q '"screenshot":true' out/shell-selftest-linux.json
           grep -q '"indexed":1' out/shell-selftest-linux.json && grep -q '"discover":1' out/shell-selftest-linux.json && grep -q '"audition":"ok"' out/shell-selftest-linux.json
+          # L0b WP7 / T-L11: budgets on a 100 000-file synthetic library (product AppModel, real workers)
+          B=$(find build -name sld_bench -type f | head -1); mkdir -p "$RUNNER_TEMP/bench"
+          $B --exe "$P" --dir "$RUNNER_TEMP/bench" --files 100000 --queries 200 > out/budgets-linux.json 2> out/budgets-linux-log.txt
+          python3 library/tools/check_budgets.py out/budgets-linux.json | tee out/budgets-linux.txt
+          rm -rf "$RUNNER_TEMP/bench"
           cp "$RUNNER_TEMP/shell/data/selftest/main-view.png" out/shell-main-view-linux.png
       - name: File-write and socket monitor (product bootstrap + full session, strace -ff) + negative control
         run: |
@@ -230,6 +235,14 @@ jobs:
           Get-Content out\shell-selftest-windows.json
           if (-not (Select-String -Path out\shell-selftest-windows.json -Pattern '"screenshot":true' -Quiet)) { throw "shell self-test failed" }
           if (-not (Select-String -Path out\shell-selftest-windows.json -Pattern '"audition":"ok"' -Quiet)) { throw "shell self-test: index/Discover/audition chain failed" }
+          # L0b WP7 / T-L11: budgets on a 100 000-file synthetic library on NTFS (product AppModel, real workers)
+          $B = (Get-ChildItem build -Recurse -Filter sld_bench.exe | Select-Object -First 1).FullName
+          $bd = Join-Path $env:RUNNER_TEMP "bench"; New-Item -ItemType Directory -Force $bd | Out-Null
+          & $B --exe $P --dir $bd --files 100000 --queries 200 > out\budgets-windows.json 2> out\budgets-windows-log.txt
+          if ($LASTEXITCODE -ne 0) { Get-Content out\budgets-windows-log.txt; throw "sld_bench failed" }
+          python library\tools\check_budgets.py out\budgets-windows.json | Tee-Object out\budgets-windows.txt
+          if ($LASTEXITCODE -ne 0) { throw "budgets failed" }
+          Remove-Item -Recurse -Force $bd
           if (-not (Select-String -Path out\shell-selftest-windows.json -Pattern 'Low integrity' -Quiet)) { throw "shell worker is not Low integrity" }
           Copy-Item "$sd\data\selftest\main-view.png" out\shell-main-view-windows.png
           "runner $env:ImageOS $env:ImageVersion`ncommit $env:GITHUB_SHA`nJUCE $env:JUCE_COMMIT`nVST3 $env:SLD_TEST_VST3" | Out-File out\TOOLCHAIN-windows.txt

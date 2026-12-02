@@ -55,6 +55,11 @@ private:
 struct DuplicateGroup { std::string key; std::int64_t total = 0; std::vector<std::string> members; };   // members: "<root>:<relpath>"
 struct GroupPage { std::int64_t offset = 0; std::int64_t limit = 1000; std::int64_t memberLimit = 1000; };   // bounded, paginated
 
+// L0b WP7: measured flags as bits on files.facts_flags (exact facts only; never inferred)
+enum : int { kFactDigitalSilence = 1, kFactIdenticalChannels = 2, kFactInvertedCopy = 4, kFactSilentChannel = 8, kFactFlatTop = 16,
+             kFactFloat = 32, kFactGridBelowContainer = 64 };
+int factsFlags (const std::string& factsJson);   // from a worker's facts JSON
+
 class Index
 {
 public:
@@ -62,6 +67,7 @@ public:
     Db& db() { return db_; }
     DbResult exactGroups (bool byPcm, const GroupPage& page, std::vector<DuplicateGroup>& out);
     std::vector<DuplicateGroup> exactGroups (bool byPcm, int limitGroups = 1000);   // convenience (errors -> empty)
+    DbResult rebuildDuplicates();   // dup_pcm := PcmIds of more than one present file (after every scan)
 private:
     Db db_;
 };

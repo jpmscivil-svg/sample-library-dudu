@@ -9,6 +9,7 @@
 
 namespace sld::app
 {
+namespace { std::string rootSignature (const std::string& path, const fs::FileIdentity& id); }
 namespace fsys = std::filesystem;
 namespace
 {
@@ -183,6 +184,15 @@ bool AppModel::open (const std::string& dataDir, const std::string& exePath, std
         if (root.kind != fs::RootKind::Data)
             ud_.db().run ("UPDATE roots SET fs_volume=?, fs_id_hi=?, fs_id_lo=? WHERE id=? AND fs_volume IS NULL",
                           { (std::int64_t) root.identity.volume, (std::int64_t) root.identity.idHigh, (std::int64_t) root.identity.idLow, root.id });
+    // T-ID-4: sources saved without a current-format signature get one (read-only, bounded listing of the source)
+    for (auto& root : reg_.roots())
+        if (root.kind == fs::RootKind::Source)
+        {
+            std::vector<store::Row> mh;
+            ud_.db().query ("SELECT marker_hash FROM roots WHERE id = ?", { root.id }, mh);
+            const bool current = ! mh.empty() && std::holds_alternative<std::string> (mh[0][0]) && std::get<std::string> (mh[0][0]).rfind ("sig2:", 0) == 0;
+            if (! current) { const auto sig = rootSignature (root.path, root.identity); if (! sig.empty()) ud_.db().run ("UPDATE roots SET marker_hash = ? WHERE id = ?", { sig, root.id }); }
+        }
     lastCheckpoint_ = ud_.db().checkpoint();
     pool_ = std::make_unique<worker::WorkerPool> (exe_, writer_.get(), "data");
     if (auto r = discover_.open (reg_, "data", "index.sqlite"); ! r.ok) { error = "index (read connection): " + r.message; return false; }
@@ -215,34 +225,33 @@ fs::Status AppModel::addRoot (const std::string& path, fs::RootKind kind, const 
 
 namespace
 {
-// bounded and read-only: names, kinds and sizes of the root's first two levels (at most 512 entries), sorted. Too little
-// content (fewer than 4 entries, or no non-empty file) gives no signature: an empty folder is never "the same" as
-// another empty folder.
+// bounded and read-only (L0b T-ID-4; N20 self-test finding W3): a deterministic breadth-first sample of the root's FILES -
+// relative path and size of up to 256 files, at most 64 folder listings, depth <= 8, sorted. Folder names alone are not
+// a signature (two different libraries often share a folder skeleton); fewer than 8 non-empty files give no signature,
+// so small or empty folders are never "the same" as another.
 std::string rootSignature (const std::string& path, const fs::FileIdentity& id)
 {
-    std::vector<std::string> items; bool anyData = false;
-    auto top = fs::listBeneath (path, id, "", 4096);
-    if (! top.status.ok) return {};
-    for (auto& e : top.entries)
+    std::vector<std::string> files; int nonEmpty = 0, listings = 0;
+    std::vector<std::pair<std::string, int>> queue { { "", 0 } };
+    for (size_t qi = 0; qi < queue.size() && listings < 64 && files.size() < 256; ++qi)
     {
-        if (items.size() >= 512) break;
-        items.push_back ("1|" + e.name + "|" + std::to_string ((int) e.kind) + "|" + (e.kind == fs::DirEntry::File ? std::to_string (e.size) : std::string ("-")));
-        anyData |= e.kind == fs::DirEntry::File && e.size > 0;
-        if (e.kind != fs::DirEntry::Dir) continue;
-        auto sub = fs::listBeneath (path, id, e.name, 4096);
-        if (! sub.status.ok) continue;
-        for (auto& c : sub.entries)
+        const auto [dir, depth] = queue[qi];
+        auto l = fs::listBeneath (path, id, dir, 4096); ++listings;
+        if (! l.status.ok) continue;
+        std::sort (l.entries.begin(), l.entries.end(), [] (const fs::DirEntry& a, const fs::DirEntry& b) { return a.name < b.name; });
+        for (auto& e : l.entries)
         {
-            if (items.size() >= 512) break;
-            items.push_back ("2|" + e.name + "/" + c.name + "|" + std::to_string ((int) c.kind) + "|" + (c.kind == fs::DirEntry::File ? std::to_string (c.size) : std::string ("-")));
-            anyData |= c.kind == fs::DirEntry::File && c.size > 0;
+            if (e.badName) continue;
+            const auto rel = dir.empty() ? e.name : dir + "/" + e.name;
+            if (e.kind == fs::DirEntry::Dir && depth < 8) queue.push_back ({ rel, depth + 1 });
+            else if (e.kind == fs::DirEntry::File && files.size() < 256) { files.push_back (rel + "|" + std::to_string (e.size)); nonEmpty += e.size > 0; }
         }
     }
-    if (items.size() < 4 || ! anyData) return {};
-    std::sort (items.begin(), items.end());
+    if (nonEmpty < 8) return {};
+    std::sort (files.begin(), files.end());
     sd::Sha256 h;
-    for (auto& it : items) { h.update (it.data(), it.size()); h.update ("\n", 1); }
-    return "sig1:" + h.finishHex();
+    for (auto& it : files) { h.update (it.data(), it.size()); h.update ("\n", 1); }
+    return "sig2:" + h.finishHex();
 }
 } // namespace
 
@@ -336,6 +345,10 @@ scan::ScanReport AppModel::scanSource (const std::string& rootId, std::function<
     scan::ScanOptions o;
     auto r = sc.scanRoot (rootId, o);
     { std::lock_guard<std::mutex> g (scanMu_); activeScan_ = nullptr; }
+    // whatever the outcome (complete, cancelled, offline, stopped): Discover's same-audio set follows the index, and
+    // the WAL is folded back (L-P7: WAL + temp stay small; TRUNCATE is skipped, not forced, while a reader is active)
+    if (auto d = idx_.rebuildDuplicates(); ! d.ok && r.error.empty()) r.error = "duplicates: " + d.message;
+    idx_.db().checkpoint();
     return r;
 }
 
@@ -367,20 +380,16 @@ std::string AppModel::discoverWhere (const DiscoverFilter& f, std::vector<store:
     addWord();
     if (! f.format.empty()) { w += " AND f.format = ?"; args.push_back (f.format); }
     if (! f.rootId.empty()) { w += " AND f.root_id = ?"; args.push_back (f.rootId); }
-    if (f.duplicatesOnly) w += " AND f.pcm_id IN (SELECT pcm_id FROM files WHERE state = 'present' AND pcm_id IS NOT NULL GROUP BY pcm_id HAVING count(*) > 1)";
-    // measured flags only (exact facts): fixed SQL per flag, never caller text
-    static const std::map<std::string, std::string> facts {
-        { "digital_silence", "json_extract(c.json, '$.digital_silence') = 1" },
-        { "identical_channels", "json_extract(c.json, '$.identical_channels') = 1" },
-        { "inverted_copy", "json_extract(c.json, '$.inverted_copy') = 1" },
-        { "silent_channel", "json_array_length(c.json, '$.silent_channels') > 0" },
-        { "flat_top", "EXISTS (SELECT 1 FROM json_each(c.json, '$.flat_top_runs') WHERE value > 0)" },
-        { "float", "json_extract(c.json, '$.float') = 1" },
-        { "grid_below_container", "json_extract(c.json, '$.grid') LIKE '%grid in%'" } };
+    if (f.duplicatesOnly) w += " AND f.pcm_id IN (SELECT pcm_id FROM dup_pcm)";
+    // measured flags only (exact facts): a fixed bit per flag, never caller text
+    static const std::map<std::string, int> facts {
+        { "digital_silence", store::kFactDigitalSilence }, { "identical_channels", store::kFactIdenticalChannels }, { "inverted_copy", store::kFactInvertedCopy },
+        { "silent_channel", store::kFactSilentChannel }, { "flat_top", store::kFactFlatTop }, { "float", store::kFactFloat },
+        { "grid_below_container", store::kFactGridBelowContainer } };
     if (! f.fact.empty())
     {
         const auto it = facts.find (f.fact);
-        w += " AND " + (it == facts.end() ? std::string ("0") : it->second);
+        w += it == facts.end() ? std::string (" AND 0") : " AND (f.facts_flags & " + std::to_string (it->second) + ") != 0";
     }
     return w;
 }
@@ -390,7 +399,7 @@ std::int64_t AppModel::discoverCount (const DiscoverFilter& f, std::string* erro
     std::vector<store::Value> args;
     const auto w = discoverWhere (f, args);
     std::vector<store::Row> rows;
-    const auto r = discover_.query ("SELECT count(*) FROM files f LEFT JOIN container_facts c ON c.content_hash = f.content_hash WHERE " + w, args, rows);
+    const auto r = discover_.query ("SELECT count(*) FROM files f WHERE " + w, args, rows);
     if (! r.ok || rows.empty()) { if (error) *error = r.message; return 0; }
     return std::get<std::int64_t> (rows[0][0]);
 }
@@ -405,7 +414,7 @@ std::vector<AppModel::DiscoverRow> AppModel::discoverPage (const DiscoverFilter&
     std::vector<store::Row> rows;
     const auto r = discover_.query ("SELECT f.id, f.root_id, f.rel_path, f.format, f.content_hash, f.pcm_id, f.size,"
                                     " (SELECT count(*) FROM files d WHERE d.pcm_id = f.pcm_id AND d.state = 'present')"
-                                    " FROM files f LEFT JOIN container_facts c ON c.content_hash = f.content_hash WHERE " + w
+                                    " FROM files f WHERE " + w
                                     + " ORDER BY f.root_id, f.rel_path LIMIT ? OFFSET ?", args, rows);
     if (! r.ok) { if (error) *error = r.message; return out; }
     auto str = [] (const store::Value& v) { return std::holds_alternative<std::string> (v) ? std::get<std::string> (v) : std::string(); };
