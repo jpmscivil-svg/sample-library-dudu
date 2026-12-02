@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <ctime>
 
 #if defined(_WIN32)
  #ifndef NOMINMAX
@@ -868,23 +869,38 @@ Status SafeWriter::publishOwned (const std::string& rootId, const std::string& f
     const std::string privName = ".sld-pub-" + randomToken();
     const std::string privRel = (tc.size() > 1 ? toRel.substr (0, toRel.size() - tc.back().size()) : std::string()) + privName;
     const LONG rs = renameRelative (h.h, to.dir.h, widen (privName), false);
-    if (rs < 0) return Status::fail ("publish_failed", privRel);
+    if (rs < 0) return Status::fail ("publish_failed", toRel + " (not moved: it is still at " + fromRel + ")");
     if (testHook) testHook ("published");
     std::string where = privRel;
     std::vector<Handle> held;
     auto back = [&] (const std::string& code, const std::string& why) -> Status
     {
         held.clear();
-        const LONG rb = renameRelative (h.h, from.dir.h, from.leaf, false);
+        // N18 (ADV18R4-5): a folder cannot be renamed while another process has a file inside it open (e.g. an
+        // indexer or a virus scanner); a short bounded retry covers such brief opens
+        auto moveTo = [&] (HANDLE dir, const std::wstring& name) -> LONG
+        {
+            LONG r = 0;
+            for (int i = 0; i < 20; ++i)
+            {
+                r = renameRelative (h.h, dir, name, false);
+                if (r >= 0 || (r != (LONG) 0xC0000022 /* ACCESS_DENIED */ && r != (LONG) 0xC0000043 /* SHARING_VIOLATION */)) break;
+                Sleep (50);
+            }
+            return r;
+        };
+        const LONG rb = moveTo (from.dir.h, from.leaf);
         if (rb >= 0) return Status::fail (code, why + " (moved back to " + fromRel + ")");
         if (where == toRel)
-        {   // never left at the export name: a fresh private name in the destination folder (no-replace)
-            const std::string fresh = ".sld-pub-" + randomToken();
-            if (renameRelative (h.h, to.dir.h, widen (fresh), false) >= 0)
+        {   // never left at the export name if it can be helped: a fresh private name in the destination folder
+            std::string fresh; try { fresh = ".sld-pub-" + randomToken(); } catch (...) {}
+            if (! fresh.empty() && moveTo (to.dir.h, widen (fresh)) >= 0)
                 where = (tc.size() > 1 ? toRel.substr (0, toRel.size() - tc.back().size()) : std::string()) + fresh;
         }
+        const bool atExport = where == toRel;
         return Status::fail ("publish_rollback_failed", code + ": " + why + "; NOT moved back (" + (rb == kSTATUS_OBJECT_NAME_COLLISION ? std::string ("the original name is now taken") : std::string ("move failed"))
-                                                         + ") - the publication is retained at " + where + ", nothing was replaced or deleted");
+                                                         + ") - " + (atExport ? "VERIFICATION FAILED and it could not be moved (files in it are open by another process): " + toRel + " is NOT a valid export"
+                                                                              : "the publication is retained at " + where) + ", nothing was replaced or deleted");
     };
     if (! containedWin (to.dir.h, root->identity)) return back ("containment_changed", toRel + " (after publish)");
     if (auto s = validate(); ! s.ok) return back ("foreign_content", s.detail + " (inserted during publication)");
@@ -1546,7 +1562,7 @@ Status SafeWriter::publishOwned (const std::string& rootId, const std::string& f
     std::string curName = ".sld-pub-" + randomToken();
     const std::string privRel = (tc.size() > 1 ? toRel.substr (0, toRel.size() - tc.back().size()) : std::string()) + curName;
     if (::syscall (SYS_renameat2, from.fd, fc.back().c_str(), to.fd, curName.c_str(), 1u /* RENAME_NOREPLACE */) != 0)
-        return Status::fail ("publish_failed", privRel);
+        return Status::fail ("publish_failed", toRel + " (not moved: it is still at " + fromRel + ")");
     std::string where = privRel;
     if (testHook) testHook ("published");
     auto back = [&] (const std::string& code, const std::string& why) -> Status
@@ -1565,7 +1581,7 @@ Status SafeWriter::publishOwned (const std::string& rootId, const std::string& f
         const int e2 = errno;
         if (where == toRel)
         {   // never left at the export name: a fresh private name in the destination folder (no-replace)
-            const std::string fresh = ".sld-pub-" + randomToken();
+            std::string fresh; try { fresh = ".sld-pub-" + randomToken(); } catch (...) { fresh = ".sld-pub-" + std::to_string ((unsigned long long) ::getpid()) + "-" + std::to_string ((long long) ::time (nullptr)); }
             if (::syscall (SYS_renameat2, to.fd, curName.c_str(), to.fd, fresh.c_str(), 1u /* RENAME_NOREPLACE */) == 0)
             { curName = fresh; where = (tc.size() > 1 ? toRel.substr (0, toRel.size() - tc.back().size()) : std::string()) + fresh; }
         }

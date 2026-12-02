@@ -338,8 +338,8 @@ void Exporter::collectedImpl (const sd::Kit& kit, const std::string& exportRootI
         if (! res.issues.empty()) return;
     }
     fs::FileIdentity stagedId;
-    if (auto s2 = w_.identityOf (exportRootId, stageRel, stagedId); ! s2.ok) { res.issues.push_back ({ "publish", s2.error, s2.detail }); return; }
-    if (auto s2 = w_.publishOwned (exportRootId, stageRel, folderRel, stagedId); ! s2.ok) { res.issues.push_back ({ "publish", s2.error, s2.detail }); return; }
+    if (auto s2 = w_.identityOf (exportRootId, stageRel, stagedId); ! s2.ok) { res.issues.push_back ({ "publish", s2.error, s2.detail }); if (s2.error == "publish_rollback_failed") res.retained.push_back ({ "publish", s2.error, s2.detail }); return; }
+    if (auto s2 = w_.publishOwned (exportRootId, stageRel, folderRel, stagedId); ! s2.ok) { res.issues.push_back ({ "publish", s2.error, s2.detail }); if (s2.error == "publish_rollback_failed") res.retained.push_back ({ "publish", s2.error, s2.detail }); return; }
     res.mainRel = folderRel + "/" + name; res.mainAbs = absPathIn (reg_, exportRootId, res.mainRel);
     res.ok = true;
 }
@@ -663,7 +663,7 @@ void Exporter::monolithImpl (const sd::Kit& kit, const std::string& exportRootId
     if (! ph.status.ok || ph.identity != wr.identity) { res.issues.push_back ({ "monolith", "staged_archive_replaced", ph.status.error }); return; }
     fs::closeReadHandle (ah); ah.status.ok = false;
     lock.reset();
-    if (auto s2 = w_.publishOwned (exportRootId, stagedRel, fileRel, wr.identity); ! s2.ok) { res.issues.push_back ({ "publish", s2.error, s2.detail }); return; }
+    if (auto s2 = w_.publishOwned (exportRootId, stagedRel, fileRel, wr.identity); ! s2.ok) { res.issues.push_back ({ "publish", s2.error, s2.detail }); if (s2.error == "publish_rollback_failed") res.retained.push_back ({ "publish", s2.error, s2.detail }); return; }
     res.mainRel = fileRel; res.mainAbs = absPathIn (reg_, exportRootId, fileRel);
     res.copied = plan->copied; res.shared = plan->shared;
     res.ok = true;
