@@ -202,7 +202,7 @@ TEST (TMUT, F_BackupDiagnoseAndUserDataWritesDuringAScan)
     sldc::Spec sp; sp.files = 3000; sp.seed = 12; sldc::Manifest man; std::string e;
     fsys::create_directories (base / "Src");
     CHECK (sldc::synthetic (s8 (base / "Src"), sp, man, e));
-    app::AppModel m; std::string err;
+    auto session = std::make_unique<app::AppModel>(); auto& m = *session; std::string err;
     CHECK (m.open (s8 (base / "Data"), SLD_PRODUCT_EXE, err));
     CHECK (m.addSource (s8 (base / "Src")).ok);
     std::string src; for (auto& r : m.roots()) if (r.kind == "source") src = r.id;
@@ -221,8 +221,11 @@ TEST (TMUT, F_BackupDiagnoseAndUserDataWritesDuringAScan)
     CHECK (rep.completed); CHECK_EQ (rep.identified, 3000);
     CHECK (backups > 0); CHECK (diagnoses > 0);
     const auto f = m.applyIndexEvents(); (void) f;
-    const auto d = app::diagnose (s8 (base / "Data"), 3);
-    CHECK (d.healthy);
+    {   // while the session is open: healthy (Linux) or reported in use (Windows sharing) - never "damaged"
+        const auto d = app::diagnose (s8 (base / "Data"), 3);
+        if (! d.healthy && ! d.inUse) sldt::note ("open_session_diagnosis", d.json.substr (0, 400));
+        CHECK (d.healthy || d.inUse);
+    }
     CHECK_EQ (m.userData().db().scalarInt ("SELECT count(*) FROM tags").value_or (-1), (std::int64_t) writes);
     // a move after all this is still followed exactly once
     fsys::create_directories (base / "Src" / "moved");
@@ -231,4 +234,8 @@ TEST (TMUT, F_BackupDiagnoseAndUserDataWritesDuringAScan)
     m.scanSource (src);
     const auto f1 = m.applyIndexEvents(); const auto f2 = m.applyIndexEvents();
     CHECK_EQ (f1.moved, 1); CHECK_EQ (f2.moved, 0);
+    session.reset();                                                                    // closed: the folder is healthy
+    const auto d = app::diagnose (s8 (base / "Data"), 3);
+    if (! d.healthy) sldt::note ("closed_diagnosis", d.json.substr (0, 400));
+    CHECK (d.healthy);
 }

@@ -7,6 +7,12 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#ifdef _WIN32
+ #ifndef NOMINMAX
+  #define NOMINMAX
+ #endif
+ #include <windows.h>
+#endif
 
 namespace fsys = std::filesystem;
 namespace sld::app
@@ -23,6 +29,18 @@ bool readSmall (const fsys::path& p, std::string& out, std::uint64_t cap)
     if (ec || n > cap) return false;
     std::ifstream in (p, std::ios::binary); out.assign ((std::istreambuf_iterator<char> (in)), {});
     return (bool) in || in.eof();
+}
+// a running session holds the store without read sharing (Windows): that is "in use", not damage
+bool inUseByAnotherOpen (const fsys::path& p)
+{
+#ifdef _WIN32
+    HANDLE h = CreateFileW (p.wstring().c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_SHARING_VIOLATION || GetLastError() == ERROR_LOCK_VIOLATION;
+    CloseHandle (h);
+#else
+    (void) p;
+#endif
+    return false;
 }
 std::string header (const fsys::path& p)
 {
@@ -41,6 +59,7 @@ mj::Value store (fs::RootRegistry& reg, const fsys::path& dir, const std::string
     const auto sz = sizeOr (main), wal = sizeOr (dir / (name + "-wal")), jr = sizeOr (dir / (name + "-journal"));
     s.set ("file_bytes", mj::Value::integer (sz)); s.set ("wal_bytes", mj::Value::integer (wal)); s.set ("journal_bytes", mj::Value::integer (jr));
     if (sz < 0) { s.set ("state", str ("missing")); ok = false; return s; }
+    if (inUseByAnotherOpen (main)) { s.set ("state", str ("in_use")); ok = false; return s; }
     const auto h = header (main);
     s.set ("header", str (h));
     if (h != "sqlite_wal") { s.set ("state", str (h == "empty" ? "zero_bytes" : h)); ok = false; return s; }
@@ -112,6 +131,16 @@ Diagnosis diagnose (const std::string& dataDir, int verifyBackups)
     bool okU = true, okI = true;
     rep.set ("userdata", store (reg, dir, "userdata.sqlite", okU, d.advice));
     rep.set ("index", store (reg, dir, "index.sqlite", okI, d.advice));
+    d.inUse = rep.get ("userdata").get ("state").s == "in_use" || rep.get ("index").get ("state").s == "in_use";
+    if (d.inUse)
+    {
+        rep.set ("state", str ("in_use_by_a_running_session"));
+        d.advice.push_back ("The library is open in a running Sample Library Dudu. Close it, then run this check again. Nothing was changed.");
+        mj::Value adv = mj::Value::array(); for (auto& a : d.advice) adv.a.push_back (str (a));
+        rep.set ("advice", adv);
+        d.json = mj::write (rep);
+        return d;
+    }
     // backups, newest first; the newest few are verified by a restore into a throw-away folder outside the data folder
     std::vector<fsys::path> backups;
     for (auto& e : fsys::directory_iterator (dir / "backups", ec)) if (e.path().extension() == ".json") backups.push_back (e.path());

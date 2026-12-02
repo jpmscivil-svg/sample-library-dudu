@@ -17,6 +17,7 @@ namespace sld::app
 struct Diagnosis
 {
     bool healthy = false;                  // both stores readable, consistent and in WAL mode; nothing ambiguous
+    bool inUse = false;                    // a running session holds the stores (Windows sharing): nothing was judged
     std::string json;                      // full report
     std::vector<std::string> advice;       // plain instructions for the owner, in order
 };
