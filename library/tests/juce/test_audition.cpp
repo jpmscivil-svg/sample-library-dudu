@@ -135,7 +135,7 @@ TEST (Audition, NonFiniteAndHotSamplesNeverReachTheSpeaker)
     }
     // the worker path itself: an item bound to the file as it is on disk
     audition::Item it;
-    const auto* root = s.m.registry().find (s.rootId);
+    const auto root = s.m.registry().find (s.rootId);
     CHECK (root != nullptr);
     if (! root) return;
     it.rootId = s.rootId; it.rootPath = root->path; it.rootIdentity = root->identity; it.rel = "hot.wav"; it.contentHash = "test-hot";

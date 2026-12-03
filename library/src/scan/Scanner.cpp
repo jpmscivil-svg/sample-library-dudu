@@ -75,7 +75,7 @@ ScanReport Scanner::scanRoot (const std::string& rootId, const ScanOptions& opt)
     auto cancelled = [&] { return cancel_.load() || (opt.externalCancel && opt.externalCancel->load()); };
     std::int64_t lastCheckpointMs = 0;
     auto storeFail = [&] (const store::DbResult& r, const std::string& what) { rep.error = what + ": " + r.message; return rep; };
-    const auto* root = reg_.find (rootId);
+    const auto root = reg_.find (rootId);
     if (! root || root->kind != fs::RootKind::Source) { rep.error = "not_a_source_root: " + rootId; return rep; }
 
     // an offline or swapped root is not touched at all (N01 §5.4: offline stays offline, user metadata never expires)
@@ -133,7 +133,7 @@ ScanReport Scanner::scanRoot (const std::string& rootId, const ScanOptions& opt)
             auto sameVolume = [&] (const std::string& ra, const std::string& rb)
             {
                 if (ra == rb) return true;
-                const auto* x = reg_.find (ra); const auto* y = reg_.find (rb);
+                const auto x = reg_.find (ra); const auto y = reg_.find (rb);
                 if (! x || ! y) return false;
 #ifdef _WIN32
                 return ! x->volumeGuid.empty() && x->volumeGuid == y->volumeGuid;   // N20 R2-10: unknown never matches

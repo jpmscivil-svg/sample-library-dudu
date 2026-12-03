@@ -206,7 +206,7 @@ bool AppModel::openImpl (const std::string& dataDir, const std::string& exePath,
     // N20 R2-10: at startup too, a saved source whose folder now sits on another volume (GUID) with the same serial
     // number and file id is a possible sector clone - kept protected, never used as the saved source
     {
-        std::vector<fs::Root> online (reg_.roots().begin(), reg_.roots().end());
+        std::vector<fs::Root> online = reg_.roots();   // a copy (N20 R18-01)
         for (auto& root : online)
         {
             if (root.kind != fs::RootKind::Source || root.volumeGuid.empty()) continue;
@@ -250,7 +250,7 @@ fs::Status AppModel::addRoot (const std::string& path, fs::RootKind kind, const 
     if (auto s = reg_.add (id, path, kind); ! s.ok) return s;
     // N20 R13-04: everything the post-commit check verifies is checked BEFORE the row is written, so "not saved" is true
     if (auto v = reg_.revalidate(); ! v.ok) { reg_.remove (id); return fs::Status::fail ("root_not_saved", "a registered folder is unavailable (" + v.error + " " + v.detail + "); nothing was saved"); }
-    const auto& ident = reg_.find (id)->identity;
+    const auto ident = reg_.find (id)->identity;   // a copy (N20 R18-01)
     store::Db::Tx tx (ud_.db());
     auto r = tx.active() ? ud_.db().run ("INSERT INTO roots (id, path, kind, added_at, fs_volume, fs_id_hi, fs_id_lo) VALUES (?,?,?,?,?,?,?)",
                                          { id, path, std::string (kindName (kind)), (std::int64_t) std::time (nullptr),
@@ -273,7 +273,7 @@ fs::Status AppModel::addRoot (const std::string& path, fs::RootKind kind, const 
         }
         return fs::Status::fail ("root_not_saved", r.message);
     }
-    if (const auto* root = reg_.find (id); root && ! root->volumeGuid.empty())                 // N20 R1-08
+    if (const auto root = reg_.find (id); root && ! root->volumeGuid.empty())                 // N20 R1-08
         ud_.db().run ("UPDATE roots SET volume_guid = ? WHERE id = ?", { root->volumeGuid, id });
     return fs::Status::good();
 }
@@ -521,7 +521,7 @@ bool AppModel::auditionItem (std::int64_t fileRowId, audition::Item& it, std::st
     it.contentHash = std::holds_alternative<std::string> (x[2]) ? std::get<std::string> (x[2]) : std::string();
     it.fileId = { (std::uint64_t) std::get<std::int64_t> (x[3]), (std::uint64_t) std::get<std::int64_t> (x[4]), (std::uint64_t) std::get<std::int64_t> (x[5]) };
     it.size = (std::uint64_t) std::get<std::int64_t> (x[6]); it.mtimeNs = std::get<std::int64_t> (x[7]);
-    const auto* root = reg_.find (it.rootId);
+    const auto root = reg_.find (it.rootId);
     if (! root) { error = "root_offline"; return false; }
     {   // N20 R2-14: a source unplugged during the session is reported offline, not as a failed decode
         const auto st = plat::statNoFollow (root->path);
@@ -566,7 +566,7 @@ std::string relKey (const std::string& rel)
 
 fs::Status AppModel::recordFailedPublication (const std::string& rootId, const std::string& rel, const std::string& reason)
 {
-    const auto* root = reg_.find (rootId);
+    const auto root = reg_.find (rootId);
     if (! root || ! fs::isWritable (root->kind)) return fs::Status::fail ("not_a_writable_root", rootId);
     if (normRel (rel).empty()) return fs::Status::fail ("bad_path", rel);
     const auto abs = s8 (p8 (root->path) / p8 (normRel (rel)));

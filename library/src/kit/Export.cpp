@@ -30,7 +30,7 @@ namespace fsys = std::filesystem;
 
 std::string absPathIn (const fs::RootRegistry& reg, const std::string& rootId, const std::string& rel)
 {
-    const auto* r = reg.find (rootId);
+    const auto r = reg.find (rootId);
     if (! r) return {};
     fsys::path p (std::u8string (r->path.begin(), r->path.end()));
     p /= fsys::path (std::u8string (rel.begin(), rel.end()));
@@ -137,7 +137,7 @@ fs::Status AssetStore::finish (const fs::WriteResult& wr, const std::string& rel
 
 fs::Status AssetStore::put (const std::vector<std::uint8_t>& bytes, const std::string& kind, const std::string& ext, AssetRef& out)
 {
-    const auto* r = reg_.find (root_);
+    const auto r = reg_.find (root_);
     if (! r || r->kind != fs::RootKind::Assets) return fs::Status::fail ("not_an_assets_root", root_);
     const auto h = fs::sha256Hex (bytes);
     const auto rel = safeName (kind) + "/" + h.substr (0, 2) + "/" + h + ext;
@@ -146,7 +146,7 @@ fs::Status AssetStore::put (const std::vector<std::uint8_t>& bytes, const std::s
 
 fs::Status AssetStore::putFile (const std::string& src, const std::string& expectHash, const std::string& kind, const std::string& ext, AssetRef& out)
 {
-    const auto* r = reg_.find (root_);
+    const auto r = reg_.find (root_);
     if (! r || r->kind != fs::RootKind::Assets) return fs::Status::fail ("not_an_assets_root", root_);
     if (expectHash.size() != 64) return fs::Status::fail ("no_recorded_hash", src);
     const auto rel = safeName (kind) + "/" + expectHash.substr (0, 2) + "/" + expectHash + ext;
@@ -162,7 +162,7 @@ void Validator::checkSample (const sd::SampleRef& s, const std::string& at, Vali
     if (s.fileHash.length() != 64) { rep.fail (at, "no_recorded_hash", path); return; }
     const auto loc = reg_.locate (path);
     if (! loc.status.ok) { rep.fail (at, loc.status.error, path); return; }
-    for (const auto* r : loc.chain)
+    for (const auto& r : loc.chain)
         if (r->kind == fs::RootKind::Data) { rep.fail (at, "inside_data_root", loc.finalPath); return; }   // caches, scratch, stores
     if (! loc.root) { rep.fail (at, "outside_library_roots", loc.finalPath); return; }                        // temp and anywhere else
     if (loc.root->kind != fs::RootKind::Source && loc.root->kind != fs::RootKind::Assets) { rep.fail (at, "not_source_or_assets", loc.finalPath); return; }
@@ -279,7 +279,7 @@ ExportResult Exporter::collected (const sd::Kit& kit, const std::string& exportR
 
 void Exporter::collectedImpl (const sd::Kit& kit, const std::string& exportRootId, const std::string& folderRel, ExportResult& res)
 {
-    const auto* er = reg_.find (exportRootId);
+    const auto er = reg_.find (exportRootId);
     if (! er || er->kind != fs::RootKind::Export) { res.issues.push_back ({ "export", "not_an_export_root", exportRootId }); return; }
     { std::vector<std::string> c; if (auto st = fs::splitRelativePath (folderRel, c); ! st.ok) { res.issues.push_back ({ "export", st.error, folderRel }); return; } }
     { fs::FileIdentity x; if (w_.identityOf (exportRootId, folderRel, x).ok) { res.issues.push_back ({ "export", "exists", folderRel }); return; } }
@@ -560,7 +560,7 @@ ExportResult Exporter::monolith (const sd::Kit& kit, const std::string& exportRo
 
 void Exporter::monolithImpl (const sd::Kit& kit, const std::string& exportRootId, const std::string& fileRel, ExportResult& res)
 {
-    const auto* er = reg_.find (exportRootId);
+    const auto er = reg_.find (exportRootId);
     if (! er || er->kind != fs::RootKind::Export) { res.issues.push_back ({ "export", "not_an_export_root", exportRootId }); return; }
     { std::vector<std::string> c; if (auto st = fs::splitRelativePath (fileRel, c); ! st.ok) { res.issues.push_back ({ "export", st.error, fileRel }); return; } }
     { fs::FileIdentity x; if (w_.identityOf (exportRootId, fileRel, x).ok) { res.issues.push_back ({ "export", "exists", fileRel }); return; } }
@@ -672,7 +672,7 @@ void Exporter::monolithImpl (const sd::Kit& kit, const std::string& exportRootId
 ExportResult Exporter::referencedKit (const sd::Kit& kit, const std::string& exportRootId, const std::string& fileRel)
 {
     ExportResult res;
-    const auto* er = reg_.find (exportRootId);
+    const auto er = reg_.find (exportRootId);
     if (! er || er->kind != fs::RootKind::Export) { res.issues.push_back ({ "export", "not_an_export_root", exportRootId }); return res; }
     Validator v (reg_, pool_);
     const auto rep = v.validateKit (kit);
@@ -689,7 +689,7 @@ ExportResult Exporter::referencedKit (const sd::Kit& kit, const std::string& exp
 ExportResult Exporter::referencedPad (const sd::Pad& pad, bool includeRouting, const std::string& exportRootId, const std::string& fileRel)
 {
     ExportResult res;
-    const auto* er = reg_.find (exportRootId);
+    const auto er = reg_.find (exportRootId);
     if (! er || er->kind != fs::RootKind::Export) { res.issues.push_back ({ "export", "not_an_export_root", exportRootId }); return res; }
     Validator v (reg_, pool_);
     const auto rep = v.validatePad (pad, 0);
@@ -705,7 +705,7 @@ ExportResult Exporter::referencedPad (const sd::Pad& pad, bool includeRouting, c
 ExportResult Exporter::writeText (const std::string& text, const std::string& exportRootId, const std::string& fileRel)
 {
     ExportResult res; res.selfContained = true;
-    const auto* er = reg_.find (exportRootId);
+    const auto er = reg_.find (exportRootId);
     if (! er || er->kind != fs::RootKind::Export) { res.issues.push_back ({ "export", "not_an_export_root", exportRootId }); return res; }
     res.mainRel = fileRel; res.mainAbs = absPathIn (reg_, exportRootId, fileRel);
     const auto wr = w_.createNew (exportRootId, fileRel, std::vector<std::uint8_t> (text.begin(), text.end()));

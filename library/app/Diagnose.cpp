@@ -478,7 +478,7 @@ RecoverResult recoverInto (const std::string& backupFile, const std::string& new
             if (insideSavedRoot (newDataDirN, saved, which)) { r.error = "target_inside_saved_root"; r.detail = newDataDirN + " / " + which; undo(); return r; }
             // N20 R6-07: and the path still leads to exactly the folder the registry pinned (the store is opened by that
             // identity); a swap between this check and the open is refused by the store's own identity validation
-            const auto* pinned = reg.find ("data");
+            const auto pinned = reg.find ("data");
             if (! pinned || ! fs::insideIdentity (newDataDirN, pinned->identity)) { r.error = "target_changed"; r.detail = newDataDirN; undo(); return r; }
             // N20 R16-01: the backup's saved roots registered exactly as a session start would (shared function), then
             // the target as that session's data root - recover never accepts a place a start would refuse

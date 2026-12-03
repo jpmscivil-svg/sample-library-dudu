@@ -33,7 +33,7 @@ std::string toUtf8 (const fsys::path& p) { const auto u = p.u8string(); return s
 
 DbResult validatedDbPath (const fs::RootRegistry& reg, const std::string& rootId, const std::string& relPath, std::string& outPath, bool readOnly)
 {
-    const auto* root = reg.find (rootId);
+    const auto root = reg.find (rootId);
     if (! root) return { false, 0, "unknown_root" };
     // N20 R11-01: a READ-ONLY use (snapshot, fingerprint) may also read stores in a folder registered read-only (the
     // diagnostic of a data folder the app will no longer open); anything that opens a store for writing needs Data
@@ -103,7 +103,7 @@ bool precreate (const std::string& path)
 DbResult Db::open (const fs::RootRegistry& reg, const std::string& rootId, const std::string& relPath)
 {
     close();
-    if (const auto* root = reg.find (rootId); ! root || root->kind != fs::RootKind::Data) return { false, 0, root ? "db_outside_data_root" : "unknown_root" };
+    if (const auto root = reg.find (rootId); ! root || root->kind != fs::RootKind::Data) return { false, 0, root ? "db_outside_data_root" : "unknown_root" };
     const fs::SafeWriter w (reg);
     const auto slash = relPath.find_last_of ('/');
     lock_ = w.lockDirectory (rootId, slash == std::string::npos ? std::string() : relPath.substr (0, slash));

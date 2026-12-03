@@ -28,7 +28,7 @@ TEST (WorkerMemory, IdentifyingManyFilesDoesNotGrowTheWorker)
     fs::SafeWriter w (reg);
     worker::WorkerPool pool (SLD_PRODUCT_EXE, &w, "data");
     scan::WorkerIdentifier id (pool);
-    const auto* root = reg.find ("src");
+    const auto root = reg.find ("src");
     std::vector<std::string> rels; for (auto& x : m.entries) if (x.kind != "other") rels.push_back (x.rel);
     auto rssOfScanWorker = [&]
     {
@@ -64,7 +64,7 @@ TEST (WorkerMemory, LargeFilePeakPerIdentification)
     sldc::Manifest m; std::string e; CHECK (sldc::synthetic (s8 (base / "Src"), sp, m, e));
     fs::RootRegistry reg; CHECK (reg.add ("data", s8 (base / "Data"), fs::RootKind::Data).ok); CHECK (reg.add ("src", s8 (base / "Src"), fs::RootKind::Source).ok);
     fs::SafeWriter w (reg); worker::WorkerPool pool (SLD_PRODUCT_EXE, &w, "data"); scan::WorkerIdentifier id (pool);
-    const auto* root = reg.find ("src");
+    const auto root = reg.find ("src");
     auto hwm = [&] { std::string err; auto l = pool.lease ("scan", err, 5000); std::ifstream f ("/proc/" + std::to_string (l.get()->pid()) + "/status"); std::string line;
                      while (std::getline (f, line)) if (line.rfind ("VmHWM:", 0) == 0) return line; return std::string ("?"); };
     for (auto& x : m.entries)

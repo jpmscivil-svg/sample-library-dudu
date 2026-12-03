@@ -70,13 +70,16 @@ bool validUtf8 (const std::string& s);
 Status splitRelativePath (const std::string& rel, std::vector<std::string>& outComponents);
 
 struct Root;
+// N20 R18-01: roots are handed out as COPIES the caller owns (never pointers into the registry's storage, which a root
+// change on another thread may reallocate)
+using RootPtr = std::shared_ptr<const Root>;
 // Where a file really is: opened without following a final link, final path and identity taken from the HANDLE, and the
 // registered roots among its ancestors found by identity (innermost first). A string-prefix check is never used.
 struct Located
 {
     Status status;
-    const Root* root = nullptr;             // innermost registered root containing the file (nullptr: outside every root)
-    std::vector<const Root*> chain;         // every registered root containing it, innermost first
+    RootPtr root;                           // innermost registered root containing the file (null: outside every root)
+    std::vector<RootPtr> chain;             // every registered root containing it, innermost first
     std::string finalPath;                  // display path from the handle
     FileIdentity identity;
     std::uint64_t size = 0;
@@ -89,7 +92,7 @@ public:
     // N20 R17-02 / R17 (b): the registry is SHARED by the UI thread (root changes) and background threads (scan, worker
     // spawn: revalidate / isProtected / locate). Every public call holds one plain mutex for its (short) duration - not a
     // reader/writer lock, whose reader preference could starve the UI thread's root changes behind busy checks. Pointers
-    // handed out by find() / roots() / offline() are for the thread that changes roots (the UI thread).
+    // N20 R18-01: find() / roots() / offline() / locate() hand out COPIES, never pointers into the registry.
     RootRegistry() = default;
     RootRegistry (const RootRegistry& o) { std::lock_guard<std::mutex> l (o.mu_.m); roots_ = o.roots_; offline_ = o.offline_; seen_ = o.seen_; }
     RootRegistry& operator= (const RootRegistry& o)
@@ -102,8 +105,8 @@ public:
     // Opens the directory (no-follow), captures its identity and checks disjointness against all roots of the opposite
     // class (writable vs source/protected). Fails if the path is a link/reparse point or not a directory.
     Status add (const std::string& id, const std::string& path, RootKind kind);
-    const Root* find (const std::string& id) const;
-    const std::vector<Root>& roots() const { return roots_; }
+    RootPtr find (const std::string& id) const;                                   // a copy (N20 R18-01)
+    std::vector<Root> roots() const { std::lock_guard<std::mutex> l (mu_.m); return roots_; }   // a copy (N20 R18-01)
     // Re-checks every root: identity unchanged and writable roots still disjoint (run at start and before writes).
     Status revalidate() const;
     Located locate (const std::string& filePath) const;
@@ -117,7 +120,7 @@ public:
     // N20 R15-01: a protected root whose saved path now holds a link: protects whatever the path leads to, re-resolved at
     // every check (and, by path text, everything at or below that path)
     Status addOfflineLink (const std::string& id, const std::string& path, RootKind kind);
-    const std::vector<Root>& offline() const { return offline_; }
+    std::vector<Root> offline() const { std::lock_guard<std::mutex> l (mu_.m); return offline_; }   // a copy (N20 R18-01)
     // N20 R13-01/R14-04: a NEW source must not lie inside or around a registered export/assets root whose folder has gone
     // (path text). Not part of add(): saved roots are never refused for it.
     Status checkNewSource (const std::string& path) const;
