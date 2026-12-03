@@ -66,7 +66,44 @@ const char* toString (RootKind k)
     return "?";
 }
 
-namespace { std::vector<FileIdentity> ancestorIdentities (const std::string& path); }   // per platform, below (same unnamed namespace)
+namespace { std::vector<FileIdentity> ancestorIdentities (const std::string& path); bool resolvedIdentityImpl (const std::string& path, FileIdentity& out); }   // per platform, below (same unnamed namespace)
+namespace
+{
+std::string normPathText (std::string x)
+{
+    for (auto& c : x) { if (c == '\\') c = '/';
+#ifdef _WIN32
+                        c = (char) std::tolower ((unsigned char) c);
+#endif
+                      }
+    while (x.size() > 1 && x.back() == '/') x.pop_back();
+    return x;
+}
+bool atOrBelowText (const std::string& me, const std::string& them)
+{
+    return me == them || (me.size() > them.size() && me.compare (0, them.size(), them) == 0 && (them == "/" || me[them.size()] == '/'));
+}
+// N20 R15-01: the identity an offline root protects NOW (a link-replaced one: whatever its path leads to at this moment)
+bool offlineIdentityNow (const Root& o, FileIdentity& out)
+{
+    if (! o.followLink) { out = o.identity; return true; }
+    return resolvedIdentityImpl (o.path, out);
+}
+// N20 R15-01: a WRITABLE root may not lie inside an offline protected root - by identity (re-resolved for link-replaced
+// roots) or by path text (at or below its saved path: a write through the old path would land in whatever is there now)
+Status writableClearOfOffline (const std::vector<FileIdentity>& mine, const std::string& path, const std::vector<Root>& offline)
+{
+    const auto me = normPathText (path);
+    for (const auto& o : offline)
+    {
+        FileIdentity id;
+        const bool byId = offlineIdentityNow (o, id) && std::find (mine.begin(), mine.end(), id) != mine.end();
+        if (byId || atOrBelowText (me, normPathText (o.path)))
+            return Status::fail ("not_disjoint", path + " is inside offline " + std::string (toString (o.kind)) + " root " + o.path);
+    }
+    return Status::good();
+}
+} // namespace
 // N20 R11-05: a source may not be added inside (or around) a WRITABLE root that is currently offline/unavailable
 Status disjointFromOfflineWritable (const std::vector<FileIdentity>& mine, const FileIdentity& self, const std::string& path, const std::vector<Root>& offline)
 {
@@ -312,6 +349,21 @@ std::vector<FileIdentity> ancestorIdentities (const std::string& path)
 }
 // N20 R4-02: the folder is not reached through a link (the no-follow open and the following open are the same folder,
 // and it is not itself a reparse point), and EVERY ancestor up to the volume root could be opened
+bool linkTargetImpl (const std::string& path, std::string& target)
+{   // N20 R15-02: is the FINAL component a link/junction; if so, the folder it leads to (DOS path)
+    const DWORD a = GetFileAttributesW (widen (path).c_str());
+    if (a == INVALID_FILE_ATTRIBUTES || ! (a & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+    HANDLE h = CreateFileW (widen (path).c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                            FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    target.clear();
+    if (h != INVALID_HANDLE_VALUE)
+    {
+        Handle hh (h); wchar_t buf[32768];
+        const DWORD n = GetFinalPathNameByHandleW (hh.h, buf, 32768, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+        if (n > 0 && n < 32768) { std::wstring w (buf, n); if (w.rfind (L"\\\\?\\UNC\\", 0) == 0) w = L"\\\\" + w.substr (8); else if (w.rfind (L"\\\\?\\", 0) == 0) w = w.substr (4); target = narrowW (w); }
+    }
+    return true;
+}
 bool resolvedIdentityImpl (const std::string& path, FileIdentity& out)
 {   // N20 R14-02: FOLLOWS a final link/junction (the folder a link left in a root's place leads to)
     HANDLE h = CreateFileW (widen (path).c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
@@ -435,9 +487,7 @@ Status RootRegistry::add (const std::string& id, const std::string& path, RootKi
     // final normalised path (catches different spellings of the same location)
     const auto mine = ancestorIdentities (path);
     if (isWritable (kind))
-        for (const auto& o : offline_)
-            if (std::find (mine.begin(), mine.end(), o.identity) != mine.end())
-                return Status::fail ("not_disjoint", path + " is inside offline " + toString (o.kind) + " root " + o.path);
+        if (auto c = writableClearOfOffline (mine, path, offline_); ! c.ok) return c;   // N20 R15-01
     const auto myFinal = finalPath (h.h);
     for (const auto& o : roots_)
     {
@@ -1346,6 +1396,14 @@ bool mountRootIsWhole (const std::string& path, bool parentOfNewFolder)
 
 // N20 R4-02: the folder is not reached through a final link (no-follow and following opens are the same folder), and
 // EVERY ancestor up to "/" could be opened (a chain cut short by an unreadable folder or by depth proves nothing)
+bool linkTargetImpl (const std::string& path, std::string& target)
+{   // N20 R15-02: is the FINAL component a link; if so, the folder it leads to
+    std::string p = path; while (p.size() > 1 && p.back() == '/') p.pop_back();
+    struct stat lst {}; if (::lstat (p.c_str(), &lst) != 0 || ! S_ISLNK (lst.st_mode)) return false;
+    target.clear();
+    if (char* r = ::realpath (p.c_str(), nullptr)) { target = r; std::free (r); }
+    return true;
+}
 bool resolvedIdentityImpl (const std::string& path, FileIdentity& out)
 {   // N20 R14-02: FOLLOWS a final link (the folder a link left in a root's place leads to)
     Fd f (::open (path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
@@ -1469,9 +1527,7 @@ Status RootRegistry::add (const std::string& id, const std::string& path, RootKi
     const Root r { id, path, kind, identityOf (st) };
     const auto mine = ancestorIdentities (path);
     if (isWritable (kind))
-        for (const auto& o : offline_)
-            if (std::find (mine.begin(), mine.end(), o.identity) != mine.end())
-                return Status::fail ("not_disjoint", path + " is inside offline " + toString (o.kind) + " root " + o.path);
+        if (auto c = writableClearOfOffline (mine, path, offline_); ! c.ok) return c;   // N20 R15-01
     for (const auto& o : roots_)
     {
         if (isWritable (o.kind) == isWritable (kind)) continue;
@@ -2096,6 +2152,7 @@ WriteResult SafeWriter::replaceOwn (const std::string& rootId, const std::string
 
 bool identityChainProven (const std::string& path, bool parentOfNewFolder) { return identityChainProvenImpl (path, parentOfNewFolder); }
 bool resolvedIdentity (const std::string& path, FileIdentity& out) { return resolvedIdentityImpl (path, out); }
+bool linkTarget (const std::string& path, std::string& target) { return linkTargetImpl (path, target); }
 bool insideIdentity (const std::string& path, const FileIdentity& container)
 {
     const auto chain = ancestorIdentities (path);
@@ -2224,10 +2281,26 @@ Status RootRegistry::checkNewSource (const std::string& path) const
     return disjointFromOfflineWritable (mine, mine.front(), path, gone);
 }
 
+Status RootRegistry::addOfflineLink (const std::string& id, const std::string& path, RootKind kind)
+{
+    Root o { id, path, kind, {}, {} }; o.followLink = true;
+    offline_.push_back (o);                                                  // kept whatever happens below
+    FileIdentity now; const bool resolved = resolvedIdentityImpl (path, now);
+    const auto me = normPathText (path);
+    for (const auto& w : roots_)
+    {
+        if (! isWritable (w.kind)) continue;
+        const auto chain = ancestorIdentities (w.path);
+        if ((resolved && std::find (chain.begin(), chain.end(), now) != chain.end()) || atOrBelowText (normPathText (w.path), me))
+            return Status::fail ("not_disjoint", std::string (toString (w.kind)) + " root " + w.path + " is inside offline " + toString (kind) + " root " + path);
+    }
+    return Status::good();
+}
+
 bool RootRegistry::isProtected (const FileIdentity& id) const
 {
     for (const auto& r : roots_) if (! isWritable (r.kind) && r.identity == id) return true;
-    for (const auto& o : offline_) if (o.identity == id) return true;
+    for (const auto& o : offline_) { FileIdentity now; if (offlineIdentityNow (o, now) && now == id) return true; }   // N20 R15-01
     return false;
 }
 

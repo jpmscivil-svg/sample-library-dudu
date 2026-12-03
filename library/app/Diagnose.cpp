@@ -123,6 +123,30 @@ mj::Value store (fs::RootRegistry& reg, const fsys::path& dir, const std::string
 
 Diagnosis diagnose (const std::string& dataDir, int verifyBackups)
 {
+    // N20 R15-02: a data folder REPLACED BY A LINK (moved, junction left behind): the app refuses it, so it is never
+    // "healthy"; the stores are read (read-only) where the link leads, and the lossless way out is named
+    if (std::string target; fs::linkTarget (dataDir, target))
+    {
+        const std::string first = target.empty()
+            ? "The data folder is a link (or junction) whose folder is not reachable now. Nothing was changed. Reconnect that folder, then start the app with --data \"<that folder>\"."
+            : "The data folder is a link (or junction); the app does not open a data folder through a link. Nothing is lost: start the app with --data \""
+              + target + "\" (the folder it leads to). The checks below are of that folder.";
+        Diagnosis t;
+        std::string again;   // (a link to a link is not followed further)
+        if (! target.empty() && ! fs::linkTarget (target, again)) t = diagnose (target, verifyBackups);
+        t.healthy = false;
+        for (auto& a : t.advice) if (a == "Both stores are readable and consistent. Nothing needs to be done.") a = "Both stores are readable and consistent; nothing needs restoring.";
+        t.advice.insert (t.advice.begin(), first);
+        mj::Value rep; std::string pe;
+        if (t.json.empty() || ! mj::parse (t.json, rep, pe) || rep.type != mj::Type::Object) { rep = mj::Value::object(); rep.set ("format", str ("sld-diagnosis-1")); rep.set ("read_only", mj::Value::boolean (true)); }
+        rep.set ("data_folder", str (dataDir));
+        rep.set ("data_folder_is_link_to", str (target));
+        if (rep.get ("state").type != mj::Type::String || rep.get ("state").s == "healthy") rep.set ("state", str (target.empty() ? "data_folder_link_unreachable" : "stores_intact_data_folder_is_a_link"));
+        mj::Value adv = mj::Value::array(); for (auto& a : t.advice) adv.a.push_back (str (a));
+        rep.set ("advice", adv);
+        t.json = mj::write (rep);
+        return t;
+    }
     Diagnosis d;
     mj::Value rep = mj::Value::object();
     rep.set ("format", str ("sld-diagnosis-1"));
@@ -241,8 +265,10 @@ Diagnosis diagnose (const std::string& dataDir, int verifyBackups)
             rootsRefused = true;
             rep.set ("saved_roots", str ("the app will not start with this library: " + why));
             const bool dataInside = why.find ("not_disjoint") != std::string::npos && why.find (dataDir) != std::string::npos;
+            const bool tooLarge = why.find ("saved_roots_exceed_bootstrap_limit") != std::string::npos;   // N20 R15-04
             d.advice.push_back ("The app will not start with this library: " + why + ". Nothing is lost. "
-                                + std::string (dataInside ? "The data folder lies inside (or around) one of your sample folders: with the app closed, copy the whole data folder to a "
+                                + std::string (tooLarge ? "The saved folder records are larger than this version reads at start: keep this folder exactly as it is and ask for help (no restore is needed)."
+                                               : dataInside ? "The data folder lies inside (or around) one of your sample folders: with the app closed, copy the whole data folder to a "
                                                             "folder outside every sample folder, on an ordinary local disk, and start the app with --data \"<that folder>\"."
                                                           : "Make that folder available again as it was (reconnect its drive; if a link was left in its place, put the folder back) and start the app again."));
         }

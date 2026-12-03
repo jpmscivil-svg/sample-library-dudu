@@ -18,6 +18,18 @@ bool registerSavedRoots (fs::RootRegistry& reg, std::vector<store::Row> rows, st
         if (! (r.size() == 6 && isS (0) && isS (1) && isS (2) && ((isI (3) && isI (4) && isI (5)) || (isN (3) && isN (4) && isN (5)))))
         { error = "saved roots unreadable: a saved root record is malformed (refusing to start without its protection)"; return false; }
     }
+    {   // N17 (ADV-8) / N20 R15-04: the bootstrap bounds, here too, so --diagnose's replay refuses what a start refuses
+        std::uint64_t bytes = 0, maxPath = 0;
+        for (auto& r : rows)
+        {
+            for (size_t i = 0; i < 3; ++i) bytes += std::get<std::string> (r[i]).size();
+            for (size_t i = 3; i < 6; ++i)                                   // as SQLite's length(CAST(x AS BLOB)) counts an integer
+                if (std::holds_alternative<std::int64_t> (r[i])) bytes += std::to_string (std::get<std::int64_t> (r[i])).size();
+            maxPath = std::max<std::uint64_t> (maxPath, std::get<std::string> (r[1]).size());
+        }
+        if (rows.size() > 100000 || bytes > (4ull << 20) || maxPath > (128ull << 10))
+        { error = "saved roots unreadable: saved_roots_exceed_bootstrap_limit (" + std::to_string (rows.size()) + " roots, " + std::to_string (bytes) + " bytes; refusing to start without their protection)"; return false; }
+    }
     // N20 R13-01: protected roots (sources...) are registered FIRST, export/assets roots after them - so an overlap is
     // always found on the writable side, which is then not used (never fatal); protection never depends on order
     std::stable_partition (rows.begin(), rows.end(), [] (const store::Row& r)
@@ -69,10 +81,10 @@ bool registerSavedRoots (fs::RootRegistry& reg, std::vector<store::Row> rows, st
         // under the old id. The owner adds the new location if it is the library.
         const bool linkOrOther = s.error == "reparse_point" || s.error == "not_directory" || s.error == "identity_failed";
         if (linkOrOther && haveSaved)
-        {
-            if (auto o = reg.addOffline (id + "-previous", path, kindE, saved); ! o.ok) return unresolved (o);
-            if (fs::FileIdentity target; fs::resolvedIdentity (path, target) && target != saved)
-                if (auto o = reg.addOffline (id + "-at-path", path, kindE, target); ! o.ok) return unresolved (o);
+        {   // N20 R15-03: the saved identity under the root's OWN id (so re-adding the moved folder relabels it and its
+            // data follows); N20 R15-01: the link's target is protected as resolved at every check, not once at start
+            if (auto o = reg.addOffline (id, path, kindE, saved); ! o.ok) return unresolved (o);
+            if (auto o = reg.addOfflineLink (id + "-at-path", path, kindE); ! o.ok) return unresolved (o);
             failed.push_back ({ id, path, kind, "replaced by a link or file (" + s.error + "; protected; not indexed)" });
             continue;
         }

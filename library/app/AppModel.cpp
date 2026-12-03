@@ -55,6 +55,16 @@ bool AppModel::open (const std::string& dataDir, const std::string& exePath, std
     std::error_code ec;
     // N19 §6 D: the data root's volume is checked BEFORE anything is created (the folder itself, or its parent when the
     // folder does not exist yet)
+    {   // N20 R15-02: a data folder REPLACED BY A LINK (moved to another drive, junction left behind) is not opened through
+        // the link; the lossless way is named: open the folder the link leads to
+        if (std::string target; fs::linkTarget (dataDir_, target))
+        {
+            error = "data folder refused: " + dataDir_ + " is a link (or junction), not a folder. Nothing was changed. "
+                    + (target.empty() ? std::string ("The folder it pointed to is not reachable now; reconnect it, then start the app with --data \"<that folder>\".")
+                                      : "Start the app with --data \"" + target + "\" (the folder it leads to) - nothing is lost.");
+            return false;
+        }
+    }
     {
         const bool exists = fsys::exists (p8 (dataDir_), ec);
         const auto where = exists ? dataDir_ : s8 (p8 (dataDir_).parent_path());

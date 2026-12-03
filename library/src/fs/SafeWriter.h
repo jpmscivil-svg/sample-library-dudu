@@ -37,6 +37,9 @@ struct Root
     RootKind kind = RootKind::Source;
     FileIdentity identity;     // captured at registration; a swapped root (different identity) is refused
     std::string volumeGuid;    // N20 R1-08 (Windows): \\?\Volume{...}\ of the volume holding the root; "" elsewhere/unknown
+    // N20 R15-01 (offline roots only): a protected root REPLACED BY A LINK - the folder the link leads to is protected
+    // as resolved NOW, at every check (a target that appears later, e.g. a drive connected after start, is covered)
+    bool followLink = false;
 };
 // N20 R1-08: the volume GUID path of the volume holding `path` (Windows); "" when unknown or on POSIX. A sector clone
 // keeps the volume serial number and file ids but is mounted under another volume GUID.
@@ -95,6 +98,9 @@ public:
     // N11 SLD-G1a-017: the identity is ALWAYS kept (protection never lost); the call fails when an already registered
     // writable root lies inside it, and callers must then fail closed.
     Status addOffline (const std::string& id, const std::string& path, RootKind kind, const FileIdentity& identity);
+    // N20 R15-01: a protected root whose saved path now holds a link: protects whatever the path leads to, re-resolved at
+    // every check (and, by path text, everything at or below that path)
+    Status addOfflineLink (const std::string& id, const std::string& path, RootKind kind);
     const std::vector<Root>& offline() const { return offline_; }
     // N20 R13-01/R14-04: a NEW source must not lie inside or around a registered export/assets root whose folder has gone
     // (path text). Not part of add(): saved roots are never refused for it.
@@ -267,4 +273,6 @@ bool identityChainProven (const std::string& path, bool parentOfNewFolder = fals
 // N20 R14-02: the identity of the folder `path` leads to, FOLLOWING a final link/junction (protection only - never used
 // to register or write)
 bool resolvedIdentity (const std::string& path, FileIdentity& out);
+// N20 R15-02: true if `path` itself (its final component) is a link/junction; `target` = where it leads ("" if dangling)
+bool linkTarget (const std::string& path, std::string& target);
 } // namespace sld::fs
