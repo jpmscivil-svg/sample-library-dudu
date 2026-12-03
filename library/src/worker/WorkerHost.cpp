@@ -162,9 +162,11 @@ std::uint64_t Worker::residentBytes() { return 0; }   // the Job Object enforces
 Worker::~Worker()
 {
     kill();
-    if (toChild_) CloseHandle ((HANDLE) toChild_);
-    if (fromChild_) CloseHandle ((HANDLE) fromChild_);   // unblocks the reader
+    // N20 R19-04: the reader is joined BEFORE its pipe is closed (the child is dead, so the reader reaches the end of the
+    // pipe and returns); closing first could let it read a handle value already reused elsewhere
     if (reader_.joinable()) reader_.join();
+    if (toChild_) CloseHandle ((HANDLE) toChild_);
+    if (fromChild_) CloseHandle ((HANDLE) fromChild_);
     if (process_) CloseHandle ((HANDLE) process_);
     if (job_) CloseHandle ((HANDLE) job_);
 }
@@ -304,9 +306,11 @@ std::uint64_t Worker::residentBytes()
 Worker::~Worker()
 {
     kill();
+    // N20 R19-04: the reader is joined BEFORE its pipe is closed (the child is dead, so the reader reaches EOF and
+    // returns); closing first let it read a descriptor number already reused by another thread
+    if (reader_.joinable()) reader_.join();
     if (toChild_ > 0) ::close (toChild_);
     if (fromChild_ > 0) ::close (fromChild_);
-    if (reader_.joinable()) reader_.join();
 }
 #endif
 

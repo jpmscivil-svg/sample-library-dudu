@@ -127,7 +127,11 @@ DbResult Db::open (const fs::RootRegistry& reg, const std::string& rootId, const
     // temp files in memory only; WAL for crash safety; full sync; foreign keys on; no extensions
     // journal_size_limit=0 (N15 SLD-G1a-022): when SQLite restarts the WAL it truncates it, so a healthy WAL never
     // carries an old-generation tail that the bootstrap would have to classify
-    auto r = exec ("PRAGMA temp_store=MEMORY; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA journal_size_limit=0; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;");
+    // N20 R19-02: cache_spill=OFF - an UNCOMMITTED transaction is never written into the WAL (SQLite otherwise spills its
+    // pages there once they exceed the cache), so a crash or kill mid-transaction leaves a WAL that still ends with its
+    // last verified commit, which the bootstrap accepts (N15 SLD-G1a-022 keeps refusing anything it cannot prove). The
+    // transactions are bounded (index events: chunks of 2000; scan batches), so their pages stay within the budgets.
+    auto r = exec ("PRAGMA temp_store=MEMORY; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA journal_size_limit=0; PRAGMA cache_spill=OFF; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;");
     if (! r.ok) { close(); return r; }
     if (auto v = verifyFiles(); ! v.ok) { close(); return v; }
     return {};

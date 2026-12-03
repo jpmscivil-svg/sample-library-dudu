@@ -67,6 +67,14 @@ mj::Value store (fs::RootRegistry& reg, const fsys::path& dir, const std::string
     const auto main = dir / name;
     const auto sz = sizeOr (main), wal = sizeOr (dir / (name + "-wal")), jr = sizeOr (dir / (name + "-journal"));
     s.set ("file_bytes", mj::Value::integer (sz)); s.set ("wal_bytes", mj::Value::integer (wal)); s.set ("journal_bytes", mj::Value::integer (jr));
+    // N20 R19-05: an ABSENT index (never created yet, e.g. after a refused first start) is created at the next start and
+    // filled by indexing - not a problem to report; an absent user-data store still is
+    if (sz < 0 && name == "index.sqlite" && wal < 0 && jr < 0)
+    {
+        s.set ("state", str ("absent_created_at_start"));
+        advice.push_back ("Note: the index does not exist yet; the app creates it at the next start and indexing fills it.");
+        return s;
+    }
     if (sz < 0) { s.set ("state", str ("missing")); ok = false; return s; }
     if (inUseByAnotherOpen (main)) { s.set ("state", str ("in_use")); ok = false; return s; }
     const auto h = header (main);
@@ -132,7 +140,6 @@ mj::Value store (fs::RootRegistry& reg, const fsys::path& dir, const std::string
     }
     else s.set ("indexed_files", mj::Value::integer (db.scalarInt ("SELECT count(*) FROM files WHERE state = 'present'").value_or (-1)));
     s.set ("state", str (qc == "ok" ? "ok" : "integrity_problem"));
-    (void) advice;
     return s;
 }
 } // namespace
@@ -320,8 +327,16 @@ Diagnosis diagnose (const std::string& dataDir, int verifyBackups)
     else
     {
         d.advice.push_back ("Nothing in this folder was changed by this check, and the app will not repair it automatically.");
+        // N20 R19-02: user data refused only because its WAL ends with frames the snapshot cannot prove obsolete is most
+        // likely intact (a save interrupted by a crash): the owner is told to keep it and ask for help FIRST - a restore
+        // loses every change made after the backup
+        const auto& udState = rep.get ("userdata");
+        const bool walOnly = ! okU && udState.get ("detail").type == mj::Type::String && udState.get ("detail").s.rfind ("wal_unverifiable", 0) == 0;
+        if (walOnly)
+            d.advice.push_back ("The user data was most likely interrupted while saving (a crash or a kill during a save); it is very likely intact. "
+                                "Keep this folder exactly as it is and ask for help before restoring anything: a restore from a backup loses every change made after that backup.");
         if (! okU && ! goodBackup.empty())
-            d.advice.push_back ("Your user data can be restored from the newest verified backup into a NEW folder: SampleLibraryDudu --recover \"" + goodBackup
+            d.advice.push_back (std::string (walOnly ? "Only if help cannot recover it: " : "") + "Your user data can be restored from the newest verified backup into a NEW folder: SampleLibraryDudu --recover \"" + goodBackup
                                 + "\" \"<new data folder>\" - then start the app with --data \"<new data folder>\". Sources are re-checked by identity; the index is rebuilt by indexing.");
         // N20 R10-06: the check does not cover duplicate keys (the restore finds them and removes what it created) - so
         // the next verified backup is named as the fallback

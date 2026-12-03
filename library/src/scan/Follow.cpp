@@ -138,7 +138,11 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Index& idx, Follow
     if (! st.empty())
     {   // "<index_instance>:<last id>"
         const auto v = asText (st[0][0]); const auto c = v.find (':');
-        if (c != std::string::npos && v.substr (0, c) == std::to_string (*inst)) last = std::stoll (v.substr (c + 1));
+        if (c != std::string::npos && v.substr (0, c) == std::to_string (*inst))
+        {   // N20 R19 (note 5): a malformed marker is refused, never an exception (and never "apply everything again")
+            try { size_t used = 0; last = std::stoll (v.substr (c + 1), &used); if (used != v.size() - c - 1 || last < 0) return { false, 0, "index_events_marker_unreadable" }; }
+            catch (const std::exception&) { return { false, 0, "index_events_marker_unreadable" }; }
+        }
     }
   // N20 R1-13: bounded chunks, each in its own transaction with its own exactly-once marker; a scan's events are never
   // split across chunks (a scan's moves are applied together: swaps and chains).
@@ -163,8 +167,19 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Index& idx, Follow
     if (! tx.active()) return tx.beginResult();
     // N20 R5-02: the app's own writes are not owner edits (transaction-local: removed before the commit below)
     if (auto r = u.run ("INSERT INTO settings (key, value) VALUES ('system_write', '1') ON CONFLICT (key) DO UPDATE SET value = '1'", {}); ! r.ok) return r;
+    // N20 R19-01: events are applied IN ORDER, one scan at a time (a maximal run of consecutive events of one scan, i.e.
+    // one scan_root + generation). Within a scan the phases below keep moves together (swaps and chains). A later scan's
+    // events never overtake an earlier scan's: e.g. "moved A:p -> B:z" (root A's scan) is applied before "replaced B:z"
+    // (root B's later scan), so the replacement offers the moved data instead of the move restoring it onto the new file.
+    auto unitKey = [] (const Row& e) { return (isNull (e[8]) ? asText (e[2]) : asText (e[8])) + "\x1f" + std::to_string (asInt (e[9])); };
+    for (size_t ui = 0; ui < ev.size();)
+    {
+    size_t uj = ui + 1;
+    while (uj < ev.size() && unitKey (ev[uj]) == unitKey (ev[ui])) ++uj;
+    const std::vector<Row> unit (ev.begin() + (std::ptrdiff_t) ui, ev.begin() + (std::ptrdiff_t) uj);
+    ui = uj;
     // 1. replaced: the departed item's location data is offered
-    for (auto& e : ev)
+    for (auto& e : unit)
     {
         if (asText (e[1]) != "replaced") continue;
         const std::string to = asText (e[2]) + ":" + asText (e[3]);
@@ -185,7 +200,7 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Index& idx, Follow
         ++out.offers;
     }
     // 1b. ambiguous (N20 R2-09): the data of each candidate source is offered at the new location
-    for (auto& e : ev)
+    for (auto& e : unit)
     {
         if (asText (e[1]) != "ambiguous") continue;
         const std::string from = asText (e[4]) + ":" + asText (e[5]), to = asText (e[2]) + ":" + asText (e[3]);
@@ -200,7 +215,7 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Index& idx, Follow
     // 2. moved, all at once (N20 R2-01: swaps and chains): every source is taken first, then every target is filled
     struct Move { std::string from, to; mj::Value data, uncertain, fromNewContent; bool any = false, anyUncertain = false; const Row* e = nullptr; std::int64_t offerId = 0; };
     std::vector<Move> moves;
-    for (auto& e : ev)
+    for (auto& e : unit)
     {
         if (asText (e[1]) != "moved") continue;
         Move m; m.from = asText (e[4]) + ":" + asText (e[5]); m.to = asText (e[2]) + ":" + asText (e[3]); m.e = &e;
@@ -287,6 +302,7 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Index& idx, Follow
     }
     for (auto& [id, to] : relocate)
         if (auto r = u.run ("UPDATE reattach_offers SET location = ? WHERE id = ?", { to, id }); ! r.ok) return r;
+    }   // one scan's events
     const std::string mark = std::to_string (*inst) + ":" + std::to_string (asInt (ev.back()[0]));
     if (auto r = u.run ("INSERT INTO settings (key, value) VALUES ('index_events_applied', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", { mark }); ! r.ok) return r;
     if (auto r = u.run ("DELETE FROM settings WHERE key = 'system_write'", {}); ! r.ok) return r;

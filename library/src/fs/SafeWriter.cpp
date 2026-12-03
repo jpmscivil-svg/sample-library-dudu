@@ -410,7 +410,7 @@ bool linkTextResolutionImpl (const std::string& path, std::string& out)
         {
             size_t j = cur.find (L'\\', i); if (j == std::wstring::npos) j = cur.size();
             const std::wstring c = cur.substr (i, j - i);
-            if (c == L"..") { if (parts.size() > 1) parts.pop_back(); }
+            if (c == L"..") { if (parts.size() > (unc ? 2u : 1u)) parts.pop_back(); }   // never above \\server\share or the drive
             else if (! c.empty() && c != L".") parts.push_back (c);
             i = j + 1;
         }
@@ -624,6 +624,9 @@ Status RootRegistry::revalidate() const
     RootRegistry fresh;
     fresh.offline_ = offline_;                                               // N11 SLD-G1a-017: offline identities too
     fresh.seen_ = seen_;                                                     // N20 R16-03
+    // N20 R19-03: whatever the scratch registry learned (identities a saved path led to during this check) is kept in
+    // the REAL session set, on every way out
+    struct MergeSeen { const Seen& from; Seen& to; ~MergeSeen() { for (const auto& t : from.copy()) to.add (t); } } mergeSeen { fresh.seen_, seen_ };
     for (const auto& r : roots_)
     {
         Handle h = openRootDir (r.path);
@@ -1703,6 +1706,9 @@ Status RootRegistry::revalidate() const
     RootRegistry fresh;
     fresh.offline_ = offline_;                                               // N11 SLD-G1a-017: offline identities too
     fresh.seen_ = seen_;                                                     // N20 R16-03
+    // N20 R19-03: whatever the scratch registry learned (identities a saved path led to during this check) is kept in
+    // the REAL session set, on every way out
+    struct MergeSeen { const Seen& from; Seen& to; ~MergeSeen() { for (const auto& t : from.copy()) to.add (t); } } mergeSeen { fresh.seen_, seen_ };
     for (const auto& r : roots_)
     {
         struct stat lst {};

@@ -824,6 +824,11 @@ DbResult UserData::importJson (const std::string& json, const RestoreLimits& lim
         if (cc.dupUnchecked) return { true, 0, "duplicate_keys_unchecked" };   // and references
         return {};
     }
+    // N20 R19 (budget): the RESTORE is one large transaction into a NEW data folder (not yet anyone's library; an
+    // interrupted restore is undone and can be run again) - its pages may spill to the WAL as SQLite normally does, so
+    // memory stays bounded (with cache_spill=OFF a 423 MiB restore peaked at 2 GB). Back to OFF after it.
+    (void) db_.exec ("PRAGMA cache_spill=ON");
+    struct SpillOff { Db& d; ~SpillOff() { (void) d.exec ("PRAGMA cache_spill=OFF"); } } spillOff { db_ };
     Db::Tx tx (db_);
     if (! tx.active()) return { false, tx.beginResult().code, "restore_begin_failed: " + tx.beginResult().message };
     if (auto r = db_.exec ("PRAGMA defer_foreign_keys=ON"); ! r.ok) return r;
