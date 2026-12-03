@@ -228,9 +228,11 @@ private:
                 if (auto* v = safe.getComponent())
                 {
                     v->scanThread.join();
-                    const auto f = v->model.applyIndexEvents();
-                    v->status.setText (juce::String (summary) + (f.moved + f.offers > 0 ? "  | moves followed: " + juce::String (f.moved) + ", re-attach offers: " + juce::String (f.offers) : juce::String())
-                                       + (f.error.empty() ? juce::String() : "  | NOT APPLIED (retried after the next indexing): " + juce::String (f.error)), juce::dontSendNotification);   // N20 R20-01
+                    // N20 bounded saves (design v2 4.3): applied in bounded batches on the runner thread; the window
+                    // stays responsive and the timer shows the progress, then the result (R20-02/R20-05)
+                    v->scanSummary = juce::String (summary);
+                    v->model.requestApply();
+                    v->status.setText (v->scanSummary, juce::dontSendNotification);
                     for (auto* b : { &v->addSource, &v->setAssets, &v->addExport, &v->scan }) b->setEnabled (true);
                     v->cancel.setEnabled (false);
                     v->requery();
@@ -241,6 +243,19 @@ private:
     void timerCallback() override
     {
         if (scanThread.joinable()) { std::lock_guard<std::mutex> g (progressMu); status.setText ("indexing: " + progressText, juce::dontSendNotification); return; }
+        {   // N20 bounded saves: index changes in progress (or not applied), then the result of the run once
+            const auto as = model.applyStatus();
+            if (as.running) { status.setText (juce::String (model.applyStatusText()), juce::dontSendNotification); return; }
+            if (as.runs != shownApplyRuns)
+            {
+                shownApplyRuns = as.runs;
+                const auto& f = as.last;
+                status.setText (scanSummary + (f.moved + f.offers > 0 ? "  | moves followed: " + juce::String (f.moved) + ", re-attach offers: " + juce::String (f.offers) : juce::String())
+                                + (f.error.empty() ? juce::String() : "  | NOT APPLIED (retried after the next indexing): " + juce::String (f.error)), juce::dontSendNotification);   // N20 R20-01
+                if (f.moved + f.offers > 0) requery();
+                return;
+            }
+        }
         const auto st = player.status();
         if (st.state == "changed" || st.state == "not playable" || st.state == "failed" || st.state == "busy")
             status.setText ("audition: " + juce::String (st.state) + (st.detail.empty() ? juce::String() : " - " + juce::String (st.detail)), juce::dontSendNotification);
@@ -274,6 +289,8 @@ private:
     std::map<int, std::vector<app::AppModel::DiscoverRow>> pages;
     std::unique_ptr<juce::FileChooser> chooser;
     std::thread scanThread;
+    juce::String scanSummary;
+    int shownApplyRuns = 0;
     std::mutex progressMu; juce::String progressText;
 };
 
@@ -350,6 +367,7 @@ public:
         if (const int i = args.indexOf ("--data"); i >= 0 && i + 1 < args.size()) dataDir = args[i + 1].unquoted().toStdString();
         std::string err;
         const auto exe = u8 (juce::File::getSpecialLocation (juce::File::currentExecutableFile).getFullPathName());
+        model.backgroundApply = true;   // N20 bounded saves (design v2 4.3): index changes applied off the message thread
         if (! model.open (dataDir, exe, err))
         {
             juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Sample Library Dudu",

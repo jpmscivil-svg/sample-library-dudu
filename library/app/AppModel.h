@@ -6,6 +6,7 @@
 #include "worker/WorkerHost.h"
 #include "scan/Scanner.h"
 #include "scan/Follow.h"
+#include "scan/ApplyRunner.h"
 #include "audition/Audition.h"
 #include <atomic>
 #include <mutex>
@@ -51,6 +52,14 @@ public:
     void cancelScan();                                  // stays in force until beginIndexing() (N20 R1-12)
     void beginIndexing() { cancelRequested_.store (false); }
     scan::FollowReport applyIndexEvents();
+    // N20 bounded saves (design v2 4.3): the GUI applies index events on a background thread (set before open(); tests
+    // and the CLI use the synchronous applyIndexEvents() - the same bounded batches)
+    bool backgroundApply = false;
+    void requestApply();                                // coalesced; no-op without backgroundApply
+    void cancelApply();                                 // between batches; resumes at the next requestApply()
+    scan::ApplyRunner::Status applyStatus() const;
+    std::string applyStatusText() const;                // "" when nothing is pending
+    void setApplyListener (std::function<void()> f);    // runner thread; set before open()
     const std::string& startNote() const { return startNote_; }   // N20 R20-01: something the owner should know after open
 
     struct DiscoverFilter
@@ -103,6 +112,8 @@ private:
     store::Db discover_;                            // second, read-only connection: Discover reads while a scan writes
     std::unique_ptr<audition::Cache> cache_;
     std::unique_ptr<audition::Auditioner> auditioner_;  // declared after pool_: destroyed before it
+    std::unique_ptr<scan::ApplyRunner> applier_;        // declared after ud_/idx_: stopped and joined before they close
+    std::function<void()> applyListener_;
     std::mutex scanMu_; scan::Scanner* activeScan_ = nullptr;
     std::atomic<bool> cancelRequested_ { false };
     std::vector<RootRow> failed_;

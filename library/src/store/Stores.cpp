@@ -295,6 +295,9 @@ DbResult UserData::openInMemory()
 DbResult UserData::open (const fs::RootRegistry& reg, const std::string& dataRootId, const std::string& rel, const std::vector<Migration>* extra)
 {
     if (auto r = db_.open (reg, dataRootId, rel); ! r.ok) return r;
+    // N20 bounded saves (design v2 4.1): every file-backed user-data store records each commit's intent before it is
+    // written - from the first write on (the migrations), so the strict bootstrap snapshot can tell an interrupted save
+    if (auto r = db_.enableCommitIntent(); ! r.ok) { db_.close(); return r; }
     std::vector<Migration> steps = userDataMigrations();
     if (extra) steps.insert (steps.end(), extra->begin(), extra->end());
     return migrate (db_, steps, version_);
@@ -303,6 +306,9 @@ DbResult UserData::open (const fs::RootRegistry& reg, const std::string& dataRoo
 DbResult Index::open (const fs::RootRegistry& reg, const std::string& dataRootId, const std::string& rel)
 {
     if (auto r = db_.open (reg, dataRootId, rel); ! r.ok) return r;
+    // N20 design v2 4.4: the index is not snapshotted at bootstrap (SQLite's own recovery drops an interrupted write), so
+    // its large transactions may spill to the WAL as SQLite normally does - memory stays bounded
+    if (auto r = db_.exec ("PRAGMA cache_spill=ON"); ! r.ok) { db_.close(); return r; }
     int v = 0; return migrate (db_, indexMigrations(), v);
 }
 
@@ -312,9 +318,10 @@ DbResult Index::exactGroups (bool byPcm, const GroupPage& page, std::vector<Dupl
     if (page.offset < 0 || page.limit < 1 || page.limit > 10000 || page.memberLimit < 1 || page.memberLimit > 100000)
         return { false, 0, "bad_page" };
     const std::string col = byPcm ? "pcm_id" : "content_hash";        // fixed column names, never caller text
-    // one read transaction: groups and their members come from the same snapshot
-    if (auto r = db_.exec ("BEGIN"); ! r.ok) return r;
-    struct End { Db& d; ~End() { d.exec ("COMMIT"); } } end { db_ };
+    // one read transaction: groups and their members come from the same snapshot (holding the connection's ownership
+    // lock: N20 bounded saves - no other thread's statement inside it)
+    Db::ReadTx rtx (db_);
+    if (! rtx.beginResult().ok) return rtx.beginResult();
     std::vector<Row> keys;
     if (auto r = db_.query ("SELECT " + col + ", count(*) FROM files WHERE state='present' AND " + col + " IS NOT NULL GROUP BY " + col +
                             " HAVING count(*) > 1 ORDER BY count(*) DESC, " + col + " LIMIT ? OFFSET ?",

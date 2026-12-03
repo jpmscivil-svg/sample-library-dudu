@@ -54,7 +54,7 @@ DbResult validatedDbPath (const fs::RootRegistry& reg, const std::string& rootId
             if (! fsys::is_directory (st)) return { false, 0, "not_directory" };
         }
     }
-    for (const char* suffix : { "", "-wal", "-shm", "-journal" })
+    for (const char* suffix : { "", "-wal", "-shm", "-journal", "-intent" })
     {
         fsys::path f = p; f += suffix;
         std::error_code ec;
@@ -72,8 +72,10 @@ Db::~Db() { close(); }
 
 void Db::close()
 {
+    std::lock_guard<std::recursive_mutex> own (own_);
     if (db_) sqlite3_close_v2 (db_);
     db_ = nullptr;
+    intent_.reset();
     lock_.reset();
 }
 
@@ -102,6 +104,7 @@ bool precreate (const std::string& path)
 // callers fail closed when it fails.
 DbResult Db::open (const fs::RootRegistry& reg, const std::string& rootId, const std::string& relPath)
 {
+    std::lock_guard<std::recursive_mutex> own (own_);
     close();
     if (const auto root = reg.find (rootId); ! root || root->kind != fs::RootKind::Data) return { false, 0, root ? "db_outside_data_root" : "unknown_root" };
     const fs::SafeWriter w (reg);
@@ -143,12 +146,14 @@ std::function<bool (std::uint64_t)> Db::testAllocationGate;
 bool Db::Fingerprint::operator== (const Fingerprint& o) const
 {
     return mainPresent == o.mainPresent && walPresent == o.walPresent && mainVol == o.mainVol && mainIdx == o.mainIdx && mainSize == o.mainSize
-        && mainMtime == o.mainMtime && walVol == o.walVol && walIdx == o.walIdx && walSize == o.walSize && walMtime == o.walMtime;
+        && mainMtime == o.mainMtime && walVol == o.walVol && walIdx == o.walIdx && walSize == o.walSize && walMtime == o.walMtime
+        && intentPresent == o.intentPresent && intentVol == o.intentVol && intentIdx == o.intentIdx && intentSize == o.intentSize && intentMtime == o.intentMtime;
 }
 std::string Db::Fingerprint::text() const
 {
     return "main " + (mainPresent ? std::to_string (mainSize) + "B@" + std::to_string (mainMtime) : std::string ("absent"))
-         + ", wal " + (walPresent ? std::to_string (walSize) + "B@" + std::to_string (walMtime) : std::string ("absent"));
+         + ", wal " + (walPresent ? std::to_string (walSize) + "B@" + std::to_string (walMtime) : std::string ("absent"))
+         + ", intent " + (intentPresent ? std::to_string (intentSize) + "B@" + std::to_string (intentMtime) : std::string ("absent"));
 }
 
 namespace
@@ -248,31 +253,42 @@ DbResult Db::fingerprint (const fs::RootRegistry& reg, const std::string& rootId
 {
     std::string p;
     if (auto r = validatedDbPath (reg, rootId, relPath, p, true); ! r.ok) return r;
-    HeldFile m, w;
-    const auto mr = m.open (p), wr = w.open (p + "-wal");
-    if (mr == OpenRc::InUse || wr == OpenRc::InUse) return { false, SQLITE_BUSY, "store_in_use" };
-    if (mr == OpenRc::Error || wr == OpenRc::Error) return { false, SQLITE_IOERR, "store_unreadable" };
-    out.mainPresent = mr == OpenRc::Ok; out.walPresent = wr == OpenRc::Ok;
+    HeldFile m, w, it;
+    const auto mr = m.open (p), wr = w.open (p + "-wal"), ir = it.open (p + "-intent");
+    if (mr == OpenRc::InUse || wr == OpenRc::InUse || ir == OpenRc::InUse) return { false, SQLITE_BUSY, "store_in_use" };
+    if (mr == OpenRc::Error || wr == OpenRc::Error || ir == OpenRc::Error) return { false, SQLITE_IOERR, "store_unreadable" };
+    out.mainPresent = mr == OpenRc::Ok; out.walPresent = wr == OpenRc::Ok; out.intentPresent = ir == OpenRc::Ok;
     if (! fingerprintOf (m, out.mainPresent, out.mainVol, out.mainIdx, out.mainSize, out.mainMtime)
-        || ! fingerprintOf (w, out.walPresent, out.walVol, out.walIdx, out.walSize, out.walMtime)) return { false, SQLITE_IOERR, "store_unreadable" };
+        || ! fingerprintOf (w, out.walPresent, out.walVol, out.walIdx, out.walSize, out.walMtime)
+        || ! fingerprintOf (it, out.intentPresent, out.intentVol, out.intentIdx, out.intentSize, out.intentMtime)) return { false, SQLITE_IOERR, "store_unreadable" };
     return {};
 }
 
 DbResult Db::openSnapshot (const fs::RootRegistry& reg, const std::string& rootId, const std::string& relPath, std::string* walInfo,
                            std::uint64_t budget, Fingerprint* fpOut)
 {
+    std::lock_guard<std::recursive_mutex> own (own_);
     close();
     std::string p;
     if (auto r = validatedDbPath (reg, rootId, relPath, p, true); ! r.ok) return r;
     auto refuse = [] (int code, const std::string& m) { return DbResult { false, code, m }; };
     // 1. both files held for the whole snapshot
-    HeldFile main, wal;
-    const auto mr = main.open (p), wr = wal.open (p + "-wal");
-    if (mr == OpenRc::InUse || wr == OpenRc::InUse) return refuse (SQLITE_BUSY, "store_in_use");
-    if (mr == OpenRc::Error || wr == OpenRc::Error) return refuse (SQLITE_IOERR, "store_unreadable");
-    Fingerprint before; before.mainPresent = mr == OpenRc::Ok; before.walPresent = wr == OpenRc::Ok;
+    HeldFile main, wal, intentF;
+    const auto mr = main.open (p), wr = wal.open (p + "-wal"), ir = intentF.open (p + "-intent");
+    if (mr == OpenRc::InUse || wr == OpenRc::InUse || ir == OpenRc::InUse) return refuse (SQLITE_BUSY, "store_in_use");
+    if (mr == OpenRc::Error || wr == OpenRc::Error || ir == OpenRc::Error) return refuse (SQLITE_IOERR, "store_unreadable");
+    Fingerprint before; before.mainPresent = mr == OpenRc::Ok; before.walPresent = wr == OpenRc::Ok; before.intentPresent = ir == OpenRc::Ok;
     if (! fingerprintOf (main, before.mainPresent, before.mainVol, before.mainIdx, before.mainSize, before.mainMtime)
-        || ! fingerprintOf (wal, before.walPresent, before.walVol, before.walIdx, before.walSize, before.walMtime)) return refuse (SQLITE_IOERR, "store_unreadable");
+        || ! fingerprintOf (wal, before.walPresent, before.walVol, before.walIdx, before.walSize, before.walMtime)
+        || ! fingerprintOf (intentF, before.intentPresent, before.intentVol, before.intentIdx, before.intentSize, before.intentMtime)) return refuse (SQLITE_IOERR, "store_unreadable");
+    // N20 bounded saves (design v2 4.1): the commit-intent record, read through the held handle
+    IntentRecord intent;
+    if (before.intentPresent && before.intentSize >= 64)
+    {
+        std::uint8_t ib[64];
+        if (! intentF.readAt (0, ib, 64)) return refuse (SQLITE_IOERR, "short_read");
+        parseIntent (ib, 64, intent);
+    }
     if (! before.mainPresent) return refuse (SQLITE_NOTFOUND, before.walPresent && before.walSize > 0 ? "wal_without_database" : "store_empty");
     // 2. main header and sizes, checked against the budget before anything is allocated
     if (before.mainSize < 100) return refuse (SQLITE_NOTADB, "store_not_a_database");
@@ -302,7 +318,11 @@ DbResult Db::openSnapshot (const fs::RootRegistry& reg, const std::string& rootI
     {
         if (before.walPresent && before.walSize > 0)
         {
-            if (before.walSize < 32) return refuse (SQLITE_CORRUPT, "wal_unverifiable: shorter than its header");
+            // N20 v2: a commit that started on an EMPTY WAL (walEnd 0) and was interrupted before its 32-byte header was
+            // complete: nothing in this WAL was ever committed
+            if (before.walSize < 32 && intent.valid && intent.walEnd == 0 && ! intent.headerPresent) { info = "wal: an interrupted first commit (no header) is ignored (commit-intent record)"; }
+            else if (before.walSize < 32) return refuse (SQLITE_CORRUPT, "wal_unverifiable: shorter than its header");
+            else {
             std::uint8_t wh[32];
             if (! wal.readAt (0, wh, sizeof wh)) return refuse (SQLITE_IOERR, "short_read");
             const std::uint32_t magic = be32 (wh);
@@ -343,10 +363,30 @@ DbResult Db::openSnapshot (const fs::RootRegistry& reg, const std::string& rootI
             // verified frames without their commit - cannot be proven to hold no acknowledged root (its own fields are
             // what would have to be trusted), so the snapshot is refused. Our stores truncate the WAL when SQLite
             // restarts it (journal_size_limit=0), so a healthy WAL never carries an old-generation tail.
-            if (lastCommitEnd != before.walSize)
+            // N20 bounded saves (design v2 4.1; reviewed with experiments, evidence/design-review-1): ONE exception - the
+            // bytes after the last verified commit are a commit that was interrupted, because the commit-intent record
+            // (written and synced by our connection before that commit wrote any frame, cleared and synced after every
+            // commit) names exactly where it started:
+            //   (a) same WAL generation: the record's salts are the header's and it names the end of the last commit;
+            //   (b) that commit restarted the WAL: no commit verifies in this generation, and the header's salt1 is the
+            //       record's + 1 (SQLite restarts only after a complete checkpoint) - or the WAL was empty (walEnd 0);
+            //   (c) a restart commit completed but its truncation of the old generation was not yet durable: salt1 + 1,
+            //       and every byte after the last commit lies below the old end the record names.
+            // Anything else is refused as before (a damaged commit carries no matching record).
+            bool interrupted = false;
+            if (lastCommitEnd != before.walSize && intent.valid)
+            {
+                if (intent.headerPresent && intent.salt1 == salt1 && intent.salt2 == salt2 && intent.walEnd == lastCommitEnd) interrupted = true;          // (a)
+                else if (lastCommitEnd == 32 && (intent.headerPresent ? salt1 == intent.salt1 + 1u : intent.walEnd == 0)) interrupted = true;            // (b)
+                else if (intent.headerPresent && salt1 == intent.salt1 + 1u && lastCommitEnd > 32 && before.walSize <= intent.walEnd) interrupted = true; // (c)
+            }
+            if (lastCommitEnd != before.walSize && ! interrupted)
                 return refuse (SQLITE_CORRUPT, "wal_unverifiable: " + std::to_string (before.walSize - lastCommitEnd)
                                                + " bytes after the last verified commit cannot be proven obsolete (saved roots may be incomplete)");
-            info = "wal: " + std::to_string (frames) + " verified frames, " + std::to_string (commits) + " commits applied, ends with a verified commit";
+            info = "wal: " + std::to_string (frames) + " verified frames, " + std::to_string (commits) + " commits applied, "
+                 + (interrupted ? "then an interrupted commit (" + std::to_string (before.walSize - lastCommitEnd) + " bytes) that is ignored (commit-intent record)"
+                                : std::string ("ends with a verified commit"));
+            }
         }
     }
     catch (const std::bad_alloc&) { return refuse (SQLITE_NOMEM, "bootstrap_out_of_memory"); }
@@ -363,9 +403,10 @@ DbResult Db::openSnapshot (const fs::RootRegistry& reg, const std::string& rootI
     for (auto& [pgno, at] : committed)
         if (pgno <= dbPages && ! wal.readAt (at, img + (std::uint64_t) (pgno - 1) * pageSize, pageSize)) return refuse (SQLITE_IOERR, "short_read");
     // 5. the files must be exactly as they were when the read started
-    Fingerprint after; after.mainPresent = true; after.walPresent = before.walPresent;
+    Fingerprint after; after.mainPresent = true; after.walPresent = before.walPresent; after.intentPresent = before.intentPresent;
     if (! fingerprintOf (main, true, after.mainVol, after.mainIdx, after.mainSize, after.mainMtime)
-        || ! fingerprintOf (wal, after.walPresent, after.walVol, after.walIdx, after.walSize, after.walMtime) || ! (after == before))
+        || ! fingerprintOf (wal, after.walPresent, after.walVol, after.walIdx, after.walSize, after.walMtime)
+        || ! fingerprintOf (intentF, after.intentPresent, after.intentVol, after.intentIdx, after.intentSize, after.intentMtime) || ! (after == before))
         return refuse (SQLITE_BUSY, "store_changed_during_snapshot");
     Fingerprint byPath;
     if (auto r = fingerprint (reg, rootId, relPath, byPath); ! r.ok || ! (byPath == before)) return refuse (SQLITE_BUSY, "store_changed_during_snapshot");
@@ -385,6 +426,7 @@ DbResult Db::openSnapshot (const fs::RootRegistry& reg, const std::string& rootI
 
 DbResult Db::openMemory()
 {
+    std::lock_guard<std::recursive_mutex> own (own_);
     close();
     if (sqlite3_open_v2 (":memory:", &db_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK) { close(); return { false, SQLITE_CANTOPEN, "memory_open_failed" }; }
     sqlite3_extended_result_codes (db_, 1);
@@ -424,6 +466,7 @@ StoreLock::~StoreLock()
 
 std::int64_t Db::walBytes() const
 {
+    std::lock_guard<std::recursive_mutex> own (own_);
     if (path_.empty()) return 0;
     std::error_code ec;
     const auto u8 = path_ + "-wal";
@@ -434,6 +477,7 @@ std::int64_t Db::walBytes() const
 // N20 R2-07 / R3-12: waits at most waitMs for active readers; then the attempt is BUSY and simply skipped
 Db::Checkpoint Db::checkpointBounded (int waitMs)
 {
+    std::lock_guard<std::recursive_mutex> own (own_);
     // A TRUNCATE checkpoint can reset the WAL only in a moment with no reader on an old snapshot. With no wait at all
     // (R2-07 first attempt) a steady stream of Discover queries meant that moment was never caught and the WAL grew to
     // 228 MB at 100k files; an unbounded wait would stall the scan behind readers. A short bounded wait catches a gap.
@@ -443,20 +487,24 @@ Db::Checkpoint Db::checkpointBounded (int waitMs)
     c.rc = sqlite3_wal_checkpoint_v2 (db_, "main", SQLITE_CHECKPOINT_TRUNCATE, &c.logFrames, &c.checkpointed);
     sqlite3_busy_timeout (db_, kBusyTimeoutMs);
     if (c.rc == SQLITE_BUSY) { c.busy = 1; c.rc = SQLITE_OK; }
+    afterCheckpoint();
     return c;
 }
 
 Db::Checkpoint Db::checkpoint()
 {
+    std::lock_guard<std::recursive_mutex> own (own_);
     Checkpoint c;
     if (! db_) { c.rc = SQLITE_MISUSE; return c; }
     c.rc = sqlite3_wal_checkpoint_v2 (db_, "main", SQLITE_CHECKPOINT_TRUNCATE, &c.logFrames, &c.checkpointed);
     if (c.rc == SQLITE_BUSY) { c.busy = 1; c.rc = SQLITE_OK; }
+    afterCheckpoint();
     return c;
 }
 
 DbResult Db::verifyFiles() const
 {
+    std::lock_guard<std::recursive_mutex> own (own_);
     if (! db_) return { false, 0, "not open" };
     if (! reg_) return {};                                          // read-only bootstrap connection
     if (! lock_ || ! lock_->stillValid()) return { false, 0, "db_directory_moved" };
@@ -468,11 +516,33 @@ DbResult Db::verifyFiles() const
 
 DbResult Db::exec (const std::string& sql)
 {
+    std::lock_guard<std::recursive_mutex> own (own_);
     if (! db_) return { false, SQLITE_MISUSE, "not open" };
-    char* err = nullptr;
-    const int rc = sqlite3_exec (db_, sql.c_str(), nullptr, nullptr, &err);
-    DbResult r { rc == SQLITE_OK, rc, err ? err : "" };
-    if (err) sqlite3_free (err);
+    if (! intent_)
+    {
+        char* err = nullptr;
+        const int rc = sqlite3_exec (db_, sql.c_str(), nullptr, nullptr, &err);
+        DbResult r { rc == SQLITE_OK, rc, err ? err : "" };
+        if (err) sqlite3_free (err);
+        return r;
+    }
+    // with a commit-intent record: statement by statement, so each one that may write is armed first (armIfWriting)
+    DbResult r;
+    const char* at = sql.c_str();
+    while (at && *at)
+    {
+        sqlite3_stmt* st = nullptr; const char* tail = nullptr;
+        int rc = sqlite3_prepare_v2 (db_, at, -1, &st, &tail);
+        if (rc != SQLITE_OK) { r = { false, rc, sqlite3_errmsg (db_) }; break; }
+        at = tail;
+        if (! st) continue;                                                   // whitespace or a comment
+        if (! armIfWriting (st)) { sqlite3_finalize (st); r = { false, SQLITE_IOERR, intentRefusal() }; break; }
+        while ((rc = sqlite3_step (st)) == SQLITE_ROW) {}
+        if (rc != SQLITE_DONE) { r = { false, rc, sqlite3_errmsg (db_) }; sqlite3_finalize (st); afterCall (false); break; }
+        sqlite3_finalize (st);
+        afterCall (true);
+    }
+    if (! r.ok) afterCall (false);
     return r;
 }
 
@@ -496,13 +566,15 @@ int bindAll (sqlite3_stmt* st, const Row& params)
 
 DbResult Db::query (const std::string& sql, const Row& params, std::vector<Row>& out, std::vector<std::string>* columns)
 {
+    std::lock_guard<std::recursive_mutex> own (own_);
     out.clear();
     if (! db_) return { false, SQLITE_MISUSE, "not open" };
     sqlite3_stmt* st = nullptr;
     int rc = sqlite3_prepare_v2 (db_, sql.c_str(), -1, &st, nullptr);
     if (rc != SQLITE_OK) return { false, rc, sqlite3_errmsg (db_) };
+    if (! armIfWriting (st)) { sqlite3_finalize (st); return { false, SQLITE_IOERR, intentRefusal() }; }
     rc = bindAll (st, params);
-    if (rc != SQLITE_OK) { sqlite3_finalize (st); return { false, rc, sqlite3_errmsg (db_) }; }
+    if (rc != SQLITE_OK) { DbResult b { false, rc, sqlite3_errmsg (db_) }; sqlite3_finalize (st); afterCall (false); return b; }
     const int nc = sqlite3_column_count (st);
     if (columns) { columns->clear(); for (int c = 0; c < nc; ++c) columns->push_back (sqlite3_column_name (st, c)); }
     while ((rc = sqlite3_step (st)) == SQLITE_ROW)
@@ -526,27 +598,30 @@ DbResult Db::query (const std::string& sql, const Row& params, std::vector<Row>&
     }
     DbResult r { rc == SQLITE_DONE, rc, rc == SQLITE_DONE ? "" : sqlite3_errmsg (db_) };
     sqlite3_finalize (st);
+    afterCall (r.ok);
     return r;
 }
 
 DbResult Db::run (const std::string& sql, const Row& params)
 {
+    std::lock_guard<std::recursive_mutex> own (own_);
     std::vector<Row> ignore; return query (sql, params, ignore);
 }
 
-std::int64_t Db::lastInsertId() const { return db_ ? (std::int64_t) sqlite3_last_insert_rowid (db_) : 0; }
+std::int64_t Db::lastInsertId() const { std::lock_guard<std::recursive_mutex> own (own_); return db_ ? (std::int64_t) sqlite3_last_insert_rowid (db_) : 0; }
 
 std::optional<std::int64_t> Db::scalarInt (const std::string& sql, const Row& params)
 {
+    std::lock_guard<std::recursive_mutex> own (own_);
     std::vector<Row> rows;
     if (! query (sql, params, rows).ok || rows.empty() || rows[0].empty()) return std::nullopt;
     if (auto* n = std::get_if<std::int64_t> (&rows[0][0])) return *n;
     return std::nullopt;
 }
 
-bool Db::inTransaction() const { return db_ != nullptr && sqlite3_get_autocommit (db_) == 0; }
+bool Db::inTransaction() const { std::lock_guard<std::recursive_mutex> own (own_); return db_ != nullptr && sqlite3_get_autocommit (db_) == 0; }
 
-Db::Tx::Tx (Db& d) : db_ (d)
+Db::Tx::Tx (Db& d) : db_ (d), hold_ (d.own_)
 {
     if (! db_.isOpen()) { begin_ = { false, SQLITE_MISUSE, "not open" }; return; }
     if (db_.inTransaction()) { begin_ = { false, SQLITE_MISUSE, "transaction_already_open" }; return; }
@@ -557,11 +632,20 @@ Db::Tx::Tx (Db& d) : db_ (d)
 
 Db::Tx::~Tx() { if (active_) rollback(); }
 
+Db::ReadTx::ReadTx (Db& d) : db_ (d), hold_ (d.own_)
+{
+    if (! db_.isOpen()) { begin_ = { false, SQLITE_MISUSE, "not open" }; return; }
+    if (db_.inTransaction()) { begin_ = { false, SQLITE_MISUSE, "transaction_already_open" }; return; }
+    begin_ = db_.exec ("BEGIN");
+    active_ = begin_.ok;
+}
+Db::ReadTx::~ReadTx() { if (active_ && db_.inTransaction()) db_.exec ("COMMIT"); }
+
 DbResult Db::Tx::commit()
 {
     if (! active_) return { false, begin_.code ? begin_.code : SQLITE_MISUSE, "no_owned_transaction: " + begin_.message };
     auto r = db_.exec ("COMMIT");
-    if (r.ok) { active_ = false; return r; }
+    if (r.ok) { active_ = false; if (hold_.owns_lock()) hold_.unlock(); return r; }
     // a failed COMMIT (e.g. SQLITE_BUSY / SQLITE_FULL) may leave the transaction open: roll it back so nothing half-done stays
     if (db_.inTransaction()) db_.exec ("ROLLBACK");
     active_ = false;
@@ -572,7 +656,276 @@ DbResult Db::Tx::rollback()
 {
     if (! active_) return { false, SQLITE_MISUSE, "no_owned_transaction" };
     active_ = false;
+    struct Release { std::unique_lock<std::recursive_mutex>& h; ~Release() { if (h.owns_lock()) h.unlock(); } } release { hold_ };
     if (! db_.inTransaction()) return { false, SQLITE_ERROR, "transaction_already_ended" };   // e.g. SQLite rolled back on error
     return db_.exec ("ROLLBACK");
+}
+} // namespace sld::store
+
+// ---------------------------------------------------------------------------------------------------------------------
+// N20 bounded saves (design v2 4.1, reviewed with experiments: evidence/design-review-1): the commit-intent record
+namespace sld::store
+{
+namespace
+{
+std::uint32_t crc32Of (const std::uint8_t* p, size_t n)
+{
+    std::uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < n; ++i) { c ^= p[i]; for (int k = 0; k < 8; ++k) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u))); }
+    return ~c;
+}
+void put32 (std::uint8_t* p, std::uint32_t v) { p[0] = (std::uint8_t) (v >> 24); p[1] = (std::uint8_t) (v >> 16); p[2] = (std::uint8_t) (v >> 8); p[3] = (std::uint8_t) v; }
+void put64 (std::uint8_t* p, std::uint64_t v) { put32 (p, (std::uint32_t) (v >> 32)); put32 (p + 4, (std::uint32_t) v); }
+std::uint64_t be64 (const std::uint8_t* p) { return (std::uint64_t) be32 (p) << 32 | be32 (p + 4); }
+const std::uint8_t kIntentMagic[8] = { 'S', 'L', 'D', 'I', 'N', 'T', 1, 0 };
+} // namespace
+
+bool Db::parseIntent (const std::uint8_t* b, size_t n, IntentRecord& r)
+{
+    r = {};
+    if (n < 64 || std::memcmp (b, kIntentMagic, 8) != 0 || be32 (b + 8) != 1u || crc32Of (b, 56) != be32 (b + 56)) return false;
+    r.valid = true; r.headerPresent = (be32 (b + 12) & 1u) != 0; r.walEnd = be64 (b + 16); r.salt1 = be32 (b + 24); r.salt2 = be32 (b + 28); r.seq = be64 (b + 32);
+    return true;
+}
+void Db::encodeIntent (const IntentRecord& r, std::uint8_t out[64])
+{
+    std::memset (out, 0, 64);
+    if (! r.valid) return;                                                     // a cleared record: all zero
+    std::memcpy (out, kIntentMagic, 8); put32 (out + 8, 1u); put32 (out + 12, r.headerPresent ? 1u : 0u);
+    put64 (out + 16, r.walEnd); put32 (out + 24, r.salt1); put32 (out + 28, r.salt2); put64 (out + 32, r.seq);
+    put32 (out + 56, crc32Of (out, 56));
+}
+
+struct Db::Intent
+{
+#ifdef _WIN32
+    HANDLE h = INVALID_HANDLE_VALUE;
+    ~Intent() { if (h != INVALID_HANDLE_VALUE) CloseHandle (h); }
+#else
+    int fd = -1;
+    ~Intent() { if (fd >= 0) ::close (fd); }
+#endif
+    std::string walPath;
+    std::uint64_t frameSize = 0, walEnd = 0, lastFileSize = 0, seq = 0;
+    std::uint32_t salt1 = 0, salt2 = 0;
+    bool headerPresent = false;
+    int autockpt = 1000;
+    bool inFlight = false, walHookSeen = false, needTruncate = false;
+    int lastCkptRc = SQLITE_OK;
+    std::string disabled;                                                     // non-empty: writes refused (why)
+
+    bool writeRecord (const IntentRecord& r)
+    {
+        std::uint8_t b[64]; Db::encodeIntent (r, b);
+#ifdef _WIN32
+        OVERLAPPED ov {}; DWORD put = 0;
+        return ::WriteFile (h, b, 64, &put, &ov) && put == 64 && ::FlushFileBuffers (h);
+#else
+        if (::pwrite (fd, b, 64, 0) != 64) return false;
+        return ::fdatasync (fd) == 0;
+#endif
+    }
+    // the -wal file's size and (if it has one) its header salts; false if it cannot be read
+    bool readWal (std::uint64_t& size, bool& header, std::uint32_t& s1, std::uint32_t& s2) const
+    {
+        HeldFile w; const auto rc = w.open (walPath);
+        size = 0; header = false;
+        if (rc == OpenRc::Missing) return true;
+#ifdef _WIN32
+        if (rc == OpenRc::InUse)
+        {   // our own connection writes it: read it without denying writes
+            const int n = MultiByteToWideChar (CP_UTF8, 0, walPath.c_str(), -1, nullptr, 0);
+            std::wstring ww ((size_t) n, L'\0'); MultiByteToWideChar (CP_UTF8, 0, walPath.c_str(), -1, ww.data(), n);
+            w.h = CreateFileW (ww.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (w.h == INVALID_HANDLE_VALUE) return false;
+        }
+        else
+#endif
+        if (rc != OpenRc::Ok) return false;
+        std::uint64_t vol = 0, idx = 0; std::int64_t mt = 0;
+        if (! w.stat (vol, idx, size, mt)) return false;
+        if (size >= 32)
+        {
+            std::uint8_t wh[32];
+            if (! w.readAt (0, wh, 32)) return false;
+            header = true; s1 = be32 (wh + 16); s2 = be32 (wh + 20);
+        }
+        return true;
+    }
+    bool syncWal() const
+    {
+#ifdef _WIN32
+        const int n = MultiByteToWideChar (CP_UTF8, 0, walPath.c_str(), -1, nullptr, 0);
+        std::wstring ww ((size_t) n, L'\0'); MultiByteToWideChar (CP_UTF8, 0, walPath.c_str(), -1, ww.data(), n);
+        HANDLE x = CreateFileW (ww.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (x == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
+        const bool ok = ::FlushFileBuffers (x) != 0; CloseHandle (x); return ok;
+#else
+        const int f = ::open (walPath.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (f < 0) return errno == ENOENT;
+        const bool ok = ::fsync (f) == 0; ::close (f); return ok;
+#endif
+    }
+    // wal_checkpoint(TRUNCATE): every committed frame into the database, the WAL to zero bytes - then synced
+    bool truncateNow (sqlite3* db)
+    {
+        int logFrames = -1, done = -1;
+        if ((lastCkptRc = sqlite3_wal_checkpoint_v2 (db, "main", SQLITE_CHECKPOINT_TRUNCATE, &logFrames, &done)) != SQLITE_OK) return false;
+        std::uint64_t size = 0; bool header = false; std::uint32_t a = 0, b = 0;
+        if (! readWal (size, header, a, b) || size != 0) return false;
+        if (! syncWal()) return false;
+        walEnd = 0; headerPresent = false; salt1 = salt2 = 0; lastFileSize = 0;
+        return true;
+    }
+    // after an explicit checkpoint: a WAL SQLite truncated is synced and tracked as empty
+    void resync()
+    {
+        std::uint64_t size = 0; bool header = false; std::uint32_t a = 0, b = 0;
+        if (! readWal (size, header, a, b)) { disabled = "wal_unreadable_after_checkpoint"; return; }
+        if (size < lastFileSize && ! syncWal()) { disabled = "wal_sync_failed_after_truncation"; return; }
+        lastFileSize = size;
+        if (size == 0) { walEnd = 0; headerPresent = false; salt1 = salt2 = 0; }
+        else if (size != walEnd) needTruncate = true;
+    }
+    IntentRecord current() { IntentRecord r; r.valid = true; r.headerPresent = headerPresent; r.walEnd = walEnd; r.salt1 = salt1; r.salt2 = salt2; r.seq = ++seq; return r; }
+};
+
+struct IntentHooks
+{
+    // after the commit is in the WAL (never returns an error: that would report a committed transaction as failed)
+    static int onWal (void* p, sqlite3* db, const char* name, int nFrame)
+    {
+        auto* d = (Db*) p; auto& I = *d->intent_;
+        I.walHookSeen = true; I.inFlight = false;
+        I.walEnd = nFrame > 0 ? 32 + (std::uint64_t) nFrame * I.frameSize : 0;
+        std::uint64_t size = 0; bool header = false; std::uint32_t a = 0, b = 0;
+        if (! I.readWal (size, header, a, b)) I.disabled = "wal_unreadable_after_commit";
+        else
+        {
+            I.headerPresent = header; I.salt1 = a; I.salt2 = b;
+            // a truncation SQLite made after this commit (journal_size_limit after a restart) is synced now (review v2 #3)
+            if (size < I.lastFileSize && ! I.syncWal()) I.disabled = "wal_sync_failed_after_truncation";
+            I.lastFileSize = size;
+            if (size != I.walEnd) I.needTruncate = true;                         // a tail SQLite left (v2 re-check #2)
+        }
+        Db::IntentRecord cleared;
+        if (! I.writeRecord (cleared)) I.disabled = "commit_intent_clear_failed (disk full or I/O error)";
+        if (nFrame >= I.autockpt) { int l = 0, c = 0; sqlite3_wal_checkpoint_v2 (db, name, SQLITE_CHECKPOINT_PASSIVE, &l, &c); }
+        return SQLITE_OK;
+    }
+};
+
+bool Db::commitIntentEnabled() const { std::lock_guard<std::recursive_mutex> own (own_); return intent_ != nullptr; }
+
+DbResult Db::enableCommitIntent()
+{
+    std::lock_guard<std::recursive_mutex> own (own_);
+    if (! db_) return { false, SQLITE_MISUSE, "not open" };
+    if (intent_) return {};
+    if (inTransaction()) return { false, SQLITE_MISUSE, "commit_intent_inside_transaction" };
+    auto I = std::make_shared<Intent>();
+    I->walPath = path_ + "-wal";
+    // read BEFORE the hook is installed (installing a wal hook makes the pragma read 0)
+    { const auto a = scalarInt ("PRAGMA wal_autocheckpoint").value_or (1000); I->autockpt = a > 0 ? (int) a : 1000; }
+    const auto pageSize = scalarInt ("PRAGMA page_size").value_or (0);
+    if (pageSize < 512) return { false, SQLITE_CORRUPT, "page_size_unreadable" };
+    I->frameSize = 24 + (std::uint64_t) pageSize;
+    if (auto r = exec ("PRAGMA cache_spill=OFF"); ! r.ok) return r;          // frames only at COMMIT (R19-02)
+    // (i) no tail when a commit starts: whatever a previous session left after its last commit is dropped by SQLite's own
+    // recovery here, the committed frames are checkpointed, and the WAL is truncated and synced - before any write
+    if (! I->truncateNow (db_))
+        return I->lastCkptRc == SQLITE_BUSY || I->lastCkptRc == SQLITE_LOCKED
+             ? DbResult { false, SQLITE_BUSY, "store_in_use" }
+             : DbResult { false, SQLITE_IOERR, "the user data could not be prepared for writing (disk full or I/O error); nothing was changed" };
+    // the record file: created if absent (an existing record is never zeroed here), opened once, kept for the session
+    const std::string ip = path_ + "-intent";
+#ifdef _WIN32
+    {
+        const int n = MultiByteToWideChar (CP_UTF8, 0, ip.c_str(), -1, nullptr, 0);
+        std::wstring w ((size_t) n, L'\0'); MultiByteToWideChar (CP_UTF8, 0, ip.c_str(), -1, w.data(), n);
+        I->h = CreateFileW (w.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (I->h == INVALID_HANDLE_VALUE) return { false, SQLITE_CANTOPEN, "commit_intent_open_failed" };
+        BY_HANDLE_FILE_INFORMATION bi {};
+        if (! GetFileInformationByHandle (I->h, &bi) || (bi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) || bi.nNumberOfLinks != 1)
+            return { false, SQLITE_CANTOPEN, "commit_intent_not_a_plain_file" };
+        const std::uint64_t size = (std::uint64_t) bi.nFileSizeHigh << 32 | bi.nFileSizeLow;
+        if (size < 64 && ! I->writeRecord (IntentRecord {})) return { false, SQLITE_IOERR, "commit_intent_create_failed" };
+    }
+#else
+    I->fd = ::open (ip.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (I->fd < 0) return { false, SQLITE_CANTOPEN, "commit_intent_open_failed" };
+    {
+        struct stat st {};
+        if (::fstat (I->fd, &st) != 0 || ! S_ISREG (st.st_mode) || st.st_nlink != 1) return { false, SQLITE_CANTOPEN, "commit_intent_not_a_plain_file" };
+        if (st.st_size < 64)
+        {
+            if (! I->writeRecord (IntentRecord {})) return { false, SQLITE_IOERR, "commit_intent_create_failed" };
+            const auto slash = ip.find_last_of ('/');
+            const int dfd = ::open (slash == std::string::npos ? "." : ip.substr (0, slash).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (dfd >= 0) { ::fsync (dfd); ::close (dfd); }
+        }
+    }
+#endif
+    intent_ = std::move (I);
+    sqlite3_wal_hook (db_, &IntentHooks::onWal, this);
+    if (auto v = verifyFiles(); ! v.ok) { sqlite3_wal_hook (db_, nullptr, nullptr); intent_.reset(); return v; }
+    return {};
+}
+
+// N20 v2 (post-review): the record is ARMED before the first statement that may write a frame - any statement that is
+// not read-only, and every statement while a write transaction is open (it may be the COMMIT). SQLite writes frames only
+// while executing such a statement (a COMMIT, an autocommit write, or a cache spill inside a write transaction), so the
+// record is durable before any frame of the transaction. (Arming here, not in a commit hook: a commit hook can be
+// replaced by any other user of the connection - sqlite3_commit_hook has one slot - and the record must not depend on it.)
+bool Db::armIfWriting (sqlite3_stmt* st)
+{
+    if (! intent_ || ! db_ || ! st) return true;
+    auto& I = *intent_;
+    if (I.inFlight) return true;
+    if (sqlite3_stmt_readonly (st) && sqlite3_txn_state (db_, "main") != SQLITE_TXN_WRITE) return true;
+    if (! I.disabled.empty()) return false;                                   // writes stopped (reported)
+    if (I.needTruncate)
+    {   // a tail after the tracked end (a failed commit): dropped before anything else is written
+        if (sqlite3_get_autocommit (db_) == 0 || ! I.truncateNow (db_)) { I.disabled = "wal_truncate_failed (disk full or I/O error)"; return false; }
+        I.needTruncate = false;
+    }
+    if (! I.writeRecord (I.current())) { I.disabled = "commit_intent_write_failed (disk full or I/O error)"; return false; }
+    I.inFlight = true; I.walHookSeen = false;
+    return true;
+}
+
+std::string Db::intentRefusal() const
+{
+    return "user data not written: " + (intent_ && ! intent_->disabled.empty() ? intent_->disabled : std::string ("commit_intent_unavailable"))
+         + " - nothing was changed; restart the app (every completed save is intact)";
+}
+
+void Db::afterCheckpoint()
+{
+    if (intent_ && db_) intent_->resync();
+}
+
+void Db::afterCall (bool ok)
+{
+    if (! intent_ || ! db_) return;
+    auto& I = *intent_;
+    if (I.inFlight && ! I.walHookSeen && sqlite3_get_autocommit (db_) != 0)
+    {   // the record was written but no commit reached the WAL and no transaction is open: a commit that wrote no frame
+        // (empty), a spilled transaction that was rolled back, or a commit that FAILED. Only a WAL that still ends where
+        // the record says is left as it is; anything after that end is dropped before the next write.
+        (void) ok;
+        I.inFlight = false;
+        std::uint64_t size = 0; bool header = false; std::uint32_t a = 0, b = 0;
+        if (I.readWal (size, header, a, b) && size == I.walEnd && (! header || ! I.headerPresent || (a == I.salt1 && b == I.salt2)))
+        { if (! I.writeRecord (IntentRecord {})) I.disabled = "commit_intent_clear_failed (disk full or I/O error)"; }
+        else I.needTruncate = true;
+    }
+    if (I.needTruncate && sqlite3_get_autocommit (db_) != 0)
+    {   // (ii) a failed commit (or a tail SQLite left): drop it now, before anything else is written
+        if (I.truncateNow (db_)) { I.needTruncate = false; if (! I.writeRecord (IntentRecord {})) I.disabled = "commit_intent_clear_failed (disk full or I/O error)"; }
+        else I.disabled = "wal_truncate_failed (disk full or I/O error)";
+    }
+    // the wal hook must still be ours (v2 re-check #4: another wal hook, or PRAGMA wal_autocheckpoint, would replace it)
+    if (sqlite3_wal_hook (db_, &IntentHooks::onWal, this) != this) I.disabled = "commit_intent_hook_replaced";
 }
 } // namespace sld::store

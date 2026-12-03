@@ -5,6 +5,7 @@
 // Rolling JSON backups cover ALL user-data tables, carry a schema version and a SHA-256 manifest, and restore into a
 // fresh database (T-L10). Schema changes go through numbered, transactional migrations.
 #pragma once
+#include <mutex>
 #include "util/MiniJson.h"
 #include "Db.h"
 #include <functional>
@@ -51,10 +52,14 @@ public:
     DbResult writeBackup (const fs::SafeWriter& w, const std::string& dataRootId, const std::string& stamp, std::string& outRel);
     // Deterministic digest of all user-data rows (used by tests to prove nothing was lost or changed).
     std::string contentDigest();
+    // N20 bounded saves (design v2 4.2): at most one applier of index events per store (the UI thread's synchronous
+    // apply at open and the background ApplyRunner take it)
+    std::mutex& applyMutex() { return apply_; }
 
 private:
     Db db_;
     int version_ = 0;
+    std::mutex apply_;
 };
 
 // Exact duplicates (R1: exact only, SLD-G0b-006 / G0-ter correction 5): GROUPS keyed by ContentHash (same bytes) or

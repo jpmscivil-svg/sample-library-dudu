@@ -238,7 +238,21 @@ bool AppModel::openImpl (const std::string& dataDir, const std::string& exePath,
     cache_ = std::make_unique<audition::Cache>();
     auditioner_ = std::make_unique<audition::Auditioner> (*pool_, *cache_);
     // N20 R1-13: events left by a session that ended between a scan and their application are applied now
-    { scan::FollowReport fr; if (auto r = scan::applyIndexEvents (ud_, idx_, fr); ! r.ok) startNote_ = "index events not applied yet (retried after the next indexing): " + r.message; }
+    // N20 bounded saves: the index's identity is made here, on this thread (the runner's connection only reads)
+    if (auto r = scan::ensureIndexInstance (idx_); ! r.ok) startNote_ = "index events not applied yet (retried after the next indexing): " + r.message;
+    else if (backgroundApply)
+    {   // design v2 4.3: in the background - the window opens at once; an interrupted apply resumes where it stopped
+        applier_ = std::make_unique<scan::ApplyRunner> (ud_, [this] (std::string& e) -> std::unique_ptr<store::Index>
+        {
+            auto ix = std::make_unique<store::Index>();
+            if (auto r = ix->open (reg_, "data"); ! r.ok) { e = "index (apply connection): " + r.message; return nullptr; }
+            if (auto r = ix->db().exec ("PRAGMA query_only = 1"); ! r.ok) { e = "index (apply connection): " + r.message; return nullptr; }
+            return ix;
+        });
+        applier_->onChange = applyListener_;
+        applier_->request();
+    }
+    else { scan::FollowReport fr; if (auto r = scan::applyIndexEvents (ud_, idx_, fr); ! r.ok) startNote_ = "index events not applied yet (retried after the next indexing): " + r.message; }
     return true;
 }
 
@@ -432,6 +446,20 @@ void AppModel::cancelScan()
     cancelRequested_.store (true);
     std::lock_guard<std::mutex> g (scanMu_);
     if (activeScan_) activeScan_->cancel();
+}
+
+void AppModel::requestApply() { if (applier_) applier_->request(); }
+void AppModel::cancelApply() { if (applier_) applier_->cancel(); }
+void AppModel::setApplyListener (std::function<void()> f) { applyListener_ = std::move (f); if (applier_) applier_->onChange = applyListener_; }
+scan::ApplyRunner::Status AppModel::applyStatus() const { return applier_ ? applier_->status() : scan::ApplyRunner::Status {}; }
+std::string AppModel::applyStatusText() const
+{
+    if (! applier_) return {};
+    const auto s = applier_->status();
+    if (s.running)
+        return "Applying index changes: " + std::to_string (s.done) + " of " + std::to_string (s.total) + "; resumes automatically if interrupted";
+    if (! s.error.empty()) return "index changes not applied yet (retried after the next indexing): " + s.error;
+    return {};
 }
 
 scan::FollowReport AppModel::applyIndexEvents()

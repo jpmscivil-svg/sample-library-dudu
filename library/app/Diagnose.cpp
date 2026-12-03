@@ -87,7 +87,17 @@ mj::Value store (fs::RootRegistry& reg, const fsys::path& dir, const std::string
     // N20: a store held by a running session (Windows: the session's handles refuse the snapshot read) is IN USE, not
     // unreadable - seen on Windows CI as "unreadable / store_in_use" (TMUT.F)
     if (! r.ok && r.message == "store_in_use") { s.set ("state", str ("in_use")); ok = false; return s; }
+    // N20 bounded saves (design v2 4.4): the index is not protected by a commit-intent record (it is a rebuildable cache
+    // that SQLite's own recovery repairs at the next start: an interrupted write is dropped there) - reported, not a fault
+    if (! r.ok && name == "index.sqlite" && r.message.rfind ("wal_unverifiable", 0) == 0)
+    {
+        s.set ("state", str ("interrupted_write")); s.set ("detail", str (r.message));
+        advice.push_back ("Note: the index ends with an unfinished write (most likely a save interrupted by a crash or power cut). The app's start-up drops it; the next indexing pass checks the sources again. The index is a rebuildable cache - your tags, favourites, ratings and collections are kept in the user data, which is checked separately.");
+        return s;
+    }
     if (! r.ok) { s.set ("state", str ("unreadable")); s.set ("detail", str (r.message)); ok = false; return s; }
+    if (walInfo.find ("interrupted") != std::string::npos)
+        advice.push_back ("Note: a save of " + name + " was interrupted; it was never completed and is ignored (every completed save is intact).");
     std::vector<store::Row> rows;
     db.query ("PRAGMA quick_check", {}, rows);
     const std::string qc = ! rows.empty() && std::holds_alternative<std::string> (rows[0][0]) ? std::get<std::string> (rows[0][0]) : "unknown";
@@ -137,6 +147,15 @@ mj::Value store (fs::RootRegistry& reg, const fsys::path& dir, const std::string
             s.set ("invalid_publications", ia);
         }
         s.set ("reattach_offers", mj::Value::integer (db.scalarInt ("SELECT count(*) FROM reattach_offers").value_or (-1)));
+        {   // N20 bounded saves (design v2 4.5): index changes being applied when the app stopped resume at the next start
+            std::vector<store::Row> pr;
+            db.query ("SELECT value FROM settings WHERE key = 'index_events_progress'", {}, pr);
+            if (! pr.empty() && std::holds_alternative<std::string> (pr[0][0]))
+            {
+                s.set ("index_changes_in_progress", str (std::get<std::string> (pr[0][0])));
+                advice.push_back ("Note: applying index changes (moves, replacements) was interrupted; it resumes automatically at the next start. Re-attach offers of that indexing pass are on hold until then.");
+            }
+        }
     }
     else s.set ("indexed_files", mj::Value::integer (db.scalarInt ("SELECT count(*) FROM files WHERE state = 'present'").value_or (-1)));
     s.set ("state", str (qc == "ok" ? "ok" : "integrity_problem"));

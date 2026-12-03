@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <optional>
 #include <functional>
+#include <mutex>
 #include <memory>
 #include <string>
 #include <variant>
@@ -48,9 +49,9 @@ public:
     // no complete commit (an interrupted, never acknowledged transaction) is ignored, exactly as SQLite ignores it.
     struct Fingerprint
     {
-        bool mainPresent = false, walPresent = false;
-        std::uint64_t mainVol = 0, mainIdx = 0, mainSize = 0, walVol = 0, walIdx = 0, walSize = 0;
-        std::int64_t mainMtime = 0, walMtime = 0;
+        bool mainPresent = false, walPresent = false, intentPresent = false;
+        std::uint64_t mainVol = 0, mainIdx = 0, mainSize = 0, walVol = 0, walIdx = 0, walSize = 0, intentVol = 0, intentIdx = 0, intentSize = 0;
+        std::int64_t mainMtime = 0, walMtime = 0, intentMtime = 0;
         bool operator== (const Fingerprint& o) const;
         std::string text() const;
     };
@@ -83,6 +84,24 @@ public:
     // RAII transaction (N09 SLD-G1a-004): owns ONLY a transaction it actually started. If a transaction is already
     // open on the connection, or BEGIN fails, the Tx is inactive: commit() fails and the destructor does nothing, so an
     // outer transaction is never committed or rolled back by an inner scope. Not copyable or movable.
+    // N20 bounded saves (design 4.3): EXPLICIT OWNERSHIP of a connection shared by threads (the user-data store has one
+    // connection, EXCLUSIVE; the index connection is shared by the UI and the scan thread). Every call takes `own_`;
+    // a Tx holds it from BEGIN to COMMIT/ROLLBACK, so no other thread's statement ever runs inside - or reads the
+    // uncommitted state of - another thread's transaction. Recursive: a thread's own calls inside its Tx proceed.
+    std::recursive_mutex& ownership() const { return own_; }
+    // N20 bounded saves (design v2 4.1): the LIVE user-data store's commit-intent record. Before SQLite writes the first
+    // frame of any commit, a synced 64-byte record beside the store names where that commit starts (the tracked end of
+    // the last commit + the WAL header's salts); the record is cleared (synced) once the commit is in the WAL. The
+    // bootstrap snapshot then accepts bytes after the last verified commit ONLY when such a record names exactly that
+    // place: a commit that was interrupted (SQLite discards it). The WAL never has a tail when a commit starts: it is
+    // truncated (and synced) when the live store opens - before any write - and after any commit that failed once its
+    // record was written. Call once, right after open(), before migrations or any other write.
+    DbResult enableCommitIntent();
+    bool commitIntentEnabled() const;
+    // the parsed record (shared with the bootstrap snapshot and the tests)
+    struct IntentRecord { bool valid = false, headerPresent = false; std::uint64_t walEnd = 0; std::uint32_t salt1 = 0, salt2 = 0; std::uint64_t seq = 0; };
+    static bool parseIntent (const std::uint8_t* bytes, size_t n, IntentRecord& out);
+    static void encodeIntent (const IntentRecord& r, std::uint8_t out[64]);
     class Tx
     {
     public:
@@ -95,7 +114,20 @@ public:
         DbResult commit();
         DbResult rollback();
     private:
-        Db& db_; bool active_ = false; DbResult begin_;
+        Db& db_; std::unique_lock<std::recursive_mutex> hold_; bool active_ = false; DbResult begin_;
+    };
+    // a READ transaction (BEGIN DEFERRED ... COMMIT) that holds the ownership lock for its whole life (one consistent
+    // snapshot; no other thread's statement in between)
+    class ReadTx
+    {
+    public:
+        explicit ReadTx (Db& d);
+        ~ReadTx();
+        ReadTx (const ReadTx&) = delete;
+        ReadTx& operator= (const ReadTx&) = delete;
+        const DbResult& beginResult() const { return begin_; }
+    private:
+        Db& db_; std::unique_lock<std::recursive_mutex> hold_; bool active_ = false; DbResult begin_;
     };
     bool inTransaction() const;
 
@@ -103,6 +135,14 @@ public:
     sqlite3* raw() const { return db_; }
 
 private:
+    struct Intent;
+    friend struct IntentHooks;
+    std::shared_ptr<Intent> intent_;           // shared_ptr: deleter bound where Intent is complete
+    void afterCall (bool ok);
+    bool armIfWriting (sqlite3_stmt* st);
+    std::string intentRefusal() const;
+    void afterCheckpoint();                  // N20 v2: records the outcome of a commit whose intent was written
+    mutable std::recursive_mutex own_;
     sqlite3* db_ = nullptr;
     std::string path_;
     std::unique_ptr<fs::DirLock> lock_;
