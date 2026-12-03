@@ -153,6 +153,18 @@ Diagnosis diagnose (const std::string& dataDir, int verifyBackups)
                                 "nothing is lost. Restore a backup only if the checks below report damage.");
         }
     }
+    // N20 R13-02: the same volume check as AppModel::open (registration skips it for a data root): on a volume the app
+    // refuses (exFAT/FAT, network, cloud folder...) the stores are still read, the verdict is never "healthy", and the
+    // lossless way out is the copy
+    bool volumeRefused = false;
+    if (a.ok && ! locationNotProvable)
+        if (auto v = fs::checkWritableVolume (dataDir); ! v.ok)
+        {
+            volumeRefused = true;
+            rep.set ("data_folder_location", str ("volume not supported (the app will not open it here): " + v.error + " " + v.detail));
+            d.advice.push_back ("The app will not open this data folder on its current drive (" + v.error + "). With the app closed, copy the whole data folder to a "
+                                "folder on an ordinary local disk and start the app with --data \"<that folder>\" - nothing is lost. Restore a backup only if the checks below report damage.");
+        }
     if (! a.ok)
     {
         rep.set ("state", str ("data_folder_not_usable")); rep.set ("detail", str (a.error + " " + a.detail));
@@ -206,11 +218,12 @@ Diagnosis diagnose (const std::string& dataDir, int verifyBackups)
     // N20 R9-07: what "verified" covers, stated
     rep.set ("restore_check_covers", str ("structure, columns, value types, per-row rules (NOT NULL, CHECK), duplicate keys and references (up to 2 million "
                                           "keys - beyond that the verdict says so and the restore checks them), and every table's checksum"));
-    d.healthy = okU && okI && ! locationNotProvable;
-    rep.set ("state", str (d.healthy ? "healthy" : ! okU ? "user_data_needs_attention" : ! okI ? "index_needs_attention" : "stores_intact_location_not_provable"));
+    d.healthy = okU && okI && ! locationNotProvable && ! volumeRefused;
+    rep.set ("state", str (d.healthy ? "healthy" : ! okU ? "user_data_needs_attention" : ! okI ? "index_needs_attention"
+                                     : locationNotProvable ? "stores_intact_location_not_provable" : "stores_intact_volume_not_supported"));
     if (d.healthy) d.advice.push_back ("Both stores are readable and consistent. Nothing needs to be done.");
     else if (okU && okI)   // only the location: the copy advice above is the whole answer
-        d.advice.push_back ("Both stores are readable and consistent - only the folder's location stops the app; the copy is all that is needed.");
+        d.advice.push_back ("Both stores are readable and consistent - only the folder's location or drive stops the app; the copy is all that is needed.");
     else
     {
         d.advice.push_back ("Nothing in this folder was changed by this check, and the app will not repair it automatically.");
@@ -330,10 +343,15 @@ RecoverResult recoverInto (const std::string& backupFile, const std::string& new
     // The import below verifies every table against the manifest and the restored content again before it commits;
     // on any failure it rolls back and only what this call created is removed.
     if (! existed) { fsys::create_directory (dst, ec); if (ec) { r.error = "create_failed"; r.detail = ec.message(); return r; } }
+    // N20 R13 (reviewer concern): the undo removes store files only if THIS call created them, and only while the path
+    // still leads to the folder the registry pinned - so a mount or swap at the target in between can never make it
+    // delete anything elsewhere (inside a source)
+    bool storeCreated = false; fs::FileIdentity pinnedId {}; bool havePinned = false;
     auto undo = [&]
     {
-        for (auto n : { "userdata.sqlite", "userdata.sqlite-wal", "userdata.sqlite-shm", "userdata.sqlite-journal" }) fsys::remove (dst / n, ec);
-        if (! existed) fsys::remove (dst, ec);                       // only if empty again (remove() refuses otherwise)
+        if (storeCreated && havePinned && fs::insideIdentity (newDataDirN, pinnedId) && ! fs::insideIdentity (s8 (dst.parent_path()), pinnedId))
+            for (auto n : { "userdata.sqlite", "userdata.sqlite-wal", "userdata.sqlite-shm", "userdata.sqlite-journal" }) fsys::remove (dst / n, ec);
+        if (! existed) fsys::remove (dst, ec);                       // only if empty (remove() refuses otherwise; never follows a link)
     };
     {
         fs::RootRegistry reg;
@@ -346,8 +364,10 @@ RecoverResult recoverInto (const std::string& backupFile, const std::string& new
             // identity); a swap between this check and the open is refused by the store's own identity validation
             const auto* pinned = reg.find ("data");
             if (! pinned || ! fs::insideIdentity (newDataDirN, pinned->identity)) { r.error = "target_changed"; r.detail = newDataDirN; undo(); return r; }
+            pinnedId = pinned->identity; havePinned = true;
         }
         store::UserData u;
+        storeCreated = true;                                         // from here the store files may exist
         if (auto o = u.open (reg, "data"); ! o.ok) { r.error = "store_create_failed"; r.detail = o.message; }
         else if (auto i = u.importJson (json); ! i.ok) { r.error = "backup_rejected"; r.detail = i.message; }
         else { r.rows = u.db().scalarInt ("SELECT count(*) FROM roots").value_or (0); u.db().checkpoint(); r.ok = true; }

@@ -90,7 +90,7 @@ Status disjointFromOfflineWritable (const std::vector<FileIdentity>& mine, const
         // N20 R12-05: by identity too, where the folder is still there (an alias - link, junction, subst, 8.3 name - of
         // an ancestor must not pass); the path text is the fallback for a folder that is absent
         if (! around) { const auto theirs = ancestorIdentities (o.path); around = std::find (theirs.begin(), theirs.end(), self) != theirs.end(); }
-        if (inside || around) return Status::fail ("not_disjoint", path + " overlaps unavailable " + std::string (toString (o.kind)) + " root " + o.path);
+        if (inside || around) return Status::fail ("not_disjoint", path + " overlaps " + std::string (toString (o.kind)) + " root " + o.path);
     }
     return Status::good();
 }
@@ -427,7 +427,6 @@ Status RootRegistry::add (const std::string& id, const std::string& path, RootKi
     // disjointness: compare by identity along the ancestor chains (catches junction/symlink/subst aliases) and by
     // final normalised path (catches different spellings of the same location)
     const auto mine = ancestorIdentities (path);
-    if (! isWritable (kind)) if (auto d = disjointFromOfflineWritable (mine, ident, path, offlineWritable_); ! d.ok) return d;
     if (isWritable (kind))
         for (const auto& o : offline_)
             if (std::find (mine.begin(), mine.end(), o.identity) != mine.end())
@@ -1456,7 +1455,6 @@ Status RootRegistry::add (const std::string& id, const std::string& path, RootKi
     struct stat st {}; ::fstat (h.fd, &st);
     const Root r { id, path, kind, identityOf (st) };
     const auto mine = ancestorIdentities (path);
-    if (! isWritable (kind)) if (auto d = disjointFromOfflineWritable (mine, r.identity, path, offlineWritable_); ! d.ok) return d;
     if (isWritable (kind))
         for (const auto& o : offline_)
             if (std::find (mine.begin(), mine.end(), o.identity) != mine.end())
@@ -2196,6 +2194,18 @@ Status RootRegistry::promoteOffline (const std::string& id, const std::string& n
     if (find (id)->identity != saved.identity) { remove (id); return Status::fail ("identity_differs", newPath); }
     offline_.erase (std::find_if (offline_.begin(), offline_.end(), [&] (const Root& r) { return r.id == id; }));
     return Status::good();
+}
+
+// N20 R13-01: checked for a NEW source only (never when saved roots are registered again at start, by revalidate or by
+// promoteOffline - an overlap found there must never stop the library). Against every unavailable export/assets root
+// and every registered one (a registered folder deleted meanwhile has no identity chain left: path text then)
+Status RootRegistry::checkNewSource (const std::string& path) const
+{
+    const auto mine = ancestorIdentities (path);
+    if (mine.empty()) return Status::good();                                 // add() reports the folder itself
+    std::vector<Root> writable = offlineWritable_;
+    for (const auto& r : roots_) if (isWritable (r.kind)) writable.push_back (r);
+    return disjointFromOfflineWritable (mine, mine.front(), path, writable);
 }
 
 void RootRegistry::addOfflineWritable (const std::string& id, const std::string& path, RootKind kind, const FileIdentity& identity)

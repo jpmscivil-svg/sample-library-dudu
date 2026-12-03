@@ -96,9 +96,12 @@ public:
     // writable root lies inside it, and callers must then fail closed.
     Status addOffline (const std::string& id, const std::string& path, RootKind kind, const FileIdentity& identity);
     const std::vector<Root>& offline() const { return offline_; }
-    // N20 R11-05/R12-01: a saved export/assets root that is unavailable at start. Not protection (nothing is refused
-    // inside it except a SOURCE, and writable roots may nest): a source added inside or around it is refused.
+    // N20 R11-05/R12-01: a saved export/assets root that is unavailable at start. Not protection (writable roots may
+    // nest): only a NEW source added inside or around it is refused (checkNewSource).
     void addOfflineWritable (const std::string& id, const std::string& path, RootKind kind, const FileIdentity& identity);
+    // N20 R13-01: a NEW source must not lie inside or around any export/assets root, unavailable ones included (by
+    // identity, and by path text for a folder that is gone). Not part of add(): saved roots are never refused for it.
+    Status checkNewSource (const std::string& path) const;
     // L0b T-ID-4: an offline saved root has come back under ANOTHER path (relabelled drive: same identity). It is
     // registered again under its own id at the new path, only if the folder there has exactly the saved identity.
     Status promoteOffline (const std::string& id, const std::string& newPath);

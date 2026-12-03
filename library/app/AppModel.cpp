@@ -135,6 +135,10 @@ bool AppModel::open (const std::string& dataDir, const std::string& exePath, std
             if (! rowOk) { error = "saved roots unreadable: a saved root record is malformed (refusing to start without its protection)"; return false; }
         }
         for (auto& r : rows) bootRoots_.push_back (rootRecord (r));
+        // N20 R13-01: protected roots (sources...) are registered FIRST, export/assets roots after them - so an overlap is
+        // always found on the writable side, which is then not used (never fatal); protection never depends on order
+        std::stable_partition (rows.begin(), rows.end(), [] (const store::Row& r)
+        { const auto& k = std::get<std::string> (r[2]); return k != "assets" && k != "export"; });
         for (auto& r : rows)
         {
             const auto id = std::get<std::string> (r[0]); const auto path = std::get<std::string> (r[1]); const auto kind = std::get<std::string> (r[2]);
@@ -159,6 +163,7 @@ bool AppModel::open (const std::string& dataDir, const std::string& exePath, std
                     continue;
                 }
                 reg_.remove (id);
+                reg_.addOfflineWritable (id, path, kindFrom (kind), saved);   // N20 R13-01: no new source around it meanwhile
                 failed_.push_back ({ id, path, kind, "replaced by another folder (not used)" });
                 continue;
             }
@@ -184,6 +189,11 @@ bool AppModel::open (const std::string& dataDir, const std::string& exePath, std
             {   // N20 R11-05: still known by identity, so no source can be added inside (or around) it meanwhile
                 if (haveSaved) reg_.addOfflineWritable (id, path, kindFrom (kind), saved);   // N20 R12-01: not as protection
                 failed_.push_back ({ id, path, kind, "unavailable: " + s.error + " (not written)" }); continue;
+            }
+            if (s.error == "not_disjoint" && ! protectedKind)
+            {   // N20 R13-01: an export/assets folder that overlaps a source is NOT used (never written) - the library starts
+                if (haveSaved) reg_.addOfflineWritable (id, path, kindFrom (kind), saved);
+                failed_.push_back ({ id, path, kind, "unavailable: overlaps a source folder (not written): " + s.detail }); continue;
             }
             error = "protection unresolved for saved " + kind + " root " + path + ": " + s.error + " " + s.detail;
             return false;                                                   // fail closed
@@ -273,7 +283,10 @@ fs::Status AppModel::addRoot (const std::string& path, fs::RootKind kind, const 
 {
     const std::string id = prefix + "-" + std::to_string (std::time (nullptr)) + "-" + std::to_string (reg_.roots().size() + reg_.offline().size());
     if (idOut) *idOut = id;
+    if (kind == fs::RootKind::Source) if (auto c = reg_.checkNewSource (path); ! c.ok) return c;   // N20 R13-01
     if (auto s = reg_.add (id, path, kind); ! s.ok) return s;
+    // N20 R13-04: everything the post-commit check verifies is checked BEFORE the row is written, so "not saved" is true
+    if (auto v = reg_.revalidate(); ! v.ok) { reg_.remove (id); return fs::Status::fail ("root_not_saved", "a registered folder is unavailable (" + v.error + " " + v.detail + "); nothing was saved"); }
     const auto& ident = reg_.find (id)->identity;
     store::Db::Tx tx (ud_.db());
     auto r = tx.active() ? ud_.db().run ("INSERT INTO roots (id, path, kind, added_at, fs_volume, fs_id_hi, fs_id_lo) VALUES (?,?,?,?,?,?,?)",
@@ -285,8 +298,18 @@ fs::Status AppModel::addRoot (const std::string& path, fs::RootKind kind, const 
     // the row is committed (synchronous=FULL) and the bootstrap recovers committed WAL transactions, so the root is
     // durable whatever the checkpoint does; its real outcome is recorded, not assumed
     if (r.ok) lastCheckpoint_ = ud_.db().checkpoint();
+    const bool committed = r.ok;
     if (r.ok) r = ud_.db().verifyFiles();
-    if (! r.ok) { reg_.remove (id); return fs::Status::fail ("root_not_saved", r.message); }
+    if (! r.ok)
+    {   // N20 R13-04: a committed row is not reported as "not saved": it is removed again, or reported as saved
+        reg_.remove (id);
+        if (committed)
+        {
+            auto d = ud_.db().run ("DELETE FROM roots WHERE id = ?", { id });
+            if (! d.ok) return fs::Status::fail ("root_saved_unverified", "the folder is saved and is used from the next start; the check after saving failed: " + r.message);
+        }
+        return fs::Status::fail ("root_not_saved", r.message);
+    }
     if (const auto* root = reg_.find (id); root && ! root->volumeGuid.empty())                 // N20 R1-08
         ud_.db().run ("UPDATE roots SET volume_guid = ? WHERE id = ?", { root->volumeGuid, id });
     return fs::Status::good();
