@@ -218,7 +218,10 @@ struct InstallN20bChild { InstallN20bChild() { prevN20bChild = sldt::childEntry;
 
 int runChild (const std::string& args, const fsys::path& log)
 {
-    const std::string cmd = "\"" + sldt::selfExe + "\" --child " + args + " 2> " + q (log);
+    std::string cmd = "\"" + sldt::selfExe + "\" --child " + args + " 2> " + q (log);
+#ifdef _WIN32
+    cmd = "\"" + cmd + "\"";            // cmd.exe /c strips one outer pair of quotes from a line that has several
+#endif
     const int rc = std::system (cmd.c_str());
 #ifdef _WIN32
     return rc;
@@ -324,7 +327,7 @@ TEST (N20B, KillAtEveryWalWriteAndBoundaryOfABoundedApplyRecoversExactly)
             const auto d = S.copyTo ("Run");
             const int rc = runChild (applyArgs (d, S.base / "Src", batch, k, tb, "", 0, 0), log);
             if (rc == 0) { finished = true; writes = k - 1; break; }
-            if (rc != 9) { ++failures; if (firstFailure.empty()) firstFailure = "child rc " + std::to_string (rc) + " at k=" + std::to_string (k) + " " + childLine (log, "N20B"); continue; }
+            if (rc != 9) { ++failures; if (firstFailure.empty()) firstFailure = "child rc " + std::to_string (rc) + " at k=" + std::to_string (k) + " " + childLine (log, "N20B"); finished = true; break; }
             ++kills; torn += tb >= 0;
             verify (d, "kill at wal write " + std::to_string (k) + (tb >= 0 ? " (torn)" : ""), k % 25 == 1 && tb < 0);
         }
@@ -379,7 +382,7 @@ TEST (N20B, KillWhileTheWalRestartsIsAcceptedAndOnlyWithItsRecord)
             fsys::remove_all (base / "Run", ec); fsys::copy (base / "Pristine", base / "Run", fsys::copy_options::recursive, ec);
             const int rc = runChild ("n20b-restart " + q (base / "Run") + " " + std::to_string (k) + " " + std::to_string (tb), log);
             if (rc == 0) { done = true; last = k - 1; break; }
-            if (rc != 9) { if (firstFailure.empty()) firstFailure = "child rc " + std::to_string (rc); continue; }
+            if (rc != 9) { if (firstFailure.empty()) firstFailure = "child rc " + std::to_string (rc); done = true; break; }
             ++kills;
             std::string wi, err; const auto dump = dumpUserData (base / "Run", &wi, &err);
             if (err.empty())
@@ -444,7 +447,7 @@ TEST (N20B, DiskFullDuringTheApplyStopsCleanlyAndCompletesLater)
         if (line.find ("full_result=ok") != std::string::npos && rc == 0) break;   // k beyond the apply's writes
         ++runs; stopped += line.find ("full_result=ok") == std::string::npos;
         std::string err; const auto dump = dumpUserData (d, nullptr, &err);
-        if (rc != 0 || ! err.empty() || dump != ref) { ++bad; if (first.empty()) first = "k=" + std::to_string (k) + " rc=" + std::to_string (rc) + " " + line + err; }
+        if (rc != 0 || ! err.empty() || dump != ref) { ++bad; if (first.empty()) first = "k=" + std::to_string (k) + " rc=" + std::to_string (rc) + " " + line + err; if (rc != 0 && line.empty()) break; }
     }
     sldt::note ("disk_full_runs", std::to_string (runs) + ", stopped with an error " + std::to_string (stopped) + ", wrong " + std::to_string (bad) + (first.empty() ? std::string() : " first: " + first));
     CHECK (runs > 5 && stopped == runs);

@@ -34,7 +34,7 @@ ApplyRunner::Status ApplyRunner::status() const
     Status s;
     std::lock_guard<std::mutex> g (mu_);
     s.running = running_.load(); s.pending = requested_; s.done = done_.load(); s.total = total_.load();
-    s.runs = runs_; s.error = error_; s.last = last_;
+    s.runs = runs_; s.error = error_; s.last = last_; s.phase = phase_.load(); s.paused = ! s.running && last_.cancelled;
     return s;
 }
 
@@ -58,6 +58,7 @@ void ApplyRunner::loop()
             auto userCancel = control.cancelled;
             ctl.cancelled = [this, userCancel] { return cancel_.load() || (userCancel && userCancel()); };
             ctl.progress = [this] (std::int64_t d, std::int64_t t) { done_.store (d); total_.store (t); notify(); };
+            ctl.phase = [this] (char p) { phase_.store (p); };
             if (auto r = applyIndexEvents (ud_, idx->db(), rep, ctl); ! r.ok) err = r.message;
         }
         {

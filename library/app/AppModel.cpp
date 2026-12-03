@@ -458,18 +458,18 @@ void AppModel::requestApply() { if (applier_) applier_->request(); }
 void AppModel::cancelApply() { if (applier_) applier_->cancel(); }
 void AppModel::setApplyListener (std::function<void()> f) { applyListener_ = std::move (f); if (applier_) applier_->setOnChange (applyListener_); }
 scan::ApplyRunner::Status AppModel::applyStatus() const { return applier_ ? applier_->status() : scan::ApplyRunner::Status {}; }
-std::string AppModel::applyStatusText()
-{
+std::string AppModel::applyStatusText() const
+{   // N20 R22-07: from the runner's own state only (atomics) - never waits for a batch holding the user data
     if (! applier_) return {};
     const auto s = applier_->status();
+    const std::string phase = s.phase == 'R' ? " (replaced files)" : s.phase == 'A' ? " (ambiguous moves)" : s.phase == 'M' ? " (moves)" : "";
     if (s.running)
-    {   // N20 R21-03: with the phase of the scan's events being applied (from the durable cursor)
-        scan::ApplyProgress p; std::string phase;
-        if (scan::applyProgress (ud_, p).ok && p.inProgress)
-            phase = p.phase == "R" ? " (replaced files)" : p.phase == "A" ? " (ambiguous moves)" : p.phase == "M" ? " (moves)" : "";
-        return "Applying index changes" + phase + ": " + std::to_string (s.done) + " of " + std::to_string (s.total) + "; resumes automatically if interrupted (Cancel pauses it)";
-    }
+        return "Applying index changes" + phase + ": " + std::to_string (s.done) + " of " + std::to_string (s.total) + "; resumes automatically if interrupted (Pause stops it after the current batch)";
     if (! s.error.empty()) return "index changes not applied yet (retried after the next indexing): " + s.error;
+    // N20 R22-01: a paused apply is never shown as finished
+    if (s.paused)
+        return "Index changes PAUSED: " + std::to_string (s.done) + " of " + std::to_string (s.total) + " applied" + phase
+             + ". Not finished - they resume when you index again or restart the app; re-attach offers of that pass are on hold until then.";
     return {};
 }
 

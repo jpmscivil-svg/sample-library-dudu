@@ -96,6 +96,10 @@ public:
         worker.setText (juce::String (model.workerStatus()) + (audioNote.isEmpty() ? juce::String() : "  |  " + audioNote), juce::dontSendNotification);
         refresh();
         requery();
+        // N20 R22-06: what the owner must know after the start (e.g. a READ ONLY session on a full disk) is shown, and
+        // stays in front of every later result line
+        startNote = juce::String (model.startNote());
+        if (startNote.isNotEmpty()) status.setText (startNote, juce::dontSendNotification);
         setSize (1100, 720);
         startTimerHz (10);
     }
@@ -251,13 +255,18 @@ private:
         {   // N20 bounded saves: index changes in progress (or not applied), then the result of the run once
             const auto as = model.applyStatus();
             cancel.setEnabled (as.running);                     // N20 R21-03: Cancel pauses the background apply
+            cancel.setButtonText (as.running ? "Pause applying" : "Cancel indexing");   // N20 R22 nit
             if (as.running) { status.setText (juce::String (model.applyStatusText()), juce::dontSendNotification); return; }
             if (as.runs != shownApplyRuns)
             {
                 shownApplyRuns = as.runs;
                 const auto& f = as.last;
-                status.setText (scanSummary + (f.moved + f.offers > 0 ? "  | moves followed: " + juce::String (f.moved) + ", re-attach offers: " + juce::String (f.offers) : juce::String())
-                                + (f.error.empty() ? juce::String() : "  | NOT APPLIED (retried after the next indexing): " + juce::String (f.error)), juce::dontSendNotification);   // N20 R20-01
+                const juce::String lead = startNote.isNotEmpty() ? startNote + "  | " : juce::String();
+                if (f.cancelled)                                // N20 R22-01: a paused (cancelled) run is never reported as done
+                    status.setText (lead + scanSummary + "  | " + juce::String (model.applyStatusText()), juce::dontSendNotification);
+                else
+                    status.setText (lead + scanSummary + (f.moved + f.offers > 0 ? "  | moves followed: " + juce::String (f.moved) + ", re-attach offers: " + juce::String (f.offers) : juce::String())
+                                    + (f.error.empty() ? juce::String() : "  | NOT APPLIED (retried after the next indexing): " + juce::String (f.error)), juce::dontSendNotification);   // N20 R20-01
                 if (f.moved + f.offers > 0) requery();
                 return;
             }
@@ -295,7 +304,7 @@ private:
     std::map<int, std::vector<app::AppModel::DiscoverRow>> pages;
     std::unique_ptr<juce::FileChooser> chooser;
     std::thread scanThread;
-    juce::String scanSummary;
+    juce::String scanSummary, startNote;
     int shownApplyRuns = 0;
     std::mutex progressMu; juce::String progressText;
 };

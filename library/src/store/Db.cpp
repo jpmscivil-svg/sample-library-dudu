@@ -384,16 +384,13 @@ DbResult Db::openSnapshot (const fs::RootRegistry& reg, const std::string& rootI
             {   // N20 R21-04: does any frame of THIS generation after the verified prefix claim to end a commit? Then a
                 // committed transaction may be lost (damage); otherwise the tail holds uncommitted frames only (an
                 // interrupted write). Reported in the message for diagnose; the refusal is the same.
-                bool claimsCommit = false;
-                std::uint8_t fh[24];
-                for (std::uint64_t at = lastCommitEnd; at + 24 <= before.walSize && ! claimsCommit; at += frameSize)
-                {
-                    if (! wal.readAt (at, fh, 24)) { claimsCommit = true; break; }
-                    if (be32 (fh + 8) == salt1 && be32 (fh + 12) == salt2 && be32 (fh + 4) != 0) claimsCommit = true;
-                }
+                // N20 R22-02: "uncommitted frames only" = every complete frame after the last commit VERIFIES (salts and
+                // checksum chain: spilled or not-yet-committed frames) and at most a partial frame follows (the write
+                // the kill cut short). Anything else - a complete frame that does not verify - may be a damaged commit.
+                const bool claimsCommit = before.walSize - off >= frameSize;
                 return refuse (SQLITE_CORRUPT, "wal_unverifiable: " + std::to_string (before.walSize - lastCommitEnd)
                                                + " bytes after the last verified commit cannot be proven obsolete (saved roots may be incomplete)"
-                                               + (claimsCommit ? std::string (" [a later frame claims a commit: committed data may be lost]") : std::string (" [uncommitted frames only]")));
+                                               + (claimsCommit ? std::string (" [tail: a complete frame does not verify - committed data may be lost]") : std::string (" [tail: uncommitted frames only]")));
             }
             info = "wal: " + std::to_string (frames) + " verified frames, " + std::to_string (commits) + " commits applied, "
                  + (interrupted ? "then an interrupted commit (" + std::to_string (before.walSize - lastCommitEnd) + " bytes) that is ignored (commit-intent record)"
@@ -540,6 +537,7 @@ DbResult Db::exec (const std::string& sql)
     }
     // with a commit-intent record: statement by statement, so each one that may write is armed first (armIfWriting)
     DbResult r;
+    const bool openedHere = sqlite3_get_autocommit (db_) != 0;
     const char* at = sql.c_str();
     while (at && *at)
     {
@@ -548,7 +546,12 @@ DbResult Db::exec (const std::string& sql)
         if (rc != SQLITE_OK) { r = { false, rc, sqlite3_errmsg (db_) }; break; }
         at = tail;
         if (! st) continue;                                                   // whitespace or a comment
-        if (! armIfWriting (st)) { sqlite3_finalize (st); r = { false, SQLITE_IOERR, intentRefusal() }; break; }
+        if (! armIfWriting (st))
+        {   // refused: a transaction this call began is rolled back (never left open behind the caller) - R22-03
+            sqlite3_finalize (st); r = { false, SQLITE_IOERR, intentRefusal() };
+            if (openedHere && sqlite3_get_autocommit (db_) == 0) sqlite3_exec (db_, "ROLLBACK", nullptr, nullptr, nullptr);
+            break;
+        }
         while ((rc = sqlite3_step (st)) == SQLITE_ROW) {}
         if (rc != SQLITE_DONE) { r = { false, rc, sqlite3_errmsg (db_) }; sqlite3_finalize (st); afterCall (false); break; }
         sqlite3_finalize (st);
@@ -725,6 +728,7 @@ struct Db::Intent
     bool inFlight = false, walHookSeen = false, needTruncate = false;
     int lastCkptRc = SQLITE_OK;
     std::string disabled;                                                     // non-empty: writes refused (why)
+    void disable (const std::string& why) { if (disabled.empty()) disabled = why; }   // the first reason stands (R22-05)
 
     bool writeRecord (const IntentRecord& r)
     {
@@ -793,8 +797,8 @@ struct Db::Intent
     void resync()
     {
         std::uint64_t size = 0; bool header = false; std::uint32_t a = 0, b = 0;
-        if (! readWal (size, header, a, b)) { disabled = "wal_unreadable_after_checkpoint"; return; }
-        if (size < lastFileSize && ! syncWal()) { disabled = "wal_sync_failed_after_truncation"; return; }
+        if (! readWal (size, header, a, b)) { disable ("wal_unreadable_after_checkpoint"); return; }
+        if (size < lastFileSize && ! syncWal()) { disable ("wal_sync_failed_after_truncation"); return; }
         lastFileSize = size;
         if (size == 0) { walEnd = 0; headerPresent = false; salt1 = salt2 = 0; }
         else if (size != walEnd) needTruncate = true;
@@ -811,17 +815,17 @@ struct IntentHooks
         I.walHookSeen = true; I.inFlight = false;
         I.walEnd = nFrame > 0 ? 32 + (std::uint64_t) nFrame * I.frameSize : 0;
         std::uint64_t size = 0; bool header = false; std::uint32_t a = 0, b = 0;
-        if (! I.readWal (size, header, a, b)) I.disabled = "wal_unreadable_after_commit";
+        if (! I.readWal (size, header, a, b)) I.disable ("wal_unreadable_after_commit");
         else
         {
             I.headerPresent = header; I.salt1 = a; I.salt2 = b;
             // a truncation SQLite made after this commit (journal_size_limit after a restart) is synced now (review v2 #3)
-            if (size < I.lastFileSize && ! I.syncWal()) I.disabled = "wal_sync_failed_after_truncation";
+            if (size < I.lastFileSize && ! I.syncWal()) I.disable ("wal_sync_failed_after_truncation");
             I.lastFileSize = size;
             if (size != I.walEnd) I.needTruncate = true;                         // a tail SQLite left (v2 re-check #2)
         }
         Db::IntentRecord cleared;
-        if (! I.writeRecord (cleared)) I.disabled = "commit_intent_clear_failed (disk full or I/O error)";
+        if (! I.writeRecord (cleared)) I.disable ("commit_intent_clear_failed (disk full or I/O error)");
         if (nFrame >= I.autockpt) { int l = 0, c = 0; sqlite3_wal_checkpoint_v2 (db, name, SQLITE_CHECKPOINT_PASSIVE, &l, &c); }
         return SQLITE_OK;
     }
@@ -850,7 +854,7 @@ DbResult Db::enableCommitIntent()
         if (I->lastCkptRc == SQLITE_BUSY || I->lastCkptRc == SQLITE_LOCKED) return { false, SQLITE_BUSY, "store_in_use" };
         // N20 R21-05: disk full or an I/O error - the library still opens (everything committed is readable, SQLite's
         // own recovery serves it), but nothing is written in this session: no write is ever armed, so no tail can arise
-        I->disabled = "the user data could not be prepared for writing (disk full or I/O error) - read only for this session";
+        I->disable ("the user data could not be prepared for writing (disk full or I/O error) - read only for this session");
     }
     // the record file: created if absent (an existing record is never zeroed here), opened once, kept for the session
     const std::string ip = path_ + "-intent";
@@ -859,12 +863,14 @@ DbResult Db::enableCommitIntent()
         const int n = MultiByteToWideChar (CP_UTF8, 0, ip.c_str(), -1, nullptr, 0);
         std::wstring w ((size_t) n, L'\0'); MultiByteToWideChar (CP_UTF8, 0, ip.c_str(), -1, w.data(), n);
         I->h = CreateFileW (w.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-        if (I->h == INVALID_HANDLE_VALUE) return { false, SQLITE_CANTOPEN, "commit_intent_open_failed" };
+        if (I->h == INVALID_HANDLE_VALUE)   // held by another instance's session (one writer): "in use", as SQLite says it
+            return GetLastError() == ERROR_SHARING_VIOLATION ? DbResult { false, SQLITE_BUSY, "database is locked (in use by another instance)" }
+                                                             : DbResult { false, SQLITE_CANTOPEN, "commit_intent_open_failed" };
         BY_HANDLE_FILE_INFORMATION bi {};
         if (! GetFileInformationByHandle (I->h, &bi) || (bi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) || bi.nNumberOfLinks != 1)
             return { false, SQLITE_CANTOPEN, "commit_intent_not_a_plain_file" };
         const std::uint64_t size = (std::uint64_t) bi.nFileSizeHigh << 32 | bi.nFileSizeLow;
-        if (size < 64 && I->disabled.empty() && ! I->writeRecord (IntentRecord {})) I->disabled = "commit_intent_create_failed (disk full or I/O error) - read only for this session";
+        if (size < 64 && I->disabled.empty() && ! I->writeRecord (IntentRecord {})) I->disable ("commit_intent_create_failed (disk full or I/O error) - read only for this session");
     }
 #else
     I->fd = ::open (ip.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
@@ -874,7 +880,7 @@ DbResult Db::enableCommitIntent()
         if (::fstat (I->fd, &st) != 0 || ! S_ISREG (st.st_mode) || st.st_nlink != 1) return { false, SQLITE_CANTOPEN, "commit_intent_not_a_plain_file" };
         if (st.st_size < 64)
         {
-            if (I->disabled.empty() && ! I->writeRecord (IntentRecord {})) I->disabled = "commit_intent_create_failed (disk full or I/O error) - read only for this session";
+            if (I->disabled.empty() && ! I->writeRecord (IntentRecord {})) I->disable ("commit_intent_create_failed (disk full or I/O error) - read only for this session");
             const auto slash = ip.find_last_of ('/');
             const int dfd = ::open (slash == std::string::npos ? "." : ip.substr (0, slash).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
             if (dfd >= 0) { ::fsync (dfd); ::close (dfd); }
@@ -901,12 +907,14 @@ bool Db::armIfWriting (sqlite3_stmt* st)
     if (! I.disabled.empty())
     {   // writes stopped (reported). Statements that cannot put a frame in the WAL by themselves still run: transaction
         // control (a COMMIT has nothing to write when every write inside was refused) and connection-setting pragmas
-        std::string w; for (const char* c = sqlite3_sql (st); c && *c; ++c) { if (std::isspace ((unsigned char) *c)) { if (w.empty()) continue; break; } w += (char) std::toupper ((unsigned char) *c); if (w.size() > 40) break; }
+        if (sqlite3_stmt_readonly (st)) return true;                          // a read (e.g. a backup inside BEGIN IMMEDIATE) - R22-04
+        std::string w; for (const char* c = sqlite3_sql (st); c && *c; ++c) { if (! std::isalpha ((unsigned char) *c)) { if (w.empty()) continue; break; } w += (char) std::toupper ((unsigned char) *c); if (w.size() > 40) break; }
         static const char* const ok[] = { "BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE" };
         for (auto* k : ok) if (w == k) return true;
         if (w == "PRAGMA")
         {
-            std::string rest; for (const char* c = sqlite3_sql (st) + 6; c && *c; ++c) if (! std::isspace ((unsigned char) *c)) rest += (char) std::tolower ((unsigned char) *c);
+            std::string rest; const char* c0 = sqlite3_sql (st); while (*c0 && ! std::isalpha ((unsigned char) *c0)) ++c0;
+            for (const char* c = c0 + 6; *c; ++c) if (! std::isspace ((unsigned char) *c)) rest += (char) std::tolower ((unsigned char) *c);
             for (const char* k : { "locking_mode=", "cache_spill=", "foreign_keys=", "defer_foreign_keys=", "query_only=", "temp_store=" })
                 if (rest.rfind (k, 0) == 0) return true;
         }
@@ -914,10 +922,10 @@ bool Db::armIfWriting (sqlite3_stmt* st)
     }
     if (I.needTruncate)
     {   // a tail after the tracked end (a failed commit): dropped before anything else is written
-        if (sqlite3_get_autocommit (db_) == 0 || ! I.truncateNow (db_)) { I.disabled = "wal_truncate_failed (disk full or I/O error)"; return false; }
+        if (sqlite3_get_autocommit (db_) == 0 || ! I.truncateNow (db_)) { I.disable ("wal_truncate_failed (disk full or I/O error)"); return false; }
         I.needTruncate = false;
     }
-    if (! I.writeRecord (I.current())) { I.disabled = "commit_intent_write_failed (disk full or I/O error)"; return false; }
+    if (! I.writeRecord (I.current())) { I.disable ("commit_intent_write_failed (disk full or I/O error)"); return false; }
     I.inFlight = true; I.walHookSeen = false;
     return true;
 }
@@ -947,15 +955,15 @@ void Db::afterCall (bool ok)
         I.inFlight = false;
         std::uint64_t size = 0; bool header = false; std::uint32_t a = 0, b = 0;
         if (I.readWal (size, header, a, b) && size == I.walEnd && (! header || ! I.headerPresent || (a == I.salt1 && b == I.salt2)))
-        { if (! I.writeRecord (IntentRecord {})) I.disabled = "commit_intent_clear_failed (disk full or I/O error)"; }
+        { if (! I.writeRecord (IntentRecord {})) I.disable ("commit_intent_clear_failed (disk full or I/O error)"); }
         else I.needTruncate = true;
     }
-    if (I.needTruncate && sqlite3_get_autocommit (db_) != 0)
+    if (I.needTruncate && I.disabled.empty() && sqlite3_get_autocommit (db_) != 0)
     {   // (ii) a failed commit (or a tail SQLite left): drop it now, before anything else is written
-        if (I.truncateNow (db_)) { I.needTruncate = false; if (! I.writeRecord (IntentRecord {})) I.disabled = "commit_intent_clear_failed (disk full or I/O error)"; }
-        else I.disabled = "wal_truncate_failed (disk full or I/O error)";
+        if (I.truncateNow (db_)) { I.needTruncate = false; if (! I.writeRecord (IntentRecord {})) I.disable ("commit_intent_clear_failed (disk full or I/O error)"); }
+        else I.disable ("wal_truncate_failed (disk full or I/O error)");
     }
     // the wal hook must still be ours (v2 re-check #4: another wal hook, or PRAGMA wal_autocheckpoint, would replace it)
-    if (sqlite3_wal_hook (db_, &IntentHooks::onWal, this) != this) I.disabled = "commit_intent_hook_replaced";
+    if (sqlite3_wal_hook (db_, &IntentHooks::onWal, this) != this) I.disable ("commit_intent_hook_replaced");
 }
 } // namespace sld::store

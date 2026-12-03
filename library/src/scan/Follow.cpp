@@ -514,6 +514,7 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Db& ix, FollowRepo
         hit ("before_commit");
         if (auto r = tx.commit(); ! r.ok) return r;
         hit ("after_commit");
+        if (ctl.phase) { std::vector<std::string> cp; ctl.phase (! bp.cursor.empty() && parseInts (bp.cursor, cp, 5) && cp[3].size() == 1 ? cp[3][0] : (char) 0); }
         out.moved += part.moved; out.replaced += part.replaced; out.offers += part.offers; out.conflicts += part.conflicts;
         out.applied += bp.events; ++out.batches;
         if (out.applied > total) total = out.applied;

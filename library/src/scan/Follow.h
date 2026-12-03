@@ -34,9 +34,11 @@ struct ApplyControl
 {
     std::function<bool()> cancelled;                                   // checked between batches
     std::function<void (std::int64_t done, std::int64_t total)> progress;  // after each committed batch
-    int targetMs = 50;                                                 // work per batch (the commit itself excluded)
+    int targetMs = 25;                                                 // work per batch (the commit itself excluded; N20: 25 ms keeps a UI
+                                                                       // edit's wait (work + commit) under ~100 ms at p95 on a loaded 2-core machine)
     int fixedBatch = 0;                                                // tests: a fixed batch size (events / moves)
     std::function<void (const char* point)> at;                        // tests: named points (kill / fault injection)
+    std::function<void (char phase)> phase;                            // after each batch: 'R'/'A'/'M' of the unit in progress, 0 = none
 };
 store::DbResult applyIndexEvents (store::UserData& ud, store::Db& index, FollowReport& out, const ApplyControl& ctl);
 // the synchronous form (tests, CLI, start-up): all batches until nothing is pending

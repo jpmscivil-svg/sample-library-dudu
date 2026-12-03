@@ -36,6 +36,8 @@ public:
         bool running = false, pending = false;
         std::int64_t done = 0, total = 0;
         int runs = 0;
+        char phase = 0;             // 'R' replaced files, 'A' ambiguous moves, 'M' moves (of the scan being applied)
+        bool paused = false;        // the last run was cancelled between batches; the rest is pending (resumes on request)
         std::string error;          // of the last run ("" = none)
         FollowReport last;          // totals of the last finished run
     };
@@ -52,6 +54,7 @@ private:
     bool requested_ = false, stopping_ = false;
     std::atomic<bool> cancel_ { false }, running_ { false };
     std::atomic<std::int64_t> done_ { 0 }, total_ { 0 };
+    std::atomic<char> phase_ { 0 };
     int runs_ = 0;
     std::string error_;
     FollowReport last_;
