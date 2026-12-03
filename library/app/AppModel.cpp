@@ -1,4 +1,5 @@
 #include "AppModel.h"
+#include "SavedRoots.h"
 #include "sd/Sha256.h"
 #include <algorithm>
 #include "util/Platform.h"
@@ -135,69 +136,7 @@ bool AppModel::open (const std::string& dataDir, const std::string& exePath, std
             if (! rowOk) { error = "saved roots unreadable: a saved root record is malformed (refusing to start without its protection)"; return false; }
         }
         for (auto& r : rows) bootRoots_.push_back (rootRecord (r));
-        // N20 R13-01: protected roots (sources...) are registered FIRST, export/assets roots after them - so an overlap is
-        // always found on the writable side, which is then not used (never fatal); protection never depends on order
-        std::stable_partition (rows.begin(), rows.end(), [] (const store::Row& r)
-        { const auto& k = std::get<std::string> (r[2]); return k != "assets" && k != "export"; });
-        for (auto& r : rows)
-        {
-            const auto id = std::get<std::string> (r[0]); const auto path = std::get<std::string> (r[1]); const auto kind = std::get<std::string> (r[2]);
-            // N17: anything that is not explicitly a writable kind is protected (an unknown kind string never loses protection)
-            const bool protectedKind = kind != "assets" && kind != "export";
-            fs::FileIdentity saved; const bool haveSaved = std::holds_alternative<std::int64_t> (r[3]);
-            if (haveSaved) { saved.volume = (std::uint64_t) std::get<std::int64_t> (r[3]); saved.idHigh = (std::uint64_t) std::get<std::int64_t> (r[4]); saved.idLow = (std::uint64_t) std::get<std::int64_t> (r[5]); }
-            auto s = reg_.add (id, path, kindFrom (kind));
-            if (s.ok && haveSaved && reg_.find (id)->identity != saved)
-            {   // a different folder now sits at the saved path
-                if (protectedKind)
-                {   // conservative: protect BOTH the new folder at the path and the old identity (it may reappear). N20
-                    // R2-04: the new folder is NOT the saved source - it is protected offline, never scanned or listed
-                    // under the old id (the owner adds it again if it is a library to index)
-                    const auto now = reg_.find (id)->identity;
-                    reg_.remove (id);
-                    if (auto o = reg_.addOffline (id + "-at-path", path, kindFrom (kind), now); ! o.ok)
-                    { error = "protection unresolved for saved " + kind + " root " + path + ": " + o.error + " " + o.detail; return false; }
-                    if (auto o = reg_.addOffline (id + "-previous", path, kindFrom (kind), saved); ! o.ok)
-                    { error = "protection unresolved for saved " + kind + " root " + path + ": " + o.error + " " + o.detail; return false; }
-                    failed_.push_back ({ id, path, kind, "replaced by another folder (both protected; not indexed)" });
-                    continue;
-                }
-                reg_.remove (id);
-                reg_.addOfflineWritable (id, path, kindFrom (kind), saved);   // N20 R13-01: no new source around it meanwhile
-                failed_.push_back ({ id, path, kind, "replaced by another folder (not used)" });
-                continue;
-            }
-            if (s.ok) continue;
-            const bool unavailable = s.error == "open_failed" || s.error == "root_unavailable";
-            if (unavailable && protectedKind && haveSaved)
-            {
-                if (auto o = reg_.addOffline (id, path, kindFrom (kind), saved); ! o.ok)
-                { error = "protection unresolved for saved " + kind + " root " + path + ": " + o.error + " " + o.detail; return false; }
-                failed_.push_back ({ id, path, kind, "offline (still protected)" }); continue;
-            }
-            if (unavailable && ! protectedKind)
-            {   // N20 R12-02: a missing export/assets folder is remembered too (it may come back)
-                if (haveSaved) reg_.addOfflineWritable (id, path, kindFrom (kind), saved);
-                failed_.push_back ({ id, path, kind, "unavailable" }); continue;
-            }
-            // N20 R1-14: a saved export/assets folder whose volume is no longer supported (exFAT, network, OneDrive...)
-            // is unavailable - never written - and the app still starts. Writable roots are not protected roots.
-            const bool unsupportedVolume = s.error == "unsupported_filesystem" || s.error == "unsupported_volume_features" || s.error == "no_stable_file_ids"
-                                        || s.error == "network_volume_unsupported" || s.error == "cloud_or_placeholder_folder_unsupported" || s.error == "cloud_sync_folder_unsupported"
-                                        || s.error == "location_not_provable";   // N20 R10-03: unavailable, not fatal
-            if (unsupportedVolume && ! protectedKind)
-            {   // N20 R11-05: still known by identity, so no source can be added inside (or around) it meanwhile
-                if (haveSaved) reg_.addOfflineWritable (id, path, kindFrom (kind), saved);   // N20 R12-01: not as protection
-                failed_.push_back ({ id, path, kind, "unavailable: " + s.error + " (not written)" }); continue;
-            }
-            if (s.error == "not_disjoint" && ! protectedKind)
-            {   // N20 R13-01: an export/assets folder that overlaps a source is NOT used (never written) - the library starts
-                if (haveSaved) reg_.addOfflineWritable (id, path, kindFrom (kind), saved);
-                failed_.push_back ({ id, path, kind, "unavailable: overlaps a source folder (not written): " + s.detail }); continue;
-            }
-            error = "protection unresolved for saved " + kind + " root " + path + ": " + s.error + " " + s.detail;
-            return false;                                                   // fail closed
-        }
+        if (! registerSavedRoots (reg_, rows, failed_, error)) return false;   // N20 R14: shared with --diagnose
     }
     // the complete protection set is re-proved against every registered root before anything writable opens
     if (auto s = reg_.revalidate(); ! s.ok) { error = "protection unresolved: " + s.error + " " + s.detail; return false; }

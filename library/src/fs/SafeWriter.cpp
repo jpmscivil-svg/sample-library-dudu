@@ -312,6 +312,13 @@ std::vector<FileIdentity> ancestorIdentities (const std::string& path)
 }
 // N20 R4-02: the folder is not reached through a link (the no-follow open and the following open are the same folder,
 // and it is not itself a reparse point), and EVERY ancestor up to the volume root could be opened
+bool resolvedIdentityImpl (const std::string& path, FileIdentity& out)
+{   // N20 R14-02: FOLLOWS a final link/junction (the folder a link left in a root's place leads to)
+    HANDLE h = CreateFileW (widen (path).c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                            FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    Handle hh (h); return identityOf (hh.h, out);
+}
 bool identityChainProvenImpl (const std::string& path, bool parentOfNewFolder)
 {
     (void) parentOfNewFolder;   // Windows: the volume-level proof has no "mounted below" rule
@@ -1339,6 +1346,12 @@ bool mountRootIsWhole (const std::string& path, bool parentOfNewFolder)
 
 // N20 R4-02: the folder is not reached through a final link (no-follow and following opens are the same folder), and
 // EVERY ancestor up to "/" could be opened (a chain cut short by an unreadable folder or by depth proves nothing)
+bool resolvedIdentityImpl (const std::string& path, FileIdentity& out)
+{   // N20 R14-02: FOLLOWS a final link (the folder a link left in a root's place leads to)
+    Fd f (::open (path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    struct stat st {}; if (! f.valid() || ::fstat (f.fd, &st) != 0) return false;
+    out = identityOf (st); return true;
+}
 bool identityChainProvenImpl (const std::string& path, bool parentOfNewFolder)
 {
     Fd cur = openRootDir (path);
@@ -2082,6 +2095,7 @@ WriteResult SafeWriter::replaceOwn (const std::string& rootId, const std::string
 #endif
 
 bool identityChainProven (const std::string& path, bool parentOfNewFolder) { return identityChainProvenImpl (path, parentOfNewFolder); }
+bool resolvedIdentity (const std::string& path, FileIdentity& out) { return resolvedIdentityImpl (path, out); }
 bool insideIdentity (const std::string& path, const FileIdentity& container)
 {
     const auto chain = ancestorIdentities (path);
@@ -2196,21 +2210,18 @@ Status RootRegistry::promoteOffline (const std::string& id, const std::string& n
     return Status::good();
 }
 
-// N20 R13-01: checked for a NEW source only (never when saved roots are registered again at start, by revalidate or by
-// promoteOffline - an overlap found there must never stop the library). Against every unavailable export/assets root
-// and every registered one (a registered folder deleted meanwhile has no identity chain left: path text then)
+// N20 R13-01 / R14-04: checked for a NEW source only (never when saved roots are registered again at start, by revalidate
+// or by promoteOffline). add() already compares a new source with every registered export/assets root by identity; a
+// registered one whose folder has GONE meanwhile has no identity chain left, so it is compared by path text. Export/assets
+// roots that are not registered this session are never written (an overlap found at the next start only leaves that
+// root unused), so they do not refuse anything here.
 Status RootRegistry::checkNewSource (const std::string& path) const
 {
     const auto mine = ancestorIdentities (path);
     if (mine.empty()) return Status::good();                                 // add() reports the folder itself
-    std::vector<Root> writable = offlineWritable_;
-    for (const auto& r : roots_) if (isWritable (r.kind)) writable.push_back (r);
-    return disjointFromOfflineWritable (mine, mine.front(), path, writable);
-}
-
-void RootRegistry::addOfflineWritable (const std::string& id, const std::string& path, RootKind kind, const FileIdentity& identity)
-{   // N20 R12-01: NOT protection - only remembered so no source can be added inside or around it meanwhile
-    offlineWritable_.push_back ({ id, path, kind, identity });
+    std::vector<Root> gone;
+    for (const auto& r : roots_) if (isWritable (r.kind) && ancestorIdentities (r.path).empty()) gone.push_back (r);
+    return disjointFromOfflineWritable (mine, mine.front(), path, gone);
 }
 
 bool RootRegistry::isProtected (const FileIdentity& id) const

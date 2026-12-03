@@ -96,11 +96,8 @@ public:
     // writable root lies inside it, and callers must then fail closed.
     Status addOffline (const std::string& id, const std::string& path, RootKind kind, const FileIdentity& identity);
     const std::vector<Root>& offline() const { return offline_; }
-    // N20 R11-05/R12-01: a saved export/assets root that is unavailable at start. Not protection (writable roots may
-    // nest): only a NEW source added inside or around it is refused (checkNewSource).
-    void addOfflineWritable (const std::string& id, const std::string& path, RootKind kind, const FileIdentity& identity);
-    // N20 R13-01: a NEW source must not lie inside or around any export/assets root, unavailable ones included (by
-    // identity, and by path text for a folder that is gone). Not part of add(): saved roots are never refused for it.
+    // N20 R13-01/R14-04: a NEW source must not lie inside or around a registered export/assets root whose folder has gone
+    // (path text). Not part of add(): saved roots are never refused for it.
     Status checkNewSource (const std::string& path) const;
     // L0b T-ID-4: an offline saved root has come back under ANOTHER path (relabelled drive: same identity). It is
     // registered again under its own id at the new path, only if the folder there has exactly the saved identity.
@@ -113,7 +110,6 @@ public:
 private:
     std::vector<Root> roots_;
     std::vector<Root> offline_;
-    std::vector<Root> offlineWritable_;
 };
 
 // Supplies the bytes of a new file: fills buf (capacity cap) and returns the count, 0 at the end, -1 on a read error.
@@ -268,4 +264,7 @@ bool insideIdentity (const std::string& path, const FileIdentity& container);
 // link) and its WHOLE ancestor chain up to the volume root could be opened. Callers that must PROVE a location (recover:
 // "not inside a saved root") fail closed on false.
 bool identityChainProven (const std::string& path, bool parentOfNewFolder = false);   // N20 R12-04
+// N20 R14-02: the identity of the folder `path` leads to, FOLLOWING a final link/junction (protection only - never used
+// to register or write)
+bool resolvedIdentity (const std::string& path, FileIdentity& out);
 } // namespace sld::fs

@@ -1,4 +1,5 @@
 #include "Diagnose.h"
+#include "SavedRoots.h"
 #include "fs/SafeWriter.h"
 #include "store/Db.h"
 #include "store/Stores.h"
@@ -59,7 +60,8 @@ std::string header (const fsys::path& p)
 }
 
 // one store, read only: file states, then the bootstrap snapshot (memory copy; nothing written)
-mj::Value store (fs::RootRegistry& reg, const fsys::path& dir, const std::string& name, bool& ok, std::vector<std::string>& advice)
+mj::Value store (fs::RootRegistry& reg, const fsys::path& dir, const std::string& name, bool& ok, std::vector<std::string>& advice,
+                std::vector<store::Row>* savedRootRows = nullptr, bool* savedRootsRead = nullptr)
 {
     mj::Value s = mj::Value::object();
     const auto main = dir / name;
@@ -95,6 +97,15 @@ mj::Value store (fs::RootRegistry& reg, const fsys::path& dir, const std::string
             ra.a.push_back (o);
         }
         s.set ("roots", ra);
+        if (savedRootRows)
+        {   // N20 R14-03: the full saved root records (as AppModel::open reads them), for the start-up replay below
+            std::vector<store::Row> cols;
+            db.query ("SELECT name FROM pragma_table_info('roots')", {}, cols);
+            bool hasId = false; for (auto& c : cols) hasId |= ! c.empty() && std::holds_alternative<std::string> (c[0]) && std::get<std::string> (c[0]) == "fs_volume";
+            const auto q = db.query (hasId ? "SELECT id, path, kind, fs_volume, fs_id_hi, fs_id_lo FROM roots ORDER BY added_at LIMIT 100001"
+                                           : "SELECT id, path, kind, NULL, NULL, NULL FROM roots ORDER BY added_at LIMIT 100001", {}, *savedRootRows);
+            if (savedRootsRead) *savedRootsRead = q.ok && savedRootRows->size() <= 100000;
+        }
         {   // N19 C / N20 R1-09: failed publications retained at export names, with their paths (never valid exports)
             std::vector<store::Row> ip; mj::Value ia = mj::Value::array();
             db.query ("SELECT abs_path, reason FROM invalid_publications ORDER BY id DESC LIMIT 50", {}, ip);
@@ -172,7 +183,8 @@ Diagnosis diagnose (const std::string& dataDir, int verifyBackups)
         d.json = mj::write (rep); return d;
     }
     bool okU = true, okI = true;
-    rep.set ("userdata", store (reg, dir, "userdata.sqlite", okU, d.advice));
+    std::vector<store::Row> savedRows; bool savedRead = false;
+    rep.set ("userdata", store (reg, dir, "userdata.sqlite", okU, d.advice, &savedRows, &savedRead));
     rep.set ("index", store (reg, dir, "index.sqlite", okI, d.advice));
     d.inUse = rep.get ("userdata").get ("state").s == "in_use" || rep.get ("index").get ("state").s == "in_use";
     if (d.inUse)
@@ -218,12 +230,51 @@ Diagnosis diagnose (const std::string& dataDir, int verifyBackups)
     // N20 R9-07: what "verified" covers, stated
     rep.set ("restore_check_covers", str ("structure, columns, value types, per-row rules (NOT NULL, CHECK), duplicate keys and references (up to 2 million "
                                           "keys - beyond that the verdict says so and the restore checks them), and every table's checksum"));
-    d.healthy = okU && okI && ! locationNotProvable && ! volumeRefused;
+    // N20 R14-03: replay the session start's registration of the saved roots on a scratch registry (reads only - the
+    // same function AppModel::open uses), so a library the app would refuse is never "healthy"
+    bool rootsRefused = false, someNotUsed = false;
+    if (okU && savedRead)
+    {
+        fs::RootRegistry scratch = reg; std::vector<RootRow> notUsed; std::string why;
+        if (! registerSavedRoots (scratch, savedRows, notUsed, why))
+        {
+            rootsRefused = true;
+            rep.set ("saved_roots", str ("the app will not start with this library: " + why));
+            const bool dataInside = why.find ("not_disjoint") != std::string::npos && why.find (dataDir) != std::string::npos;
+            d.advice.push_back ("The app will not start with this library: " + why + ". Nothing is lost. "
+                                + std::string (dataInside ? "The data folder lies inside (or around) one of your sample folders: with the app closed, copy the whole data folder to a "
+                                                            "folder outside every sample folder, on an ordinary local disk, and start the app with --data \"<that folder>\"."
+                                                          : "Make that folder available again as it was (reconnect its drive; if a link was left in its place, put the folder back) and start the app again."));
+        }
+        else if (auto v = scratch.revalidate(); ! v.ok)
+        {
+            rootsRefused = true;
+            rep.set ("saved_roots", str ("the app will not start with this library: " + v.error + " " + v.detail));
+            d.advice.push_back ("The app will not start with this library: " + v.error + " " + v.detail + ". Nothing is lost. Make the folder named there available "
+                                "again as it was and start the app again.");
+        }
+        else
+        {
+            mj::Value nu = mj::Value::array();
+            for (auto& n : notUsed) { mj::Value o = mj::Value::object(); o.set ("path", str (n.path)); o.set ("kind", str (n.kind)); o.set ("state", str (n.state)); nu.a.push_back (o); }
+            rep.set ("saved_roots_not_used", nu);
+            if (! notUsed.empty())
+            {
+                someNotUsed = true;   // the app starts, but says which saved folders it will not use (and why)
+                std::string list; for (auto& n : notUsed) list += (list.empty() ? "" : "; ") + n.kind + " " + n.path + " - " + n.state;
+                d.advice.push_back ("Note: the app starts, but does not use these saved folders this time: " + list + ".");
+            }
+        }
+    }
+    d.healthy = okU && okI && ! locationNotProvable && ! volumeRefused && ! rootsRefused;
     rep.set ("state", str (d.healthy ? "healthy" : ! okU ? "user_data_needs_attention" : ! okI ? "index_needs_attention"
-                                     : locationNotProvable ? "stores_intact_location_not_provable" : "stores_intact_volume_not_supported"));
-    if (d.healthy) d.advice.push_back ("Both stores are readable and consistent. Nothing needs to be done.");
+                                     : locationNotProvable ? "stores_intact_location_not_provable" : volumeRefused ? "stores_intact_volume_not_supported"
+                                     : "stores_intact_saved_roots_unresolved"));
+    if (d.healthy) d.advice.push_back (someNotUsed ? "Both stores are readable and consistent; nothing needs restoring."
+                                                   : "Both stores are readable and consistent. Nothing needs to be done.");
     else if (okU && okI)   // only the location: the copy advice above is the whole answer
-        d.advice.push_back ("Both stores are readable and consistent - only the folder's location or drive stops the app; the copy is all that is needed.");
+        d.advice.push_back (rootsRefused ? "Both stores are readable and consistent - only the saved folders above stop the app; nothing needs restoring."
+                                         : "Both stores are readable and consistent - only the folder's location or drive stops the app; the copy is all that is needed.");
     else
     {
         d.advice.push_back ("Nothing in this folder was changed by this check, and the app will not repair it automatically.");
