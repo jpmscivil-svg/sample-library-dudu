@@ -8,6 +8,19 @@ fs::RootKind rootKindFrom (const std::string& s)
     return s == "assets" ? fs::RootKind::Assets : s == "export" ? fs::RootKind::Export : s == "protected" ? fs::RootKind::Protected : fs::RootKind::Source;
 }
 
+namespace
+{
+// N20 R17-01: where a saved path leads AS TEXT through its links (also a dangling link, e.g. a drive not connected at
+// start) is protected too - its own followLink entry: by identity at every check, and by path text - so removing the
+// leftover link later in the session releases nothing
+fs::Status followTarget (fs::RootRegistry& reg, const std::string& id, const std::string& path, fs::RootKind kind)
+{
+    std::string t;
+    if (! fs::linkTextResolution (path, t) || t.empty() || t == path) return fs::Status::good();
+    return reg.addOfflineLink (id + "-follow-target", t, kind);
+}
+} // namespace
+
 bool registerSavedRoots (fs::RootRegistry& reg, std::vector<store::Row> rows, std::vector<RootRow>& failed, std::string& error)
 {
     for (auto& r : rows)
@@ -56,6 +69,7 @@ bool registerSavedRoots (fs::RootRegistry& reg, std::vector<store::Row> rows, st
                 if (auto o = reg.addOffline (id + "-previous", path, kindE, saved); ! o.ok) return unresolved (o);
                 // N20 R16-02: and whatever the saved path leads to at every check (a link at any level of it)
                 if (auto o = reg.addOfflineLink (id + "-follow", path, kindE); ! o.ok) return unresolved (o);
+            if (auto o = followTarget (reg, id, path, kindE); ! o.ok) return unresolved (o);
                 failed.push_back ({ id, path, kind, "replaced by another folder (both protected; not indexed)" });
                 continue;
             }
@@ -79,6 +93,7 @@ bool registerSavedRoots (fs::RootRegistry& reg, std::vector<store::Row> rows, st
             // N20 R16-02: a saved path that does not open NOW may lead somewhere later in the session (a drive connected,
             // a link one level up whose target appears): protected as resolved at every check
             if (auto o = reg.addOfflineLink (id + "-follow", path, kindE); ! o.ok) return unresolved (o);
+            if (auto o = followTarget (reg, id, path, kindE); ! o.ok) return unresolved (o);
             failed.push_back ({ id, path, kind, "offline (still protected)" }); continue;
         }
         // N20 R14-02: a protected folder REPLACED BY A LINK (e.g. a library moved to another drive with a junction left
@@ -90,6 +105,7 @@ bool registerSavedRoots (fs::RootRegistry& reg, std::vector<store::Row> rows, st
             // data follows); N20 R15-01: the link's target is protected as resolved at every check, not once at start
             if (auto o = reg.addOffline (id, path, kindE, saved); ! o.ok) return unresolved (o);
             if (auto o = reg.addOfflineLink (id + "-follow", path, kindE); ! o.ok) return unresolved (o);
+            if (auto o = followTarget (reg, id, path, kindE); ! o.ok) return unresolved (o);
             failed.push_back ({ id, path, kind, "replaced by a link or file (" + s.error + "; protected; not indexed)" });
             continue;
         }

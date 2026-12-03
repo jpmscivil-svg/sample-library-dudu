@@ -13,6 +13,9 @@
 #include <optional>
 #include <map>
 #include <mutex>
+#include <algorithm>
+#include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 
@@ -83,6 +86,19 @@ struct Located
 class RootRegistry
 {
 public:
+    // N20 R17-02 / R17 (b): the registry is SHARED by the UI thread (root changes) and background threads (scan, worker
+    // spawn: revalidate / isProtected / locate). Every public call holds one plain mutex for its (short) duration - not a
+    // reader/writer lock, whose reader preference could starve the UI thread's root changes behind busy checks. Pointers
+    // handed out by find() / roots() / offline() are for the thread that changes roots (the UI thread).
+    RootRegistry() = default;
+    RootRegistry (const RootRegistry& o) { std::lock_guard<std::mutex> l (o.mu_.m); roots_ = o.roots_; offline_ = o.offline_; seen_ = o.seen_; }
+    RootRegistry& operator= (const RootRegistry& o)
+    {
+        if (this == &o) return *this;
+        RootRegistry c (o);
+        std::lock_guard<std::mutex> l (mu_.m); roots_ = std::move (c.roots_); offline_ = std::move (c.offline_); seen_ = c.seen_;
+        return *this;
+    }
     // Opens the directory (no-follow), captures its identity and checks disjointness against all roots of the opposite
     // class (writable vs source/protected). Fails if the path is a link/reparse point or not a directory.
     Status add (const std::string& id, const std::string& path, RootKind kind);
@@ -113,10 +129,25 @@ public:
     // it now sits, including the ancestors of a writable root.
     bool isProtected (const FileIdentity& id) const;
 
+    // N20 R16-03: identities followLink entries resolved to this session (own lock: recorded during shared-locked checks)
+    struct Seen
+    {
+        mutable std::mutex m; std::vector<FileIdentity> v;
+        Seen() = default;
+        Seen (const Seen& o) : v (o.copy()) {}
+        Seen& operator= (const Seen& o) { if (this != &o) { auto c = o.copy(); std::lock_guard<std::mutex> g (m); v = std::move (c); } return *this; }
+        std::vector<FileIdentity> copy() const { std::lock_guard<std::mutex> g (m); return v; }
+        void add (const FileIdentity& id) { std::lock_guard<std::mutex> g (m); if (std::find (v.begin(), v.end(), id) == v.end()) v.push_back (id); }
+        bool has (const FileIdentity& id) const { std::lock_guard<std::mutex> g (m); return std::find (v.begin(), v.end(), id) != v.end(); }
+    };
+
 private:
+    Status addUnlocked (const std::string& id, const std::string& path, RootKind kind);
+    struct Lock { mutable std::mutex m; Lock() = default; Lock (const Lock&) {} Lock& operator= (const Lock&) { return *this; } };
     std::vector<Root> roots_;
     std::vector<Root> offline_;
-    mutable std::vector<FileIdentity> seenTargets_;   // N20 R16-03: identities followLink entries resolved to (session)
+    mutable Seen seen_;
+    Lock mu_;
 };
 
 // Supplies the bytes of a new file: fills buf (capacity cap) and returns the count, 0 at the end, -1 on a read error.
@@ -276,4 +307,6 @@ bool identityChainProven (const std::string& path, bool parentOfNewFolder = fals
 bool resolvedIdentity (const std::string& path, FileIdentity& out);
 // N20 R15-02: true if `path` itself (its final component) is a link/junction; `target` = where it leads ("" if dangling)
 bool linkTarget (const std::string& path, std::string& target);
+// N20 R17-01: where `path` leads AS TEXT through every link on it, a dangling one included; true if a link was followed
+bool linkTextResolution (const std::string& path, std::string& out);
 } // namespace sld::fs

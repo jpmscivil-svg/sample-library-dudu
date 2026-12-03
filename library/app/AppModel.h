@@ -24,6 +24,9 @@ class AppModel
 public:
     // Opens (creating if needed) the data root and the stores, then re-registers the saved roots.
     bool open (const std::string& dataDir, const std::string& exePath, std::string& error);
+private:
+    bool openImpl (const std::string& dataDir, const std::string& exePath, std::string& error);
+public:
     std::string dataDir() const { return dataDir_; }
     std::string appDir() const { return appDir_; }
 

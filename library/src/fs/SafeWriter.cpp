@@ -86,17 +86,17 @@ bool atOrBelowText (const std::string& me, const std::string& them)
 // N20 R15-01: the identity an offline root protects NOW (a followLink one: whatever its saved path leads to at this
 // moment, through a link at ANY level of the path - R16-02). N20 R16-03: every identity a followLink entry has resolved
 // to stays protected for the session (`seen`), so removing or re-pointing the link mid-session releases nothing.
-bool offlineIdentityNow (const Root& o, FileIdentity& out, std::vector<FileIdentity>* seen = nullptr)
+bool offlineIdentityNow (const Root& o, FileIdentity& out, RootRegistry::Seen* seen = nullptr)
 {
     if (! o.followLink) { out = o.identity; return true; }
     if (! resolvedIdentityImpl (o.path, out)) return false;
-    if (seen && std::find (seen->begin(), seen->end(), out) == seen->end()) seen->push_back (out);
+    if (seen) seen->add (out);
     return true;
 }
 // N20 R15-01: a WRITABLE root may not lie inside an offline protected root - by identity (re-resolved for link-replaced
 // roots) or by path text (at or below its saved path: a write through the old path would land in whatever is there now)
 Status writableClearOfOffline (const std::vector<FileIdentity>& mine, const std::string& path, const std::vector<Root>& offline,
-                               std::vector<FileIdentity>& seen)
+                               RootRegistry::Seen& seen)
 {
     const auto me = normPathText (path);
     for (const auto& o : offline)
@@ -106,7 +106,7 @@ Status writableClearOfOffline (const std::vector<FileIdentity>& mine, const std:
         if (byId || atOrBelowText (me, normPathText (o.path)))
             return Status::fail ("not_disjoint", path + " is inside offline " + std::string (toString (o.kind)) + " root " + o.path);
     }
-    for (const auto& t : seen)                                                // N20 R16-03
+    for (const auto& t : seen.copy())                                         // N20 R16-03
         if (std::find (mine.begin(), mine.end(), t) != mine.end())
             return Status::fail ("not_disjoint", path + " is inside a folder an offline root's link led to this session");
     return Status::good();
@@ -357,6 +357,51 @@ std::vector<FileIdentity> ancestorIdentities (const std::string& path)
 }
 // N20 R4-02: the folder is not reached through a link (the no-follow open and the following open are the same folder,
 // and it is not itself a reparse point), and EVERY ancestor up to the volume root could be opened
+bool linkTextResolutionImpl (const std::string& path, std::string& out)
+{   // N20 R17-01: where `path` leads AS TEXT, following every symbolic link / junction on it - also a DANGLING one (its
+    // reparse data still names the target). True if at least one link was followed.
+    struct RDB { ULONG Tag; USHORT Len; USHORT Res; USHORT SubOff, SubLen, PrintOff, PrintLen; ULONG Flags; WCHAR Buf[1]; };   // symlink layout
+    std::wstring cur = widen (path); for (auto& c : cur) if (c == L'/') c = L'\\';
+    bool changed = false;
+    for (int hop = 0; hop < 32; ++hop)
+    {
+        bool followed = false;
+        size_t pos = cur.size() >= 3 && cur[1] == L':' ? 3 : (cur.rfind (L"\\\\", 0) == 0 ? cur.find (L'\\', cur.find (L'\\', 2) + 1) + 1 : 0);
+        if (pos == 0 || pos > cur.size()) break;
+        while (pos <= cur.size())
+        {
+            size_t end = cur.find (L'\\', pos); if (end == std::wstring::npos) end = cur.size();
+            const std::wstring prefix = cur.substr (0, end);
+            const DWORD a = GetFileAttributesW (prefix.c_str());
+            if (a == INVALID_FILE_ATTRIBUTES) break;                                // nothing below can be a link
+            if (a & FILE_ATTRIBUTE_REPARSE_POINT)
+            {
+                HANDLE h = CreateFileW (prefix.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+                if (h == INVALID_HANDLE_VALUE) break;
+                Handle hh (h); std::vector<std::uint8_t> buf (16 * 1024 + 64); DWORD got = 0;
+                if (! DeviceIoControl (hh.h, FSCTL_GET_REPARSE_POINT, nullptr, 0, buf.data(), (DWORD) buf.size(), &got, nullptr) || got < 20) break;
+                const auto* r = reinterpret_cast<const RDB*> (buf.data());
+                const bool sym = r->Tag == IO_REPARSE_TAG_SYMLINK, mp = r->Tag == IO_REPARSE_TAG_MOUNT_POINT;
+                if (! sym && ! mp) break;
+                const auto* names = reinterpret_cast<const std::uint8_t*> (buf.data()) + (sym ? 20 : 16);
+                auto name = [&] (USHORT off, USHORT len) { return std::wstring (reinterpret_cast<const wchar_t*> (names + off), len / sizeof (wchar_t)); };
+                std::wstring t = r->PrintLen ? name (r->PrintOff, r->PrintLen) : name (r->SubOff, r->SubLen);
+                if (t.rfind (L"\\??\\", 0) == 0) t = t.substr (4);
+                if (t.rfind (L"UNC\\", 0) == 0) t = L"\\" + t.substr (3);
+                if (t.empty() || t.rfind (L"Volume{", 0) == 0) break;                // a volume mount point: not a path
+                if (sym && (r->Flags & 1)) { const auto cut = prefix.find_last_of (L'\\'); t = prefix.substr (0, cut + 1) + t; }   // relative
+                cur = t + cur.substr (end); changed = followed = true;
+                break;
+            }
+            if (end == cur.size()) break;
+            pos = end + 1;
+        }
+        if (! followed) break;
+    }
+    out = narrowW (cur);
+    return changed;
+}
 bool linkTargetImpl (const std::string& path, std::string& target)
 {   // N20 R15-02: is the FINAL component a link/junction; if so, the folder it leads to (DOS path). N20 R16 (reviewer
     // concern a): only a symbolic link or a junction counts - a cloud placeholder (OneDrive) or another reparse kind is
@@ -484,9 +529,9 @@ Status checkWritableVolume (const std::string& path)
 }
 
 
-Status RootRegistry::add (const std::string& id, const std::string& path, RootKind kind)
+Status RootRegistry::addUnlocked (const std::string& id, const std::string& path, RootKind kind)
 {
-    if (find (id)) return Status::fail ("duplicate_id", id);
+    if (std::any_of (roots_.begin(), roots_.end(), [&] (const Root& r) { return r.id == id; })) return Status::fail ("duplicate_id", id);   // (lock held)
     Handle h = openRootDir (path);
     if (! h.valid()) return Status::fail ("open_failed", path);
     DWORD attrs = 0; FileIdentity ident;
@@ -505,7 +550,7 @@ Status RootRegistry::add (const std::string& id, const std::string& path, RootKi
     // final normalised path (catches different spellings of the same location)
     const auto mine = ancestorIdentities (path);
     if (isWritable (kind))
-        if (auto c = writableClearOfOffline (mine, path, offline_, seenTargets_); ! c.ok) return c;   // N20 R15-01
+        if (auto c = writableClearOfOffline (mine, path, offline_, seen_); ! c.ok) return c;   // N20 R15-01
     const auto myFinal = finalPath (h.h);
     for (const auto& o : roots_)
     {
@@ -524,6 +569,7 @@ Status RootRegistry::add (const std::string& id, const std::string& path, RootKi
 
 Located RootRegistry::locate (const std::string& filePath) const
 {
+    std::lock_guard<std::mutex> lk (mu_.m);
     Located L;
     HANDLE fh = CreateFileW (widen (filePath).c_str(), FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                              OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
@@ -554,9 +600,10 @@ Located RootRegistry::locate (const std::string& filePath) const
 
 Status RootRegistry::revalidate() const
 {
+    std::lock_guard<std::mutex> lk (mu_.m);
     RootRegistry fresh;
     fresh.offline_ = offline_;                                               // N11 SLD-G1a-017: offline identities too
-    fresh.seenTargets_ = seenTargets_;                                       // N20 R16-03
+    fresh.seen_ = seen_;                                                     // N20 R16-03
     for (const auto& r : roots_)
     {
         Handle h = openRootDir (r.path);
@@ -1415,6 +1462,50 @@ bool mountRootIsWhole (const std::string& path, bool parentOfNewFolder)
 
 // N20 R4-02: the folder is not reached through a final link (no-follow and following opens are the same folder), and
 // EVERY ancestor up to "/" could be opened (a chain cut short by an unreadable folder or by depth proves nothing)
+bool linkTextResolutionImpl (const std::string& path, std::string& out)
+{   // N20 R17-01: where `path` leads AS TEXT, following every symbolic link on it - also a DANGLING one (readlink still
+    // names its target). True if at least one link was followed.
+    auto lexical = [] (const std::string& p)
+    {
+        std::vector<std::string> parts; size_t i = 0;
+        while (i <= p.size())
+        {
+            size_t j = p.find ('/', i); if (j == std::string::npos) j = p.size();
+            const std::string c = p.substr (i, j - i);
+            if (c == "..") { if (! parts.empty()) parts.pop_back(); }
+            else if (! c.empty() && c != ".") parts.push_back (c);
+            i = j + 1;
+        }
+        std::string r; for (auto& c : parts) r += "/" + c;
+        return r.empty() ? std::string ("/") : r;
+    };
+    std::string cur = lexical (path);
+    bool changed = false;
+    for (int hop = 0; hop < 40; ++hop)
+    {
+        bool followed = false;
+        for (size_t end = cur.find ('/', 1);; end = cur.find ('/', end + 1))
+        {
+            const std::string prefix = cur.substr (0, end == std::string::npos ? cur.size() : end);
+            struct stat st {};
+            if (::lstat (prefix.c_str(), &st) != 0) break;                          // nothing below can be a link
+            if (S_ISLNK (st.st_mode))
+            {
+                char buf[4096]; const ssize_t n = ::readlink (prefix.c_str(), buf, sizeof buf - 1);
+                if (n <= 0) break;
+                std::string t (buf, (size_t) n);
+                if (t[0] != '/') t = prefix.substr (0, prefix.find_last_of ('/') + 1) + t;   // relative to the link's folder
+                cur = lexical (t + (end == std::string::npos ? std::string() : cur.substr (end)));
+                changed = followed = true;
+                break;
+            }
+            if (end == std::string::npos) break;
+        }
+        if (! followed) break;
+    }
+    out = cur;
+    return changed;
+}
 bool linkTargetImpl (const std::string& path, std::string& target)
 {   // N20 R15-02: is the FINAL component a link; if so, the folder it leads to
     std::string p = path; while (p.size() > 1 && p.back() == '/') p.pop_back();
@@ -1527,9 +1618,9 @@ Status checkWritableVolume (const std::string& path)
     Status ok = Status::good(); ok.detail = name; return ok;
 }
 
-Status RootRegistry::add (const std::string& id, const std::string& path, RootKind kind)
+Status RootRegistry::addUnlocked (const std::string& id, const std::string& path, RootKind kind)
 {
-    if (find (id)) return Status::fail ("duplicate_id", id);
+    if (std::any_of (roots_.begin(), roots_.end(), [&] (const Root& r) { return r.id == id; })) return Status::fail ("duplicate_id", id);   // (lock held)
     struct stat lst {};
     if (::lstat (path.c_str(), &lst) != 0) return Status::fail ("open_failed", path);
     if (S_ISLNK (lst.st_mode)) return Status::fail ("reparse_point", path);
@@ -1546,7 +1637,7 @@ Status RootRegistry::add (const std::string& id, const std::string& path, RootKi
     const Root r { id, path, kind, identityOf (st) };
     const auto mine = ancestorIdentities (path);
     if (isWritable (kind))
-        if (auto c = writableClearOfOffline (mine, path, offline_, seenTargets_); ! c.ok) return c;   // N20 R15-01
+        if (auto c = writableClearOfOffline (mine, path, offline_, seen_); ! c.ok) return c;   // N20 R15-01
     for (const auto& o : roots_)
     {
         if (isWritable (o.kind) == isWritable (kind)) continue;
@@ -1562,6 +1653,7 @@ Status RootRegistry::add (const std::string& id, const std::string& path, RootKi
 
 Located RootRegistry::locate (const std::string& filePath) const
 {
+    std::lock_guard<std::mutex> lk (mu_.m);
     Located L;
     Fd f (::open (filePath.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_NOCTTY));
     if (! f.valid()) { L.status = Status::fail (errno == ENOENT ? "missing" : errno == ELOOP ? "reparse_point" : "open_failed", filePath); return L; }
@@ -1587,9 +1679,10 @@ Located RootRegistry::locate (const std::string& filePath) const
 
 Status RootRegistry::revalidate() const
 {
+    std::lock_guard<std::mutex> lk (mu_.m);
     RootRegistry fresh;
     fresh.offline_ = offline_;                                               // N11 SLD-G1a-017: offline identities too
-    fresh.seenTargets_ = seenTargets_;                                       // N20 R16-03
+    fresh.seen_ = seen_;                                                     // N20 R16-03
     for (const auto& r : roots_)
     {
         struct stat lst {};
@@ -2173,6 +2266,7 @@ WriteResult SafeWriter::replaceOwn (const std::string& rootId, const std::string
 bool identityChainProven (const std::string& path, bool parentOfNewFolder) { return identityChainProvenImpl (path, parentOfNewFolder); }
 bool resolvedIdentity (const std::string& path, FileIdentity& out) { return resolvedIdentityImpl (path, out); }
 bool linkTarget (const std::string& path, std::string& target) { return linkTargetImpl (path, target); }
+bool linkTextResolution (const std::string& path, std::string& out) { return linkTextResolutionImpl (path, out); }
 bool insideIdentity (const std::string& path, const FileIdentity& container)
 {
     const auto chain = ancestorIdentities (path);
@@ -2258,13 +2352,21 @@ bool ownerTokenMatches (const RootRegistry& reg, const std::string& rootId, cons
 }
 
 
+Status RootRegistry::add (const std::string& id, const std::string& path, RootKind kind)
+{
+    std::lock_guard<std::mutex> lk (mu_.m);
+    return addUnlocked (id, path, kind);
+}
+
 void RootRegistry::remove (const std::string& id)
 {
+    std::lock_guard<std::mutex> lk (mu_.m);
     roots_.erase (std::remove_if (roots_.begin(), roots_.end(), [&] (const Root& r) { return r.id == id; }), roots_.end());
 }
 
 Status RootRegistry::addOffline (const std::string& id, const std::string& path, RootKind kind, const FileIdentity& identity)
 {
+    std::lock_guard<std::mutex> lk (mu_.m);
     offline_.push_back ({ id, path, kind, identity });                       // kept whatever happens below
     for (const auto& w : roots_)
     {
@@ -2278,11 +2380,14 @@ Status RootRegistry::addOffline (const std::string& id, const std::string& path,
 
 Status RootRegistry::promoteOffline (const std::string& id, const std::string& newPath)
 {
+    std::lock_guard<std::mutex> lk (mu_.m);
     const auto it = std::find_if (offline_.begin(), offline_.end(), [&] (const Root& r) { return r.id == id; });
     if (it == offline_.end()) return Status::fail ("not_offline", id);
     const Root saved = *it;
-    if (auto s = add (id, newPath, saved.kind); ! s.ok) return s;
-    if (find (id)->identity != saved.identity) { remove (id); return Status::fail ("identity_differs", newPath); }
+    if (auto s = addUnlocked (id, newPath, saved.kind); ! s.ok) return s;   // (lock held: the unlocked forms)
+    const auto on = std::find_if (roots_.begin(), roots_.end(), [&] (const Root& r) { return r.id == id; });
+    if (on == roots_.end() || on->identity != saved.identity)
+    { if (on != roots_.end()) roots_.erase (on); return Status::fail ("identity_differs", newPath); }
     offline_.erase (std::find_if (offline_.begin(), offline_.end(), [&] (const Root& r) { return r.id == id; }));
     return Status::good();
 }
@@ -2294,6 +2399,7 @@ Status RootRegistry::promoteOffline (const std::string& id, const std::string& n
 // root unused), so they do not refuse anything here.
 Status RootRegistry::checkNewSource (const std::string& path) const
 {
+    std::lock_guard<std::mutex> lk (mu_.m);
     const auto mine = ancestorIdentities (path);
     if (mine.empty()) return Status::good();                                 // add() reports the folder itself
     std::vector<Root> gone;
@@ -2303,9 +2409,10 @@ Status RootRegistry::checkNewSource (const std::string& path) const
 
 Status RootRegistry::addOfflineLink (const std::string& id, const std::string& path, RootKind kind)
 {
+    std::lock_guard<std::mutex> lk (mu_.m);
     Root o { id, path, kind, {}, {} }; o.followLink = true;
     offline_.push_back (o);                                                  // kept whatever happens below
-    FileIdentity now; const bool resolved = offlineIdentityNow (o, now, &seenTargets_);
+    FileIdentity now; const bool resolved = offlineIdentityNow (o, now, &seen_);
     const auto me = normPathText (path);
     for (const auto& w : roots_)
     {
@@ -2319,14 +2426,16 @@ Status RootRegistry::addOfflineLink (const std::string& id, const std::string& p
 
 bool RootRegistry::isProtected (const FileIdentity& id) const
 {
+    std::lock_guard<std::mutex> lk (mu_.m);
     for (const auto& r : roots_) if (! isWritable (r.kind) && r.identity == id) return true;
-    for (const auto& o : offline_) { FileIdentity now; if (offlineIdentityNow (o, now, &seenTargets_) && now == id) return true; }   // N20 R15-01
-    for (const auto& t : seenTargets_) if (t == id) return true;                                                              // N20 R16-03
+    for (const auto& o : offline_) { FileIdentity now; if (offlineIdentityNow (o, now, &seen_) && now == id) return true; }   // N20 R15-01
+    if (seen_.has (id)) return true;                                                                                        // N20 R16-03
     return false;
 }
 
 const Root* RootRegistry::find (const std::string& id) const
 {
+    std::lock_guard<std::mutex> lk (mu_.m);
     for (const auto& r : roots_) if (r.id == id) return &r;
     return nullptr;
 }

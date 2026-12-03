@@ -339,6 +339,11 @@ public:
     bool moreThanOneInstanceAllowed() override { return false; }
     void initialise (const juce::String& cmd) override
     {
+       #if JUCE_WINDOWS
+        // N20 R17 (reviewer concern a): offline saved folders are probed by path at every protection check - a drive with
+        // no media must fail quietly, never raise a "No disk" system dialog (the worker sets the same mode)
+        SetErrorMode (SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
+       #endif
         auto args = juce::StringArray::fromTokens (cmd, true); args.trim(); args.removeEmptyStrings();
         std::string dataDir = defaultDataDir();
         if (const int i = args.indexOf ("--data"); i >= 0 && i + 1 < args.size()) dataDir = args[i + 1].unquoted().toStdString();
@@ -364,6 +369,9 @@ private:
 // N19 §6 E: read-only diagnostic and recovery into a new folder (no GUI, no JUCE)
 [[maybe_unused]] static int maintenance (const std::vector<std::string>& a)
 {
+#ifdef _WIN32
+    SetErrorMode (SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);   // N20 R17 (concern a): --diagnose / --recover too
+#endif
     if (a.size() >= 3 && a[1] == "--diagnose")
     {
         const auto d = app::diagnose (a[2]);

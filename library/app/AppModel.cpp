@@ -47,7 +47,21 @@ std::string rootRecord (const store::Row& r)
 // set; if a registered writable root (the data folder itself included) lies inside one, the session fails closed. A saved root that now overlaps, was swapped, or became
 // a link stops the session (fail closed: nothing writable is opened). A saved source that is offline keeps protecting
 // through its recorded identity. A failed save of a new root un-registers it again.
+// N20 R16 (Windows CI): a REFUSED open releases everything it took - the stores, the writer and the session lock - so
+// the folder is not held open after the refusal (on Windows a held handle keeps the owner from moving or removing it)
 bool AppModel::open (const std::string& dataDir, const std::string& exePath, std::string& error)
+{
+    if (openImpl (dataDir, exePath, error)) return true;
+    writer_.reset();
+    idx_.db().close();
+    ud_.db().close();
+    storeLock_.reset();
+    reg_ = fs::RootRegistry();
+    failed_.clear(); bootRoots_.clear();
+    return false;
+}
+
+bool AppModel::openImpl (const std::string& dataDir, const std::string& exePath, std::string& error)
 {
     exe_ = exePath;
     appDir_ = s8 (p8 (exePath).parent_path());
@@ -314,7 +328,7 @@ fs::Status AppModel::addSource (const std::string& path, SameAs choice)
     for (const auto& o : off)
     {
         auto endsWith = [&] (const char* suf) { const std::string x (suf); return o.id.size() >= x.size() && o.id.compare (o.id.size() - x.size(), x.size(), x) == 0; };
-        if (o.identity != ident || o.kind != fs::RootKind::Source || endsWith ("-previous") || endsWith ("-at-path") || endsWith ("-follow")) continue;   // not saved sources
+        if (o.identity != ident || o.kind != fs::RootKind::Source || endsWith ("-previous") || endsWith ("-at-path") || endsWith ("-follow") || endsWith ("-follow-target")) continue;   // not saved sources
         {   // N20 R1-08: a sector clone keeps the serial number and file ids but not the volume GUID - asked, never merged
             std::vector<store::Row> g; ud_.db().query ("SELECT volume_guid FROM roots WHERE id = ?", { o.id }, g);
             const std::string saved = ! g.empty() && std::holds_alternative<std::string> (g[0][0]) ? std::get<std::string> (g[0][0]) : std::string();
