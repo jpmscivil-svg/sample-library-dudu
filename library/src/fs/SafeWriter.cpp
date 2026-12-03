@@ -83,24 +83,32 @@ bool atOrBelowText (const std::string& me, const std::string& them)
 {
     return me == them || (me.size() > them.size() && me.compare (0, them.size(), them) == 0 && (them == "/" || me[them.size()] == '/'));
 }
-// N20 R15-01: the identity an offline root protects NOW (a link-replaced one: whatever its path leads to at this moment)
-bool offlineIdentityNow (const Root& o, FileIdentity& out)
+// N20 R15-01: the identity an offline root protects NOW (a followLink one: whatever its saved path leads to at this
+// moment, through a link at ANY level of the path - R16-02). N20 R16-03: every identity a followLink entry has resolved
+// to stays protected for the session (`seen`), so removing or re-pointing the link mid-session releases nothing.
+bool offlineIdentityNow (const Root& o, FileIdentity& out, std::vector<FileIdentity>* seen = nullptr)
 {
     if (! o.followLink) { out = o.identity; return true; }
-    return resolvedIdentityImpl (o.path, out);
+    if (! resolvedIdentityImpl (o.path, out)) return false;
+    if (seen && std::find (seen->begin(), seen->end(), out) == seen->end()) seen->push_back (out);
+    return true;
 }
 // N20 R15-01: a WRITABLE root may not lie inside an offline protected root - by identity (re-resolved for link-replaced
 // roots) or by path text (at or below its saved path: a write through the old path would land in whatever is there now)
-Status writableClearOfOffline (const std::vector<FileIdentity>& mine, const std::string& path, const std::vector<Root>& offline)
+Status writableClearOfOffline (const std::vector<FileIdentity>& mine, const std::string& path, const std::vector<Root>& offline,
+                               std::vector<FileIdentity>& seen)
 {
     const auto me = normPathText (path);
     for (const auto& o : offline)
     {
         FileIdentity id;
-        const bool byId = offlineIdentityNow (o, id) && std::find (mine.begin(), mine.end(), id) != mine.end();
+        const bool byId = offlineIdentityNow (o, id, &seen) && std::find (mine.begin(), mine.end(), id) != mine.end();
         if (byId || atOrBelowText (me, normPathText (o.path)))
             return Status::fail ("not_disjoint", path + " is inside offline " + std::string (toString (o.kind)) + " root " + o.path);
     }
+    for (const auto& t : seen)                                                // N20 R16-03
+        if (std::find (mine.begin(), mine.end(), t) != mine.end())
+            return Status::fail ("not_disjoint", path + " is inside a folder an offline root's link led to this session");
     return Status::good();
 }
 } // namespace
@@ -350,18 +358,28 @@ std::vector<FileIdentity> ancestorIdentities (const std::string& path)
 // N20 R4-02: the folder is not reached through a link (the no-follow open and the following open are the same folder,
 // and it is not itself a reparse point), and EVERY ancestor up to the volume root could be opened
 bool linkTargetImpl (const std::string& path, std::string& target)
-{   // N20 R15-02: is the FINAL component a link/junction; if so, the folder it leads to (DOS path)
+{   // N20 R15-02: is the FINAL component a link/junction; if so, the folder it leads to (DOS path). N20 R16 (reviewer
+    // concern a): only a symbolic link or a junction counts - a cloud placeholder (OneDrive) or another reparse kind is
+    // left to the volume checks and their copy advice; a volume mount point (no DOS name) is not a "link" either
     const DWORD a = GetFileAttributesW (widen (path).c_str());
     if (a == INVALID_FILE_ATTRIBUTES || ! (a & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
-    HANDLE h = CreateFileW (widen (path).c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+    WIN32_FIND_DATAW fd {};
+    std::wstring wp = widen (path); while (wp.size() > 3 && (wp.back() == L'\\' || wp.back() == L'/')) wp.pop_back();
+    HANDLE ff = FindFirstFileW (wp.c_str(), &fd);
+    if (ff == INVALID_HANDLE_VALUE) return false;
+    FindClose (ff);
+    if (fd.dwReserved0 != IO_REPARSE_TAG_SYMLINK && fd.dwReserved0 != IO_REPARSE_TAG_MOUNT_POINT) return false;
+    HANDLE h = CreateFileW (wp.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                             FILE_FLAG_BACKUP_SEMANTICS, nullptr);
     target.clear();
-    if (h != INVALID_HANDLE_VALUE)
-    {
-        Handle hh (h); wchar_t buf[32768];
-        const DWORD n = GetFinalPathNameByHandleW (hh.h, buf, 32768, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-        if (n > 0 && n < 32768) { std::wstring w (buf, n); if (w.rfind (L"\\\\?\\UNC\\", 0) == 0) w = L"\\\\" + w.substr (8); else if (w.rfind (L"\\\\?\\", 0) == 0) w = w.substr (4); target = narrowW (w); }
-    }
+    if (h == INVALID_HANDLE_VALUE) return true;                              // a link whose folder is not reachable now
+    Handle hh (h); wchar_t buf[32768];
+    const DWORD n = GetFinalPathNameByHandleW (hh.h, buf, 32768, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (n == 0 || n >= 32768) return false;                                  // reachable but no DOS name: a volume mount point
+    std::wstring w (buf, n);
+    if (w.rfind (L"\\\\?\\UNC\\", 0) == 0) w = L"\\\\" + w.substr (8); else if (w.rfind (L"\\\\?\\", 0) == 0) w = w.substr (4);
+    target = narrowW (w);
+    if (normPathText (target) == normPathText (path)) { target.clear(); return false; }   // leads to itself: not a link
     return true;
 }
 bool resolvedIdentityImpl (const std::string& path, FileIdentity& out)
@@ -487,7 +505,7 @@ Status RootRegistry::add (const std::string& id, const std::string& path, RootKi
     // final normalised path (catches different spellings of the same location)
     const auto mine = ancestorIdentities (path);
     if (isWritable (kind))
-        if (auto c = writableClearOfOffline (mine, path, offline_); ! c.ok) return c;   // N20 R15-01
+        if (auto c = writableClearOfOffline (mine, path, offline_, seenTargets_); ! c.ok) return c;   // N20 R15-01
     const auto myFinal = finalPath (h.h);
     for (const auto& o : roots_)
     {
@@ -538,6 +556,7 @@ Status RootRegistry::revalidate() const
 {
     RootRegistry fresh;
     fresh.offline_ = offline_;                                               // N11 SLD-G1a-017: offline identities too
+    fresh.seenTargets_ = seenTargets_;                                       // N20 R16-03
     for (const auto& r : roots_)
     {
         Handle h = openRootDir (r.path);
@@ -1527,7 +1546,7 @@ Status RootRegistry::add (const std::string& id, const std::string& path, RootKi
     const Root r { id, path, kind, identityOf (st) };
     const auto mine = ancestorIdentities (path);
     if (isWritable (kind))
-        if (auto c = writableClearOfOffline (mine, path, offline_); ! c.ok) return c;   // N20 R15-01
+        if (auto c = writableClearOfOffline (mine, path, offline_, seenTargets_); ! c.ok) return c;   // N20 R15-01
     for (const auto& o : roots_)
     {
         if (isWritable (o.kind) == isWritable (kind)) continue;
@@ -1570,6 +1589,7 @@ Status RootRegistry::revalidate() const
 {
     RootRegistry fresh;
     fresh.offline_ = offline_;                                               // N11 SLD-G1a-017: offline identities too
+    fresh.seenTargets_ = seenTargets_;                                       // N20 R16-03
     for (const auto& r : roots_)
     {
         struct stat lst {};
@@ -2285,7 +2305,7 @@ Status RootRegistry::addOfflineLink (const std::string& id, const std::string& p
 {
     Root o { id, path, kind, {}, {} }; o.followLink = true;
     offline_.push_back (o);                                                  // kept whatever happens below
-    FileIdentity now; const bool resolved = resolvedIdentityImpl (path, now);
+    FileIdentity now; const bool resolved = offlineIdentityNow (o, now, &seenTargets_);
     const auto me = normPathText (path);
     for (const auto& w : roots_)
     {
@@ -2300,7 +2320,8 @@ Status RootRegistry::addOfflineLink (const std::string& id, const std::string& p
 bool RootRegistry::isProtected (const FileIdentity& id) const
 {
     for (const auto& r : roots_) if (! isWritable (r.kind) && r.identity == id) return true;
-    for (const auto& o : offline_) { FileIdentity now; if (offlineIdentityNow (o, now) && now == id) return true; }   // N20 R15-01
+    for (const auto& o : offline_) { FileIdentity now; if (offlineIdentityNow (o, now, &seenTargets_) && now == id) return true; }   // N20 R15-01
+    for (const auto& t : seenTargets_) if (t == id) return true;                                                              // N20 R16-03
     return false;
 }
 

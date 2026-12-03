@@ -314,7 +314,7 @@ fs::Status AppModel::addSource (const std::string& path, SameAs choice)
     for (const auto& o : off)
     {
         auto endsWith = [&] (const char* suf) { const std::string x (suf); return o.id.size() >= x.size() && o.id.compare (o.id.size() - x.size(), x.size(), x) == 0; };
-        if (o.identity != ident || o.kind != fs::RootKind::Source || endsWith ("-previous") || endsWith ("-at-path")) continue;   // not saved sources
+        if (o.identity != ident || o.kind != fs::RootKind::Source || endsWith ("-previous") || endsWith ("-at-path") || endsWith ("-follow")) continue;   // not saved sources
         {   // N20 R1-08: a sector clone keeps the serial number and file ids but not the volume GUID - asked, never merged
             std::vector<store::Row> g; ud_.db().query ("SELECT volume_guid FROM roots WHERE id = ?", { o.id }, g);
             const std::string saved = ! g.empty() && std::holds_alternative<std::string> (g[0][0]) ? std::get<std::string> (g[0][0]) : std::string();

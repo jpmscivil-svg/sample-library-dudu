@@ -61,7 +61,7 @@ std::string header (const fsys::path& p)
 
 // one store, read only: file states, then the bootstrap snapshot (memory copy; nothing written)
 mj::Value store (fs::RootRegistry& reg, const fsys::path& dir, const std::string& name, bool& ok, std::vector<std::string>& advice,
-                std::vector<store::Row>* savedRootRows = nullptr, bool* savedRootsRead = nullptr)
+                std::vector<store::Row>* savedRootRows = nullptr, bool* savedRootsRead = nullptr, std::string* boundsExceeded = nullptr)
 {
     mj::Value s = mj::Value::object();
     const auto main = dir / name;
@@ -102,9 +102,25 @@ mj::Value store (fs::RootRegistry& reg, const fsys::path& dir, const std::string
             std::vector<store::Row> cols;
             db.query ("SELECT name FROM pragma_table_info('roots')", {}, cols);
             bool hasId = false; for (auto& c : cols) hasId |= ! c.empty() && std::holds_alternative<std::string> (c[0]) && std::get<std::string> (c[0]) == "fs_volume";
-            const auto q = db.query (hasId ? "SELECT id, path, kind, fs_volume, fs_id_hi, fs_id_lo FROM roots ORDER BY added_at LIMIT 100001"
-                                           : "SELECT id, path, kind, NULL, NULL, NULL FROM roots ORDER BY added_at LIMIT 100001", {}, *savedRootRows);
-            if (savedRootsRead) *savedRootsRead = q.ok && savedRootRows->size() <= 100000;
+            // N20 R16-04: open()'s bootstrap bounds are measured FIRST (as open() does, in SQL); records beyond them are
+            // not read - the replay below is then given the measured figures, so it refuses exactly as a start would
+            std::vector<store::Row> sz;
+            const std::string idCols = hasId ? " + coalesce(length(CAST(fs_volume AS BLOB)), 0) + coalesce(length(CAST(fs_id_hi AS BLOB)), 0) + coalesce(length(CAST(fs_id_lo AS BLOB)), 0)" : "";
+            const auto qs = db.query ("SELECT count(*), coalesce(sum(coalesce(length(CAST(id AS BLOB)), 0) + coalesce(length(CAST(path AS BLOB)), 0) + coalesce(length(CAST(kind AS BLOB)), 0)" + idCols + "), 0),"
+                                      " coalesce(max(length(CAST(path AS BLOB))), 0) FROM roots", {}, sz);
+            auto num = [&] (size_t i) { return sz.size() == 1 && sz[0].size() == 3 && std::holds_alternative<std::int64_t> (sz[0][i]) ? std::get<std::int64_t> (sz[0][i]) : -1; };
+            if (qs.ok && num (0) >= 0 && (num (0) > 100000 || num (1) > (4ll << 20) || num (2) > (128ll << 10)))
+            {
+                savedRootRows->clear();
+                if (savedRootsRead) *savedRootsRead = true;
+                if (boundsExceeded) *boundsExceeded = "saved roots unreadable: saved_roots_exceed_bootstrap_limit (" + std::to_string (num (0)) + " roots, " + std::to_string (num (1)) + " bytes; refusing to start without their protection)";
+            }
+            else
+            {
+                const auto q = db.query (hasId ? "SELECT id, path, kind, fs_volume, fs_id_hi, fs_id_lo FROM roots ORDER BY added_at"
+                                               : "SELECT id, path, kind, NULL, NULL, NULL FROM roots ORDER BY added_at", {}, *savedRootRows);
+                if (savedRootsRead) *savedRootsRead = qs.ok && q.ok;
+            }
         }
         {   // N19 C / N20 R1-09: failed publications retained at export names, with their paths (never valid exports)
             std::vector<store::Row> ip; mj::Value ia = mj::Value::array();
@@ -207,8 +223,8 @@ Diagnosis diagnose (const std::string& dataDir, int verifyBackups)
         d.json = mj::write (rep); return d;
     }
     bool okU = true, okI = true;
-    std::vector<store::Row> savedRows; bool savedRead = false;
-    rep.set ("userdata", store (reg, dir, "userdata.sqlite", okU, d.advice, &savedRows, &savedRead));
+    std::vector<store::Row> savedRows; bool savedRead = false; std::string boundsExceeded;
+    rep.set ("userdata", store (reg, dir, "userdata.sqlite", okU, d.advice, &savedRows, &savedRead, &boundsExceeded));
     rep.set ("index", store (reg, dir, "index.sqlite", okI, d.advice));
     d.inUse = rep.get ("userdata").get ("state").s == "in_use" || rep.get ("index").get ("state").s == "in_use";
     if (d.inUse)
@@ -259,8 +275,8 @@ Diagnosis diagnose (const std::string& dataDir, int verifyBackups)
     bool rootsRefused = false, someNotUsed = false;
     if (okU && savedRead)
     {
-        fs::RootRegistry scratch = reg; std::vector<RootRow> notUsed; std::string why;
-        if (! registerSavedRoots (scratch, savedRows, notUsed, why))
+        fs::RootRegistry scratch = reg; std::vector<RootRow> notUsed; std::string why = boundsExceeded;
+        if (! boundsExceeded.empty() || ! registerSavedRoots (scratch, savedRows, notUsed, why))
         {
             rootsRefused = true;
             rep.set ("saved_roots", str ("the app will not start with this library: " + why));
@@ -329,7 +345,7 @@ Diagnosis diagnose (const std::string& dataDir, int verifyBackups)
 namespace
 {
 // the roots a backup records (every kind): path and, when recorded, identity (volume + file id)
-struct SavedRoot { std::string path; bool haveId = false; fs::FileIdentity id; };
+struct SavedRoot { std::string path; bool haveId = false; fs::FileIdentity id; std::string rid, kind; };
 std::vector<SavedRoot> savedRoots (const std::string& json, bool* ok = nullptr)
 {
     // N20 R6-05: only the roots table is read (the whole-document parse was most of recover's memory)
@@ -337,11 +353,12 @@ std::vector<SavedRoot> savedRoots (const std::string& json, bool* ok = nullptr)
     std::vector<SavedRoot> out; std::vector<std::string> cols; std::vector<mj::Value> rows;
     if (ok) *ok = false;
     if (! store::UserData::backupTable (json, "roots", cols, rows).ok) return out;
-    int cp = -1, cv = -1, ch = -1, cl = -1;
+    int cp = -1, cv = -1, ch = -1, cl = -1, ci = -1, ck = -1;
     for (size_t i = 0; i < cols.size(); ++i)
     {
         const auto& n = cols[i];
         if (n == "path") cp = (int) i; else if (n == "fs_volume") cv = (int) i; else if (n == "fs_id_hi") ch = (int) i; else if (n == "fs_id_lo") cl = (int) i;
+        else if (n == "id") ci = (int) i; else if (n == "kind") ck = (int) i;
     }
     if (cp < 0) return out;
     if (ok) *ok = true;
@@ -349,6 +366,9 @@ std::vector<SavedRoot> savedRoots (const std::string& json, bool* ok = nullptr)
     {
         SavedRoot sr;
         if ((size_t) cp < r.a.size() && r.a[(size_t) cp].type == mj::Type::String) sr.path = r.a[(size_t) cp].s;
+        // N20 R16-01: id and kind too (for the start-up replay); an unknown kind stays protected ("source")
+        sr.rid = ci >= 0 && (size_t) ci < r.a.size() && r.a[(size_t) ci].type == mj::Type::String ? r.a[(size_t) ci].s : "saved-" + std::to_string (out.size());
+        sr.kind = ck >= 0 && (size_t) ck < r.a.size() && r.a[(size_t) ck].type == mj::Type::String ? r.a[(size_t) ck].s : std::string ("source");
         if (cv >= 0 && ch >= 0 && cl >= 0 && (size_t) std::max ({ cv, ch, cl }) < r.a.size() && r.a[(size_t) cv].type == mj::Type::Int)
         { sr.haveId = true; sr.id = { (std::uint64_t) r.a[(size_t) cv].i, (std::uint64_t) r.a[(size_t) ch].i, (std::uint64_t) r.a[(size_t) cl].i }; }
         out.push_back (sr);
@@ -362,8 +382,27 @@ bool insideSavedRoot (const std::string& path, const std::vector<SavedRoot>& roo
     // N20 R3-07 / R4-02: fail CLOSED. Unless the folder is reached without a final link AND its whole ancestor chain to
     // the volume root can be read, it is NOT proven to lie outside the saved roots, so it is treated as inside one.
     if (! fs::identityChainProven (path, parentOfNewFolder)) { which = "(location not provable: a link, or an ancestor that cannot be read: " + path + ")"; return true; }
+    auto norm = [] (std::string x)
+    {
+        for (auto& c : x) { if (c == '\\') c = '/';
+#ifdef _WIN32
+                            c = (char) std::tolower ((unsigned char) c);
+#endif
+                          }
+        while (x.size() > 1 && x.back() == '/') x.pop_back();
+        return x;
+    };
+    const auto me = norm (path);
     for (auto& r : roots)
+    {
         if ((! r.path.empty() && fs::insideByIdentity (path, r.path)) || (r.haveId && fs::insideIdentity (path, r.id))) { which = r.path; return true; }
+        if (r.path.empty()) continue;
+        // N20 R16-01: where the saved path LEADS now (a link at any level of it - a library moved with a link left behind)
+        if (fs::FileIdentity t; fs::resolvedIdentity (r.path, t) && fs::insideIdentity (path, t)) { which = r.path + " (where it leads now)"; return true; }
+        // and by path text: at or below the saved path (a write through the old path lands in whatever is there now)
+        const auto them = norm (r.path);
+        if (me == them || (me.size() > them.size() && me.compare (0, them.size(), them) == 0 && (them == "/" || me[them.size()] == '/'))) { which = r.path; return true; }
+    }
     return false;
 }
 // a backup is verified by the restore's own checks without writing anything (N20 R7-05/06: validate-only, streamed - no
@@ -441,6 +480,21 @@ RecoverResult recoverInto (const std::string& backupFile, const std::string& new
             // identity); a swap between this check and the open is refused by the store's own identity validation
             const auto* pinned = reg.find ("data");
             if (! pinned || ! fs::insideIdentity (newDataDirN, pinned->identity)) { r.error = "target_changed"; r.detail = newDataDirN; undo(); return r; }
+            // N20 R16-01: the backup's saved roots registered exactly as a session start would (shared function), then
+            // the target as that session's data root - recover never accepts a place a start would refuse
+            {
+                std::vector<store::Row> rows;
+                for (auto& sr : saved)
+                {
+                    store::Row row { sr.rid, sr.path, sr.kind };
+                    if (sr.haveId) { row.push_back ((std::int64_t) sr.id.volume); row.push_back ((std::int64_t) sr.id.idHigh); row.push_back ((std::int64_t) sr.id.idLow); }
+                    else { row.push_back (std::monostate {}); row.push_back (std::monostate {}); row.push_back (std::monostate {}); }
+                    rows.push_back (std::move (row));
+                }
+                fs::RootRegistry scratch; std::vector<RootRow> notUsed; std::string why;
+                if (! registerSavedRoots (scratch, rows, notUsed, why)) { r.error = "target_location_unresolved"; r.detail = why + " - reconnect that folder, then recover again"; undo(); return r; }
+                if (auto t = scratch.add ("recover-target", newDataDirN, fs::RootKind::Data); ! t.ok) { r.error = "target_inside_saved_root"; r.detail = newDataDirN + " / " + t.error + " " + t.detail; undo(); return r; }
+            }
             pinnedId = pinned->identity; havePinned = true;
         }
         store::UserData u;

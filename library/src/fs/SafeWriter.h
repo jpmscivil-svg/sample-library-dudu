@@ -116,6 +116,7 @@ public:
 private:
     std::vector<Root> roots_;
     std::vector<Root> offline_;
+    mutable std::vector<FileIdentity> seenTargets_;   // N20 R16-03: identities followLink entries resolved to (session)
 };
 
 // Supplies the bytes of a new file: fills buf (capacity cap) and returns the count, 0 at the end, -1 on a read error.

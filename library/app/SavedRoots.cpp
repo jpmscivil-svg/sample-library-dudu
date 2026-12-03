@@ -54,6 +54,8 @@ bool registerSavedRoots (fs::RootRegistry& reg, std::vector<store::Row> rows, st
                 reg.remove (id);
                 if (auto o = reg.addOffline (id + "-at-path", path, kindE, now); ! o.ok) return unresolved (o);
                 if (auto o = reg.addOffline (id + "-previous", path, kindE, saved); ! o.ok) return unresolved (o);
+                // N20 R16-02: and whatever the saved path leads to at every check (a link at any level of it)
+                if (auto o = reg.addOfflineLink (id + "-follow", path, kindE); ! o.ok) return unresolved (o);
                 failed.push_back ({ id, path, kind, "replaced by another folder (both protected; not indexed)" });
                 continue;
             }
@@ -74,6 +76,9 @@ bool registerSavedRoots (fs::RootRegistry& reg, std::vector<store::Row> rows, st
         if (unavailable && haveSaved)
         {
             if (auto o = reg.addOffline (id, path, kindE, saved); ! o.ok) return unresolved (o);
+            // N20 R16-02: a saved path that does not open NOW may lead somewhere later in the session (a drive connected,
+            // a link one level up whose target appears): protected as resolved at every check
+            if (auto o = reg.addOfflineLink (id + "-follow", path, kindE); ! o.ok) return unresolved (o);
             failed.push_back ({ id, path, kind, "offline (still protected)" }); continue;
         }
         // N20 R14-02: a protected folder REPLACED BY A LINK (e.g. a library moved to another drive with a junction left
@@ -84,7 +89,7 @@ bool registerSavedRoots (fs::RootRegistry& reg, std::vector<store::Row> rows, st
         {   // N20 R15-03: the saved identity under the root's OWN id (so re-adding the moved folder relabels it and its
             // data follows); N20 R15-01: the link's target is protected as resolved at every check, not once at start
             if (auto o = reg.addOffline (id, path, kindE, saved); ! o.ok) return unresolved (o);
-            if (auto o = reg.addOfflineLink (id + "-at-path", path, kindE); ! o.ok) return unresolved (o);
+            if (auto o = reg.addOfflineLink (id + "-follow", path, kindE); ! o.ok) return unresolved (o);
             failed.push_back ({ id, path, kind, "replaced by a link or file (" + s.error + "; protected; not indexed)" });
             continue;
         }
