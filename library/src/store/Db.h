@@ -98,6 +98,7 @@ public:
     // record was written. Call once, right after open(), before migrations or any other write.
     DbResult enableCommitIntent();
     bool commitIntentEnabled() const;
+    std::string writesDisabled() const;      // N20 R21-05: non-empty = this session writes nothing (why)
     // the parsed record (shared with the bootstrap snapshot and the tests)
     struct IntentRecord { bool valid = false, headerPresent = false; std::uint64_t walEnd = 0; std::uint32_t salt1 = 0, salt2 = 0; std::uint64_t seq = 0; };
     static bool parseIntent (const std::uint8_t* bytes, size_t n, IntentRecord& out);

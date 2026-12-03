@@ -89,7 +89,9 @@ mj::Value store (fs::RootRegistry& reg, const fsys::path& dir, const std::string
     if (! r.ok && r.message == "store_in_use") { s.set ("state", str ("in_use")); ok = false; return s; }
     // N20 bounded saves (design v2 4.4): the index is not protected by a commit-intent record (it is a rebuildable cache
     // that SQLite's own recovery repairs at the next start: an interrupted write is dropped there) - reported, not a fault
-    if (! r.ok && name == "index.sqlite" && r.message.rfind ("wal_unverifiable", 0) == 0)
+    // N20 R21-04: only a tail of UNCOMMITTED frames (no later frame claims a commit) is an interrupted write; a tail in
+    // which a frame claims a commit may hide lost committed index events - reported as unreadable (fail closed)
+    if (! r.ok && name == "index.sqlite" && r.message.rfind ("wal_unverifiable", 0) == 0 && r.message.find ("[uncommitted frames only]") != std::string::npos)
     {
         s.set ("state", str ("interrupted_write")); s.set ("detail", str (r.message));
         advice.push_back ("Note: the index ends with an unfinished write (most likely a save interrupted by a crash or power cut). The app's start-up drops it; the next indexing pass checks the sources again. The index is a rebuildable cache - your tags, favourites, ratings and collections are kept in the user data, which is checked separately.");

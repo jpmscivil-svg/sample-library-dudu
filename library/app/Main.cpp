@@ -63,7 +63,12 @@ public:
             status.setText (rel.empty() ? "backup failed: " + juce::String (err) : "user data backed up: " + juce::String (rel), juce::dontSendNotification);
         };
         scan.onClick = [this] { startScan(); };
-        cancel.onClick = [this] { model.cancelScan(); status.setText ("cancelling...", juce::dontSendNotification); };
+        cancel.onClick = [this]
+        {   // N20 R21-03: during indexing Cancel stops the scan; while index changes are applied it pauses them after the
+            // current batch (they resume at the next indexing or start)
+            if (scanThread.joinable()) { model.cancelScan(); status.setText ("cancelling...", juce::dontSendNotification); }
+            else if (model.applyStatus().running) { model.cancelApply(); status.setText ("pausing the index changes after the current batch...", juce::dontSendNotification); }
+        };
         cancel.setEnabled (false);
         // Discover controls
         search.setTextToShowWhenEmpty ("Search paths (words)", juce::Colours::grey);
@@ -245,6 +250,7 @@ private:
         if (scanThread.joinable()) { std::lock_guard<std::mutex> g (progressMu); status.setText ("indexing: " + progressText, juce::dontSendNotification); return; }
         {   // N20 bounded saves: index changes in progress (or not applied), then the result of the run once
             const auto as = model.applyStatus();
+            cancel.setEnabled (as.running);                     // N20 R21-03: Cancel pauses the background apply
             if (as.running) { status.setText (juce::String (model.applyStatusText()), juce::dontSendNotification); return; }
             if (as.runs != shownApplyRuns)
             {

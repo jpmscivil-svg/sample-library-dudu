@@ -16,6 +16,9 @@ void ApplyRunner::request()
     cv_.notify_all();
 }
 
+void ApplyRunner::setOnChange (std::function<void()> f) { std::lock_guard<std::mutex> g (mu_); onChange_ = std::move (f); }
+void ApplyRunner::notify() { std::function<void()> f; { std::lock_guard<std::mutex> g (mu_); f = onChange_; } if (f) f(); }
+
 void ApplyRunner::cancel() { cancel_.store (true); }
 
 void ApplyRunner::stop()
@@ -54,14 +57,14 @@ void ApplyRunner::loop()
             ApplyControl ctl = control;
             auto userCancel = control.cancelled;
             ctl.cancelled = [this, userCancel] { return cancel_.load() || (userCancel && userCancel()); };
-            ctl.progress = [this] (std::int64_t d, std::int64_t t) { done_.store (d); total_.store (t); if (onChange) onChange(); };
+            ctl.progress = [this] (std::int64_t d, std::int64_t t) { done_.store (d); total_.store (t); notify(); };
             if (auto r = applyIndexEvents (ud_, idx->db(), rep, ctl); ! r.ok) err = r.message;
         }
         {
             std::lock_guard<std::mutex> g (mu_);
             running_.store (false); ++runs_; error_ = err; last_ = rep; last_.error = err;
         }
-        if (onChange) onChange();
+        notify();
     }
     idx.reset();
 }

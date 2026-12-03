@@ -175,6 +175,7 @@ bool AppModel::openImpl (const std::string& dataDir, const std::string& exePath,
     }
     // 2. writable stores, only now
     if (auto r = ud_.open (reg_, "data"); ! r.ok) { error = "user data: " + r.message; return false; }
+    const std::string readOnly = ud_.db().writesDisabled();     // N20 R21-05: disk full at open - the library opens read only
     if (! storeLock_)
     {   // a store created by this session: take the session lock now (a second instance is refused from here on)
         std::string le;
@@ -242,17 +243,22 @@ bool AppModel::openImpl (const std::string& dataDir, const std::string& exePath,
     if (auto r = scan::ensureIndexInstance (idx_); ! r.ok) startNote_ = "index events not applied yet (retried after the next indexing): " + r.message;
     else if (backgroundApply)
     {   // design v2 4.3: in the background - the window opens at once; an interrupted apply resumes where it stopped
-        applier_ = std::make_unique<scan::ApplyRunner> (ud_, [this] (std::string& e) -> std::unique_ptr<store::Index>
+        // N20 R21-06: the runner's index connection is opened HERE, on this thread (the registry is not thread safe and
+        // the UI thread changes it); the runner thread takes it over and is its only user from then on
+        auto ix = std::make_shared<std::unique_ptr<store::Index>> (std::make_unique<store::Index>());
+        if (auto r = (*ix)->open (reg_, "data"); ! r.ok) { startNote_ = "index changes not applied yet: index (apply connection): " + r.message; ix->reset(); }
+        else if (auto q = (*ix)->db().exec ("PRAGMA query_only = 1"); ! q.ok) { startNote_ = "index changes not applied yet: index (apply connection): " + q.message; ix->reset(); }
+        applier_ = std::make_unique<scan::ApplyRunner> (ud_, [ix] (std::string& e) -> std::unique_ptr<store::Index>
         {
-            auto ix = std::make_unique<store::Index>();
-            if (auto r = ix->open (reg_, "data"); ! r.ok) { e = "index (apply connection): " + r.message; return nullptr; }
-            if (auto r = ix->db().exec ("PRAGMA query_only = 1"); ! r.ok) { e = "index (apply connection): " + r.message; return nullptr; }
-            return ix;
+            if (*ix) return std::move (*ix);
+            e = "the index connection for applying index changes is unavailable; restart the app";
+            return nullptr;
         });
-        applier_->onChange = applyListener_;
+        applier_->setOnChange (applyListener_);
         applier_->request();
     }
     else { scan::FollowReport fr; if (auto r = scan::applyIndexEvents (ud_, idx_, fr); ! r.ok) startNote_ = "index events not applied yet (retried after the next indexing): " + r.message; }
+    if (! readOnly.empty()) startNote_ = "Your library is open READ ONLY for this session: " + readOnly + ". Everything saved before is intact; free some disk space and restart to make changes.";
     return true;
 }
 
@@ -450,14 +456,19 @@ void AppModel::cancelScan()
 
 void AppModel::requestApply() { if (applier_) applier_->request(); }
 void AppModel::cancelApply() { if (applier_) applier_->cancel(); }
-void AppModel::setApplyListener (std::function<void()> f) { applyListener_ = std::move (f); if (applier_) applier_->onChange = applyListener_; }
+void AppModel::setApplyListener (std::function<void()> f) { applyListener_ = std::move (f); if (applier_) applier_->setOnChange (applyListener_); }
 scan::ApplyRunner::Status AppModel::applyStatus() const { return applier_ ? applier_->status() : scan::ApplyRunner::Status {}; }
-std::string AppModel::applyStatusText() const
+std::string AppModel::applyStatusText()
 {
     if (! applier_) return {};
     const auto s = applier_->status();
     if (s.running)
-        return "Applying index changes: " + std::to_string (s.done) + " of " + std::to_string (s.total) + "; resumes automatically if interrupted";
+    {   // N20 R21-03: with the phase of the scan's events being applied (from the durable cursor)
+        scan::ApplyProgress p; std::string phase;
+        if (scan::applyProgress (ud_, p).ok && p.inProgress)
+            phase = p.phase == "R" ? " (replaced files)" : p.phase == "A" ? " (ambiguous moves)" : p.phase == "M" ? " (moves)" : "";
+        return "Applying index changes" + phase + ": " + std::to_string (s.done) + " of " + std::to_string (s.total) + "; resumes automatically if interrupted (Cancel pauses it)";
+    }
     if (! s.error.empty()) return "index changes not applied yet (retried after the next indexing): " + s.error;
     return {};
 }

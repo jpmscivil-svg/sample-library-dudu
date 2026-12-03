@@ -58,7 +58,7 @@ public:
     void requestApply();                                // coalesced; no-op without backgroundApply
     void cancelApply();                                 // between batches; resumes at the next requestApply()
     scan::ApplyRunner::Status applyStatus() const;
-    std::string applyStatusText() const;                // "" when nothing is pending
+    std::string applyStatusText();                      // "" when nothing is pending
     void setApplyListener (std::function<void()> f);    // runner thread; set before open()
     const std::string& startNote() const { return startNote_; }   // N20 R20-01: something the owner should know after open
 

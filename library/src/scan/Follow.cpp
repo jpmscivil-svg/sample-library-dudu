@@ -450,7 +450,12 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Db& ix, FollowRepo
         }
         // 1. plan from the index (the user-data store is not locked meanwhile)
         BatchPlan bp;
-        if (auto r = planBatch (ix, instS, s, budget, mp, bp); ! r.ok) return r;
+        {   // N20 R21-01: the whole plan (the unit's end, its events, its move components) from ONE index snapshot - a
+            // scan committing meanwhile can never put its events inside the unit being planned
+            store::Db::ReadTx snap (ix);
+            if (! snap.beginResult().ok) return snap.beginResult();
+            if (auto r = planBatch (ix, instS, s, budget, mp, bp); ! r.ok) return r;
+        }
         if (bp.steps.empty()) return {};
         // 2. one user-data transaction
         FollowReport part;
@@ -514,9 +519,9 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Db& ix, FollowRepo
         if (out.applied > total) total = out.applied;
         if (ctl.progress) ctl.progress (out.applied, total);
         if (ctl.fixedBatch <= 0)
-        {   // ~targetMs of work per batch (the commit excluded): proportional, halfway, within [16, 20000]
+        {   // ~targetMs of work per batch (the commit excluded): proportional, halfway, within [16, 1000] (design 4.2)
             const std::int64_t want = workMs <= 0 ? budget * 2 : budget * ctl.targetMs / workMs;
-            budget = std::clamp<std::int64_t> ((budget + want) / 2, 16, 20000);
+            budget = std::clamp<std::int64_t> ((budget + want) / 2, 16, 1000);
         }
     }
 }

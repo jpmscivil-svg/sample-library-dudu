@@ -197,6 +197,21 @@ int n20bChild (int argc, char** argv)
         if (std::atoll (argv[5]) == -2) _exit (0);                             // completed; ends before any close/checkpoint
         return 0;
     }
+    // n20b-index-kill <data> <k>: a large index transaction killed at its k-th WAL write (an interrupted index save)
+    if (argc >= 5 && std::string (argv[2]) == "n20b-index-kill")
+    {
+        auto& c = sldt::faultvfs::config();
+        if (! sldt::faultvfs::install()) return 70;
+        fs::RootRegistry reg; if (! reg.add ("data", argv[3], fs::RootKind::Data).ok) return 71;
+        store::Index idx; if (! idx.open (reg, "data").ok) return 72;
+        c.exitAtWalWrite.store (c.walWrites.load() + std::atoll (argv[4]));
+        auto& d = idx.db();
+        if (! d.exec ("BEGIN").ok) return 73;
+        const std::string pad (900, 'y');
+        for (int i = 0; i < 20000; ++i) d.run ("INSERT INTO meta (key, value) VALUES (?, ?)", { "n20b-" + std::to_string (i), pad });
+        if (! d.exec ("COMMIT").ok) return 74;
+        return 0;
+    }
     return prevN20bChild ? prevN20bChild (argc, argv) : 64;
 }
 struct InstallN20bChild { InstallN20bChild() { prevN20bChild = sldt::childEntry; sldt::childEntry = &n20bChild; } } installN20bChild;
@@ -774,4 +789,24 @@ TEST (N20B, R20ScaleRenameIsAppliedInTheBackgroundWithinBudgets)
 #else
     sldt::skip ("Release Linux measurement (forked child, VmHWM)");
 #endif
+}
+
+// N20 R21-04 (the positive case): an index save interrupted by a kill (uncommitted frames only: spilled pages, or a commit
+// cut short) is reported by diagnose as an interrupted write that the next start drops - the library stays "healthy";
+// the negative case (damage in a committed frame) is ReviewR21.DiagnoseDoesNotPassADamagedCommittedIndexFrame...
+TEST (N20B, DiagnoseReportsAnInterruptedIndexSaveAsSuch)
+{
+    const auto base = fsys::path (sldt::tempDir ("n20b-idxkill"));
+    { app::AppModel m; std::string e; CHECK (m.open (s8 (base / "Data"), SLD_TEST_WORKER_EXE, e)); }
+    const int rc = runChild ("n20b-index-kill " + q (base / "Data") + " 400", base / "child.txt");
+    std::error_code ec;
+    sldt::note ("child_rc", std::to_string (rc) + ", index wal " + std::to_string ((long long) fsys::file_size (base / "Data" / "index.sqlite-wal", ec)) + " bytes");
+    const auto d = app::diagnose (s8 (base / "Data"));
+    std::string adv; for (auto& a : d.advice) adv += a + " || ";
+    sldt::note ("advice", adv);
+    CHECK (rc == 9);
+    CHECK (d.json.find ("interrupted_write") != std::string::npos);
+    CHECK (d.healthy);
+    { app::AppModel m; std::string e; CHECK (m.open (s8 (base / "Data"), SLD_TEST_WORKER_EXE, e)); }   // and the app starts
+    fsys::remove_all (base, ec);
 }

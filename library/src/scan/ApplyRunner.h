@@ -40,7 +40,7 @@ public:
         FollowReport last;          // totals of the last finished run
     };
     Status status() const;
-    std::function<void()> onChange; // called on the runner thread after each batch and at the end of a run (set before request)
+    void setOnChange (std::function<void()> f);   // called on the runner thread after each batch and at the end of a run
     ApplyControl control;           // targetMs / test hooks (set before the first request)
 
 private:
@@ -55,6 +55,8 @@ private:
     int runs_ = 0;
     std::string error_;
     FollowReport last_;
+    std::function<void()> onChange_;   // guarded by mu_ (N20 R21-07); the runner calls a copy
+    void notify();
     std::thread thread_;
 };
 } // namespace sld::scan
