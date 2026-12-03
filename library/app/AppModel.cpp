@@ -61,7 +61,15 @@ bool AppModel::open (const std::string& dataDir, const std::string& exePath, std
     }
     if (! fsys::exists (p8 (dataDir_), ec)) fsys::create_directory (p8 (dataDir_), ec);   // the data root itself only (its parent must exist)
     if (ec) { error = "cannot create the data folder: " + ec.message(); return false; }
-    if (auto s = reg_.add ("data", dataDir_, fs::RootKind::Data); ! s.ok) { error = "data folder refused: " + s.error + " " + s.detail; return false; }
+    if (auto s = reg_.add ("data", dataDir_, fs::RootKind::Data); ! s.ok)
+    {   // N20 R10-03/R10-07: say what to do, not only what failed
+        error = "data folder refused: " + s.error + " " + s.detail;
+        if (s.error == "location_not_provable")
+            error += " - the folder is on a location the app cannot prove is outside your sample folders (a mounted disk image, a"
+                     " virtual or network disk, or a folder mounted inside it). Nothing was changed. Run --diagnose on it to see"
+                     " its backups, then --recover the newest one into a folder on an ordinary local disk.";
+        return false;
+    }
     writer_ = std::make_unique<fs::SafeWriter> (reg_);
     // 1. bootstrap protection from the saved roots (read-only)
     const bool haveStore = fsys::exists (p8 (dataDir_) / "userdata.sqlite", ec);
@@ -156,7 +164,8 @@ bool AppModel::open (const std::string& dataDir, const std::string& exePath, std
             // N20 R1-14: a saved export/assets folder whose volume is no longer supported (exFAT, network, OneDrive...)
             // is unavailable - never written - and the app still starts. Writable roots are not protected roots.
             const bool unsupportedVolume = s.error == "unsupported_filesystem" || s.error == "unsupported_volume_features" || s.error == "no_stable_file_ids"
-                                        || s.error == "network_volume_unsupported" || s.error == "cloud_or_placeholder_folder_unsupported" || s.error == "cloud_sync_folder_unsupported";
+                                        || s.error == "network_volume_unsupported" || s.error == "cloud_or_placeholder_folder_unsupported" || s.error == "cloud_sync_folder_unsupported"
+                                        || s.error == "location_not_provable";   // N20 R10-03: unavailable, not fatal
             if (unsupportedVolume && ! protectedKind) { failed_.push_back ({ id, path, kind, "unavailable: " + s.error + " (not written)" }); continue; }
             error = "protection unresolved for saved " + kind + " root " + path + ": " + s.error + " " + s.detail;
             return false;                                                   // fail closed

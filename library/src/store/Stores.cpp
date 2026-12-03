@@ -579,9 +579,34 @@ struct ConstraintCheck
 {
     struct Fk { int col; std::string parent, parentCol; };
     std::map<std::string, int> intPk;                                 // table -> its INTEGER PRIMARY KEY column
+    // N20 R10-06: duplicate PRIMARY KEY / UNIQUE values, memory-bounded: 8-byte key hashes up to kMaxKeyHashes in total
+    // (beyond that duplicates are left to the restore and the verdict says so); a hash collision is confirmed exactly by
+    // a second pass over the affected tables, so it can never refuse a valid backup.
+    static constexpr std::size_t kMaxKeyHashes = 2'000'000;   // keys AND parent values together: <= 16 MB (R10-04)
+    struct KeySet { std::vector<int> cols; std::vector<std::uint64_t> hashes; };
+    std::map<std::string, std::vector<KeySet>> keys;
+    std::size_t keyHashes = 0; bool dupUnchecked = false;
+    static std::string keyText (const KeySet& k, const mj::Value& rr, bool& anyNull)
+    {
+        std::string key; anyNull = false;
+        for (int c : k.cols) { if (c < 0) continue; if (rr.a[(size_t) c].type == mj::Type::Null) anyNull = true; key += mj::write (rr.a[(size_t) c]); key += '\x1f'; }
+        return key;
+    }
+    std::map<std::string, std::vector<std::pair<size_t, std::uint64_t>>> suspects;   // table -> (key set, hash) seen twice
+    // beyond the cap nothing more is collected: duplicates AND references are left to the restore (the verdict says so)
+    void dropHashes()
+    {
+        dupUnchecked = true;
+        for (auto& [tt, l] : keys) for (auto& kk : l) std::vector<std::uint64_t>().swap (kk.hashes);
+        for (auto& [pc, v] : parentHas) std::vector<std::uint64_t>().swap (v);
+        parentNeeds.clear();
+    }
     std::string nullIntPk;
     std::map<std::string, std::vector<Fk>> fks;                       // child table -> its foreign keys
-    std::map<std::string, std::set<std::string>> parentHas, parentNeeds;   // "table.col" -> values (as written)
+    // N20 R10-04: the parent values are kept as 64-bit hashes (8 bytes each; a std::set of strings was ~80 bytes per row)
+    std::map<std::string, std::vector<std::uint64_t>> parentHas;      // "table.col" -> hashes of the values seen
+    std::map<std::string, std::set<std::string>> parentNeeds;          // "table.col" -> distinct values referenced
+    static std::uint64_t h64 (const std::string& x) { std::uint64_t a = 1469598103934665603ULL; for (unsigned char c : x) a = (a ^ c) * 1099511628211ULL; return a ^ (a >> 31); }
     std::map<std::string, std::vector<std::string>> parentCols;       // parent table -> referenced columns
     void prepare (Db& db, const std::string& t, const std::vector<std::string>& cols)
     {
@@ -589,6 +614,15 @@ struct ConstraintCheck
         std::vector<Row> ti; db.query ("SELECT name, pk, upper(type) FROM pragma_table_info(?) ORDER BY pk", { t }, ti);
         std::vector<int> pk; for (auto& r : ti) if (std::get<std::int64_t> (r[1]) > 0) pk.push_back (idx (std::get<std::string> (r[0])));
         if (pk.size() == 1) for (auto& r : ti) if (std::get<std::int64_t> (r[1]) == 1 && std::get<std::string> (r[2]) == "INTEGER") intPk[t] = pk[0];
+        if (! pk.empty()) keys[t].push_back ({ pk, {} });
+        std::vector<Row> il; db.query ("SELECT name FROM pragma_index_list(?) WHERE \"unique\" = 1 AND origin = 'u' AND partial = 0", { t }, il);
+        for (auto& r : il)
+        {
+            std::vector<Row> ii; db.query ("SELECT name FROM pragma_index_info(?) ORDER BY seqno", { std::get<std::string> (r[0]) }, ii);
+            KeySet k; bool plain = true;
+            for (auto& c : ii) { if (! std::holds_alternative<std::string> (c[0])) { plain = false; break; } k.cols.push_back (idx (std::get<std::string> (c[0]))); }
+            if (plain) keys[t].push_back (std::move (k));
+        }
 
         std::vector<Row> fl; db.query ("SELECT \"from\", \"table\", \"to\" FROM pragma_foreign_key_list(?)", { t }, fl);
         for (auto& r : fl)
@@ -604,24 +638,44 @@ struct ConstraintCheck
     }
     void row (const std::string& t, const std::vector<std::string>& cols, const mj::Value& rr)
     {
-        // N20 R9-06: no per-row key hashes any more (they exceeded the memory budget on large valid backups). Duplicate
-        // keys are left to the restore itself, which then rolls back and removes everything it created.
+        if (! dupUnchecked)
+            for (auto& k : keys[t])
+            {
+                bool anyNull = false; const auto kt = keyText (k, rr, anyNull);
+                if (anyNull) continue;                                       // NULLs never collide in UNIQUE
+                k.hashes.push_back (h64 (kt));
+                if (++keyHashes > kMaxKeyHashes) { dropHashes(); break; }
+            }
         // N20 R9-07: an INTEGER PRIMARY KEY that is NULL would get an automatic id in the probe - refused explicitly
         if (auto ip = intPk.find (t); ip != intPk.end() && ip->second >= 0 && rr.a[(size_t) ip->second].type == mj::Type::Null) nullIntPk = t;
         if (auto it = parentCols.find (t); it != parentCols.end())
             for (auto& pc : it->second)
-                for (size_t i = 0; i < cols.size(); ++i) if (cols[i] == pc) parentHas[t + "." + pc].insert (mj::write (rr.a[i]));
-        if (auto it = fks.find (t); it != fks.end())
+                for (size_t i = 0; i < cols.size(); ++i)
+                    if (cols[i] == pc && ! dupUnchecked)
+                    {
+                        parentHas[t + "." + pc].push_back (h64 (mj::write (rr.a[i])));
+                        if (++keyHashes > kMaxKeyHashes) dropHashes();
+                    }
+        if (auto it = fks.find (t); it != fks.end() && ! dupUnchecked)
             for (auto& f : it->second)
                 if (f.col >= 0 && rr.a[(size_t) f.col].type != mj::Type::Null) parentNeeds[f.parent + "." + f.parentCol].insert (mj::write (rr.a[(size_t) f.col]));
     }
     std::string finish()
     {
         if (! nullIntPk.empty()) return "null_primary_key: " + nullIntPk;
+        if (! dupUnchecked)
+            for (auto& [t, list] : keys)
+                for (size_t ki = 0; ki < list.size(); ++ki)
+                {
+                    auto& h = list[ki].hashes; std::sort (h.begin(), h.end());
+                    for (size_t i = 1; i < h.size(); ++i) if (h[i] == h[i - 1] && (suspects[t].empty() || suspects[t].back() != std::make_pair (ki, h[i]))) suspects[t].push_back ({ ki, h[i] });
+                    std::vector<std::uint64_t>().swap (h);
+                }
         for (auto& [pc, need] : parentNeeds)
-        {
-            const auto& has = parentHas[pc];
-            for (auto& v : need) if (! has.count (v)) return "foreign_key_violation: " + pc + " " + v.substr (0, 40);
+        {   // (a hash collision could only let a missing parent pass here; the restore's own foreign-key check then refuses)
+            auto& has = parentHas[pc];
+            std::sort (has.begin(), has.end());
+            for (auto& v : need) if (! std::binary_search (has.begin(), has.end(), h64 (v))) return "foreign_key_violation: " + pc + " " + v.substr (0, 40);
         }
         return {};
     }
@@ -741,6 +795,28 @@ DbResult UserData::importJson (const std::string& json, const RestoreLimits& lim
     if (validateOnly)
     {   // nothing is kept: the probe transaction is rolled back when probeTx goes out of scope
         if (auto e = cc.finish(); ! e.empty()) return { false, 0, e };
+        // N20 R10-06: confirm suspected duplicates exactly (second pass over only the affected tables)
+        for (auto& [t, sus] : cc.suspects)
+        {
+            size_t ti = 0; while (ti < names.size() && names[ti] != t) ++ti;
+            if (ti == names.size()) continue;
+            std::map<size_t, std::set<std::uint64_t>> want; for (auto& [ki, h] : sus) want[ki].insert (h);
+            std::map<size_t, std::set<std::string>> seenKeys;
+            std::string dup; JScan rs (json);
+            rs.elements (rowSpans[ti].first, rowSpans[ti].second, [&] (size_t b, size_t en) -> bool
+            {
+                mj::Value rr; std::string pe; if (! mj::parse (json.substr (b, en - b), rr, pe)) return false;
+                for (auto& [ki, hs] : want)
+                {
+                    bool anyNull = false; const auto kt = ConstraintCheck::keyText (cc.keys[t][ki], rr, anyNull);
+                    if (anyNull || ! hs.count (ConstraintCheck::h64 (kt))) continue;
+                    if (! seenKeys[ki].insert (kt).second) { dup = t; return false; }
+                }
+                return true;
+            });
+            if (! dup.empty()) return { false, 0, "duplicate_key: " + dup };
+        }
+        if (cc.dupUnchecked) return { true, 0, "duplicate_keys_unchecked" };   // and references
         return {};
     }
     Db::Tx tx (db_);

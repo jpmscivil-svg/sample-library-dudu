@@ -309,7 +309,14 @@ bool identityChainProvenImpl (const std::string& path)
         // N20 R9-03: also virtual-bus (ImDisk-style drivers), iSCSI (may loop back to a VHDX) and unknown bus types. Volumes
         // that present as ordinary disks while backed by a file (e.g. encrypted file containers) cannot be told apart
         // here - disclosed as the boundary of what the app can observe.
-        if (dd->BusType == BusTypeFileBackedVirtual || dd->BusType == BusTypeVirtual || dd->BusType == BusTypeiScsi || dd->BusType == BusTypeUnknown) return false;
+        // N20 R10-08: an ALLOW-list of physical bus types (any other or unrecognised value is not provable)
+        switch (dd->BusType)
+        {
+            case BusTypeScsi: case BusTypeAtapi: case BusTypeAta: case BusType1394: case BusTypeSsa: case BusTypeFibre:
+            case BusTypeUsb: case BusTypeRAID: case BusTypeSas: case BusTypeSata: case BusTypeSd: case BusTypeMmc:
+            case BusTypeNvme: case BusTypeSpaces: case BusTypeUfs: break;
+            default: return false;
+        }
     }
     for (int depth = 0; depth < 4096 && ! p.empty(); ++depth)
     {
@@ -1240,7 +1247,7 @@ bool mountRootIsWhole (const std::string& path)
     // N20 R7-02/R8-02: only local block filesystems on a real device are provable - an ALLOW-list (a deny-list missed
     // types), and never one backed by a file (loop) or a network block device: its writes would land in a file that may
     // itself sit inside a source (an image file mounted from a sample library).
-    auto stacked = [&ms] (const std::string& t) { (void) ms; static const char* ok[] = { "ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "jfs", "reiserfs", "tmpfs", "ramfs" };
+    auto stacked = [&ms] (const std::string& t) { (void) ms; static const char* ok[] = { "ext2", "ext3", "ext4", "xfs", "f2fs", "jfs", "reiserfs", "tmpfs", "ramfs" };   // N20 R10-02: no btrfs (anonymous 0:N device: its backing cannot be traced)
                                                   for (auto* x : ok) if (t == x) return false; return true; };
     // N20 R9-02: judged by the DEVICE NUMBER (mountinfo field 3), not the source name: loop (major 7) and nbd (43)
     // directly, or anywhere below a device-mapper/md/partition stack (sysfs slaves / parent disk). Unknown: file-backed.
@@ -1250,7 +1257,7 @@ bool mountRootIsWhole (const std::string& path)
         const auto colon = majmin.find (':'); if (colon == std::string::npos) return true;
         const int major = std::atoi (majmin.substr (0, colon).c_str());
         if (major == 7 || major == 43) return true;
-        if (major == 0) return false;                                   // no block device (tmpfs, ramfs)
+        if (major == 0) return true;                                    // N20 R10-02: anonymous device - backing unknown (tmpfs/ramfs are allowed by type below)
         const std::string dir = "/sys/dev/block/" + majmin;
         std::error_code ec;
         if (! std::filesystem::exists (dir, ec)) return true;
@@ -1272,8 +1279,15 @@ bool mountRootIsWhole (const std::string& path)
             }
         return false;
     };
-    auto fileBacked = [&backed] (const M& m) { return m.source.rfind ("/dev/loop", 0) == 0 || m.source.rfind ("/dev/nbd", 0) == 0 || backed (m.dev, 0); };
+    auto fileBacked = [&backed] (const M& m)
+    {
+        if (m.type == "tmpfs" || m.type == "ramfs") return false;     // memory, not a file
+        return m.source.rfind ("/dev/loop", 0) == 0 || m.source.rfind ("/dev/nbd", 0) == 0 || backed (m.dev, 0);
+    };
     if (const M* r = containing ("/"); ! r || r->root != "/" || devCount[r->dev] != 1 || stacked (r->type) || fileBacked (*r)) return false;
+    // N20 R10-01: nothing may be mounted BELOW the location either - writes into a sub-folder would otherwise cross into
+    // whatever is mounted there (a bind mount of a source folder, an image of a source). Re-checked on every write.
+    for (auto& m : ms) if (m.mnt.size() > target.size() && m.mnt.compare (0, target.size(), target) == 0 && (target == "/" || m.mnt[target.size()] == '/')) return false;
     for (size_t at = 0;;)
     {   // "/" (above), then each longer prefix up to the location itself
         const auto cut = target.find ('/', at + 1);

@@ -111,7 +111,9 @@ struct World
         fsys::create_directories (base / "Data"); fsys::create_directories (base / "Src");
         CHECK (reg.add ("data", s8 (base / "Data"), fs::RootKind::Data).ok);
         CHECK (reg.add ("src", s8 (base / "Src"), fs::RootKind::Source).ok);
-        CHECK (idx.open (reg, "data").ok);
+        const auto o = idx.open (reg, "data");
+        if (! o.ok) sldt::note ("idx_open_failed", o.message + " (code " + std::to_string (o.code) + ")");   // N20: make a CI flake explain itself
+        CHECK (o.ok);
     }
 };
 } // namespace scanfx

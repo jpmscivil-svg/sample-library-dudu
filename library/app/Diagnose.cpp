@@ -137,7 +137,19 @@ Diagnosis diagnose (const std::string& dataDir, int verifyBackups)
     }
     rep.set ("entries", top); rep.set ("leftovers_kept", left);
     fs::RootRegistry reg;
-    if (auto a = reg.add ("data", dataDir, fs::RootKind::Data); ! a.ok)
+    auto a = reg.add ("data", dataDir, fs::RootKind::Data);
+    if (! a.ok && a.error == "location_not_provable")
+    {   // N20 R10-07: the diagnostic only READS - it still reports the stores and backups of a folder the app will no
+        // longer open, so the owner gets the restore advice (registered read-only)
+        fs::RootRegistry ro;
+        if (auto b = ro.add ("data", dataDir, fs::RootKind::Source); b.ok)
+        {
+            reg = std::move (ro); a = b;
+            rep.set ("data_folder_location", str ("not provable (the app will not open it here): " + dataDir));
+            d.advice.push_back ("The app will not open this data folder at its current location (it cannot prove the location lies outside your sample folders). Restore the newest backup below into a folder on an ordinary local disk.");
+        }
+    }
+    if (! a.ok)
     {
         rep.set ("state", str ("data_folder_not_usable")); rep.set ("detail", str (a.error + " " + a.detail));
         d.advice.push_back ("The data folder cannot be used as it is (" + a.error + "). Nothing was changed.");
@@ -160,7 +172,7 @@ Diagnosis diagnose (const std::string& dataDir, int verifyBackups)
     std::vector<fsys::path> backups;
     for (auto& e : fsys::directory_iterator (dir / "backups", ec)) if (e.path().extension() == ".json") backups.push_back (e.path());
     std::sort (backups.begin(), backups.end(), [] (const fsys::path& a, const fsys::path& b) { return a.filename() > b.filename(); });
-    mj::Value ba = mj::Value::array(); std::string goodBackup, newerUnverified;
+    mj::Value ba = mj::Value::array(); std::string goodBackup, newerUnverified, nextGood;
     for (size_t i = 0; i < backups.size() && i < 50; ++i)
     {
         mj::Value o = mj::Value::object(); o.set ("file", str (s8 (backups[i]))); o.set ("bytes", mj::Value::integer (sizeOr (backups[i])));
@@ -174,8 +186,13 @@ Diagnosis diagnose (const std::string& dataDir, int verifyBackups)
             const auto bytes = sizeOr (backups[i]);
             if (bytes > limit) verdict = "too_large_to_restore: " + std::to_string (bytes >> 20) + " MiB is above the restore limit of " + std::to_string (limit >> 20) + " MiB";
             else if (readSmall (backups[i], json, (std::uint64_t) limit)) verdict = verifyBackup (json, {});
-            o.set ("restore_check", str (verdict));
-            if (verdict == "verified" && goodBackup.empty()) goodBackup = s8 (backups[i]);
+            // N20 R10: the verdict stays exactly "verified"; a limit of the check is stated beside it
+            if (const auto par = verdict.find (" ("); verdict.rfind ("verified", 0) == 0 && par != std::string::npos)
+            { o.set ("restore_check", str ("verified")); o.set ("restore_check_note", str (verdict.substr (par + 2, verdict.size() - par - 3))); }
+            else o.set ("restore_check", str (verdict));
+            const bool verified = verdict.rfind ("verified", 0) == 0;
+            if (verified && ! goodBackup.empty() && nextGood.empty()) nextGood = s8 (backups[i]);   // N20 R10-06
+            if (verified && goodBackup.empty()) goodBackup = s8 (backups[i]);
             // N20 R6-04/R7-07: a NEWER backup that cannot be restored by this version is named as such, not passed over
             if (verdict.rfind ("too_large_to_restore", 0) == 0 && goodBackup.empty() && newerUnverified.empty()) newerUnverified = s8 (backups[i]);
         }
@@ -183,8 +200,8 @@ Diagnosis diagnose (const std::string& dataDir, int verifyBackups)
     }
     rep.set ("backups", ba);
     // N20 R9-07: what "verified" covers, stated
-    rep.set ("restore_check_covers", str ("structure, columns, value types, per-row rules (NOT NULL, CHECK), references, and every table's checksum; "
-                                          "duplicate keys are found by the restore itself, which then removes everything it created"));
+    rep.set ("restore_check_covers", str ("structure, columns, value types, per-row rules (NOT NULL, CHECK), duplicate keys and references (up to 2 million "
+                                          "keys - beyond that the verdict says so and the restore checks them), and every table's checksum"));
     d.healthy = okU && okI;
     rep.set ("state", str (d.healthy ? "healthy" : okU ? "index_needs_attention" : "user_data_needs_attention"));
     if (d.healthy) d.advice.push_back ("Both stores are readable and consistent. Nothing needs to be done.");
@@ -194,6 +211,11 @@ Diagnosis diagnose (const std::string& dataDir, int verifyBackups)
         if (! okU && ! goodBackup.empty())
             d.advice.push_back ("Your user data can be restored from the newest verified backup into a NEW folder: SampleLibraryDudu --recover \"" + goodBackup
                                 + "\" \"<new data folder>\" - then start the app with --data \"<new data folder>\". Sources are re-checked by identity; the index is rebuilt by indexing.");
+        // N20 R10-06: the check does not cover duplicate keys (the restore finds them and removes what it created) - so
+        // the next verified backup is named as the fallback
+        if (! okU && ! goodBackup.empty() && ! nextGood.empty())
+            d.advice.push_back ("Use the next backup only if that fails (a failed restore leaves nothing behind): SampleLibraryDudu --recover \"" + nextGood
+                                + "\" \"<new data folder>\" - it lacks the changes made after it.");
         else if (! okU) d.advice.push_back ("No verified backup that this version can restore was found. Keep this folder as it is and ask for help before changing anything in it.");
         if (! okU && ! newerUnverified.empty())   // N20 R7-07: after the restore instruction, never as the one to restore
             d.advice.push_back ("Note: a newer backup exists but is larger than this version can restore (" + fsys::path (p8 (newerUnverified)).filename().string()
@@ -256,6 +278,7 @@ std::string verifyBackup (const std::string& json, const std::vector<std::string
     store::UserData u;
     if (auto o = u.openInMemory(); ! o.ok) return "unverified: " + o.message;
     const auto r = u.importJson (json, {}, true);
+    if (r.ok && r.message == "duplicate_keys_unchecked") return "verified (duplicate keys and references not checked: too many to check within the memory budget - the restore checks them)";
     return r.ok ? "verified" : "rejected: " + r.message;
 }
 } // namespace

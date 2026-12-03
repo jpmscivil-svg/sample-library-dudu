@@ -269,7 +269,10 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Index& idx, Follow
         }
         else if (auto r = restore (u, m.to, m.data); ! r.ok) return r;
     }
-    // N20 R9-04: pending offers meant for a file that moved follow it (their for_content is that file's content)
+    // N20 R9-04: pending offers meant for a file that moved follow it (their for_content is that file's content).
+    // N20 R10-05: decided from a SNAPSHOT taken before any offer is relocated - in a swap of two identical files, each
+    // offer moves once, with the move that started at its own location (never again with a later move)
+    std::vector<std::pair<std::int64_t, std::string>> relocate;     // offer id -> new location
     for (auto& m : moves)
     {
         std::vector<Row> po;
@@ -279,9 +282,11 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Index& idx, Follow
             mj::Value pl; std::string pe;
             if (! mj::parse (asText (x[1]), pl, pe)) continue;
             if (pl.get ("for_content").type == mj::Type::String && ! isNull ((*m.e)[13]) && pl.get ("for_content").s == asText ((*m.e)[13]))
-                if (auto r = u.run ("UPDATE reattach_offers SET location = ? WHERE id = ?", { m.to, x[0] }); ! r.ok) return r;
+                relocate.push_back ({ asInt (x[0]), m.to });
         }
     }
+    for (auto& [id, to] : relocate)
+        if (auto r = u.run ("UPDATE reattach_offers SET location = ? WHERE id = ?", { to, id }); ! r.ok) return r;
     const std::string mark = std::to_string (*inst) + ":" + std::to_string (asInt (ev.back()[0]));
     if (auto r = u.run ("INSERT INTO settings (key, value) VALUES ('index_events_applied', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", { mark }); ! r.ok) return r;
     if (auto r = u.run ("DELETE FROM settings WHERE key = 'system_write'", {}); ! r.ok) return r;
@@ -326,7 +331,8 @@ store::DbResult reattach (store::UserData& ud, store::Index& idx, std::int64_t o
         if (const auto& g = payload.get ("group"); g.type == mj::Type::String)
         {
             std::vector<Row> twins;
-            if (auto r = u.query ("SELECT id, payload FROM reattach_offers WHERE id <> ?", { offerId }, twins); ! r.ok) return r;
+            // N20 R10-09: only offers whose payload mentions the group are parsed (was: every offer)
+            if (auto r = u.query ("SELECT id, payload FROM reattach_offers WHERE id <> ? AND instr (payload, ?) > 0", { offerId, g.s }, twins); ! r.ok) return r;
             for (auto& t : twins)
             {
                 mj::Value tp; std::string te;
