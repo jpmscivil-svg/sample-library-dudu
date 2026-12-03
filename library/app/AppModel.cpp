@@ -59,7 +59,7 @@ bool AppModel::open (const std::string& dataDir, const std::string& exePath, std
         const auto where = exists ? dataDir_ : s8 (p8 (dataDir_).parent_path());
         if (auto v = fs::checkWritableVolume (where); ! v.ok) { error = "data folder: " + v.error + " " + v.detail; return false; }
         // N20 R11-04: and its LOCATION is proven before anything is created (as for a recover target)
-        if (! fs::identityChainProven (where))
+        if (! fs::identityChainProven (where, ! exists))   // N20 R12-04: the parent of a new folder
         {
             error = "data folder refused: location_not_provable " + dataDir_ + " - the folder is on a location the app cannot prove is outside your"
                     " sample folders (a mounted disk image, a virtual or network disk, or a folder mounted inside it). Nothing was changed."
@@ -68,10 +68,12 @@ bool AppModel::open (const std::string& dataDir, const std::string& exePath, std
             return false;
         }
     }
-    if (! fsys::exists (p8 (dataDir_), ec)) fsys::create_directory (p8 (dataDir_), ec);   // the data root itself only (its parent must exist)
+    bool created = false;
+    if (! fsys::exists (p8 (dataDir_), ec)) created = fsys::create_directory (p8 (dataDir_), ec);   // the data root itself only (its parent must exist)
     if (ec) { error = "cannot create the data folder: " + ec.message(); return false; }
     if (auto s = reg_.add ("data", dataDir_, fs::RootKind::Data); ! s.ok)
-    {   // N20 R10-03/R10-07: say what to do, not only what failed
+    {   // N20 R12-04: the new folder is proven by itself here; refused, the empty folder this call created is removed again
+        if (created) { std::error_code rec; fsys::remove (p8 (dataDir_), rec); }   // N20 R10-03/R10-07: say what to do, not only what failed
         error = "data folder refused: " + s.error + " " + s.detail;
         if (s.error == "location_not_provable")
             error += " - the folder is on a location the app cannot prove is outside your sample folders. With the app closed, copy the"
@@ -168,7 +170,11 @@ bool AppModel::open (const std::string& dataDir, const std::string& exePath, std
                 { error = "protection unresolved for saved " + kind + " root " + path + ": " + o.error + " " + o.detail; return false; }
                 failed_.push_back ({ id, path, kind, "offline (still protected)" }); continue;
             }
-            if (unavailable && ! protectedKind) { failed_.push_back ({ id, path, kind, "unavailable" }); continue; }
+            if (unavailable && ! protectedKind)
+            {   // N20 R12-02: a missing export/assets folder is remembered too (it may come back)
+                if (haveSaved) reg_.addOfflineWritable (id, path, kindFrom (kind), saved);
+                failed_.push_back ({ id, path, kind, "unavailable" }); continue;
+            }
             // N20 R1-14: a saved export/assets folder whose volume is no longer supported (exFAT, network, OneDrive...)
             // is unavailable - never written - and the app still starts. Writable roots are not protected roots.
             const bool unsupportedVolume = s.error == "unsupported_filesystem" || s.error == "unsupported_volume_features" || s.error == "no_stable_file_ids"
@@ -176,7 +182,7 @@ bool AppModel::open (const std::string& dataDir, const std::string& exePath, std
                                         || s.error == "location_not_provable";   // N20 R10-03: unavailable, not fatal
             if (unsupportedVolume && ! protectedKind)
             {   // N20 R11-05: still known by identity, so no source can be added inside (or around) it meanwhile
-                if (haveSaved) (void) reg_.addOffline (id, path, kindFrom (kind), saved);
+                if (haveSaved) reg_.addOfflineWritable (id, path, kindFrom (kind), saved);   // N20 R12-01: not as protection
                 failed_.push_back ({ id, path, kind, "unavailable: " + s.error + " (not written)" }); continue;
             }
             error = "protection unresolved for saved " + kind + " root " + path + ": " + s.error + " " + s.detail;

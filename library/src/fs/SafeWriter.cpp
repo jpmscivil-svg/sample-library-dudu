@@ -66,8 +66,9 @@ const char* toString (RootKind k)
     return "?";
 }
 
+namespace { std::vector<FileIdentity> ancestorIdentities (const std::string& path); }   // per platform, below (same unnamed namespace)
 // N20 R11-05: a source may not be added inside (or around) a WRITABLE root that is currently offline/unavailable
-Status disjointFromOfflineWritable (const std::vector<FileIdentity>& mine, const std::string& path, const std::vector<Root>& offline)
+Status disjointFromOfflineWritable (const std::vector<FileIdentity>& mine, const FileIdentity& self, const std::string& path, const std::vector<Root>& offline)
 {
     auto norm = [] (std::string x)
     {
@@ -82,11 +83,13 @@ Status disjointFromOfflineWritable (const std::vector<FileIdentity>& mine, const
     const auto me = norm (path);
     for (const auto& o : offline)
     {
-        if (! isWritable (o.kind)) continue;
         const auto them = norm (o.path);
         const bool inside = std::find (mine.begin(), mine.end(), o.identity) != mine.end()
                             || me == them || (me.size() > them.size() && me.compare (0, them.size(), them) == 0 && me[them.size()] == '/');
-        const bool around = them.size() > me.size() && them.compare (0, me.size(), me) == 0 && them[me.size()] == '/';
+        bool around = them.size() > me.size() && them.compare (0, me.size(), me) == 0 && them[me.size()] == '/';
+        // N20 R12-05: by identity too, where the folder is still there (an alias - link, junction, subst, 8.3 name - of
+        // an ancestor must not pass); the path text is the fallback for a folder that is absent
+        if (! around) { const auto theirs = ancestorIdentities (o.path); around = std::find (theirs.begin(), theirs.end(), self) != theirs.end(); }
         if (inside || around) return Status::fail ("not_disjoint", path + " overlaps unavailable " + std::string (toString (o.kind)) + " root " + o.path);
     }
     return Status::good();
@@ -309,8 +312,9 @@ std::vector<FileIdentity> ancestorIdentities (const std::string& path)
 }
 // N20 R4-02: the folder is not reached through a link (the no-follow open and the following open are the same folder,
 // and it is not itself a reparse point), and EVERY ancestor up to the volume root could be opened
-bool identityChainProvenImpl (const std::string& path)
+bool identityChainProvenImpl (const std::string& path, bool parentOfNewFolder)
 {
+    (void) parentOfNewFolder;   // Windows: the volume-level proof has no "mounted below" rule
     Handle nf = openRootDir (path);
     if (! nf.valid()) return false;
     HANDLE fh = CreateFileW (widen (path).c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
@@ -418,12 +422,12 @@ Status RootRegistry::add (const std::string& id, const std::string& path, RootKi
     // link, whole ancestor chain, and - Linux - every mount crossed is a whole local filesystem on a real device;
     // Windows - not a file-backed/virtual/iSCSI disk). A writable root reached through a bind mount, a loop/VHD image
     // or similar could otherwise lie inside a source while its ancestor walk never passes the source root.
-    if (isWritable (kind) && ! identityChainProvenImpl (path)) return Status::fail ("location_not_provable", path);
+    if (isWritable (kind) && ! identityChainProvenImpl (path, false)) return Status::fail ("location_not_provable", path);
     Root r { id, path, kind, ident, volumeGuidOf (path) };
     // disjointness: compare by identity along the ancestor chains (catches junction/symlink/subst aliases) and by
     // final normalised path (catches different spellings of the same location)
     const auto mine = ancestorIdentities (path);
-    if (! isWritable (kind)) if (auto d = disjointFromOfflineWritable (mine, path, offline_); ! d.ok) return d;
+    if (! isWritable (kind)) if (auto d = disjointFromOfflineWritable (mine, ident, path, offlineWritable_); ! d.ok) return d;
     if (isWritable (kind))
         for (const auto& o : offline_)
             if (std::find (mine.begin(), mine.end(), o.identity) != mine.end())
@@ -1230,7 +1234,7 @@ std::vector<FileIdentity> ancestorIdentities (const std::string& path)
 // walk from there never passes the source root. So a location is provable only if the mount that contains it mounts a
 // whole filesystem (mountinfo root "/"); a bind of a sub-tree (root other than "/") - or no readable mountinfo - is not.
 // (Fails closed also for e.g. btrfs sub-volume mounts: Linux is CI-only; the product target is Windows.)
-bool mountRootIsWhole (const std::string& path)
+bool mountRootIsWhole (const std::string& path, bool parentOfNewFolder)
 {
 #ifdef __linux__
     // N20 R6-03: EVERY mount the ".." walk crosses (the mount containing each ancestor of the location) must mount a
@@ -1315,7 +1319,10 @@ bool mountRootIsWhole (const std::string& path)
     if (const M* r = containing ("/"); ! r || r->root != "/" || devCount[r->dev] != 1 || stacked (r->type) || fileBacked (*r)) return false;
     // N20 R10-01: nothing may be mounted BELOW the location either - writes into a sub-folder would otherwise cross into
     // whatever is mounted there (a bind mount of a source folder, an image of a source). Re-checked on every write.
-    for (auto& m : ms) if (m.mnt.size() > target.size() && m.mnt.compare (0, target.size(), target) == 0 && (target == "/" || m.mnt[target.size()] == '/')) return false;
+    // N20 R12-04: not for the PARENT of a folder about to be created - a mount in an unrelated sibling is not below the
+    // new folder, which is then registered (and so proven, this rule included) by itself
+    if (! parentOfNewFolder)
+        for (auto& m : ms) if (m.mnt.size() > target.size() && m.mnt.compare (0, target.size(), target) == 0 && (target == "/" || m.mnt[target.size()] == '/')) return false;
     for (size_t at = 0;;)
     {   // "/" (above), then each longer prefix up to the location itself
         const auto cut = target.find ('/', at + 1);
@@ -1327,13 +1334,13 @@ bool mountRootIsWhole (const std::string& path)
     }
     return true;
 #else
-    (void) path; return true;
+    (void) path; (void) parentOfNewFolder; return true;
 #endif
 }
 
 // N20 R4-02: the folder is not reached through a final link (no-follow and following opens are the same folder), and
 // EVERY ancestor up to "/" could be opened (a chain cut short by an unreadable folder or by depth proves nothing)
-bool identityChainProvenImpl (const std::string& path)
+bool identityChainProvenImpl (const std::string& path, bool parentOfNewFolder)
 {
     Fd cur = openRootDir (path);
     Fd f (::open (path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
@@ -1346,7 +1353,7 @@ bool identityChainProvenImpl (const std::string& path)
         Fd up (::openat (cur.fd, "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
         if (! up.valid()) return false;
         struct stat su {}; if (::fstat (up.fd, &su) != 0) return false;
-        if (identityOf (su) == identityOf (st)) return mountRootIsWhole (path);   // "/" reached; N20 R5-01 below
+        if (identityOf (su) == identityOf (st)) return mountRootIsWhole (path, parentOfNewFolder);   // "/" reached; N20 R5-01 below
         cur = std::move (up);
     }
     return false;
@@ -1445,11 +1452,11 @@ Status RootRegistry::add (const std::string& id, const std::string& path, RootKi
     // link, whole ancestor chain, and - Linux - every mount crossed is a whole local filesystem on a real device;
     // Windows - not a file-backed/virtual/iSCSI disk). A writable root reached through a bind mount, a loop/VHD image
     // or similar could otherwise lie inside a source while its ancestor walk never passes the source root.
-    if (isWritable (kind) && ! identityChainProvenImpl (path)) return Status::fail ("location_not_provable", path);
+    if (isWritable (kind) && ! identityChainProvenImpl (path, false)) return Status::fail ("location_not_provable", path);
     struct stat st {}; ::fstat (h.fd, &st);
     const Root r { id, path, kind, identityOf (st) };
     const auto mine = ancestorIdentities (path);
-    if (! isWritable (kind)) if (auto d = disjointFromOfflineWritable (mine, path, offline_); ! d.ok) return d;
+    if (! isWritable (kind)) if (auto d = disjointFromOfflineWritable (mine, r.identity, path, offlineWritable_); ! d.ok) return d;
     if (isWritable (kind))
         for (const auto& o : offline_)
             if (std::find (mine.begin(), mine.end(), o.identity) != mine.end())
@@ -2076,7 +2083,7 @@ WriteResult SafeWriter::replaceOwn (const std::string& rootId, const std::string
 { std::vector<CreatedDir> d; auto r = writeImpl (reg_, rootId, rel, vectorProducer (bytes), {}, true, testHook, &d); recordWrite (rootId, r, d); return r; }
 #endif
 
-bool identityChainProven (const std::string& path) { return identityChainProvenImpl (path); }
+bool identityChainProven (const std::string& path, bool parentOfNewFolder) { return identityChainProvenImpl (path, parentOfNewFolder); }
 bool insideIdentity (const std::string& path, const FileIdentity& container)
 {
     const auto chain = ancestorIdentities (path);
@@ -2189,6 +2196,11 @@ Status RootRegistry::promoteOffline (const std::string& id, const std::string& n
     if (find (id)->identity != saved.identity) { remove (id); return Status::fail ("identity_differs", newPath); }
     offline_.erase (std::find_if (offline_.begin(), offline_.end(), [&] (const Root& r) { return r.id == id; }));
     return Status::good();
+}
+
+void RootRegistry::addOfflineWritable (const std::string& id, const std::string& path, RootKind kind, const FileIdentity& identity)
+{   // N20 R12-01: NOT protection - only remembered so no source can be added inside or around it meanwhile
+    offlineWritable_.push_back ({ id, path, kind, identity });
 }
 
 bool RootRegistry::isProtected (const FileIdentity& id) const

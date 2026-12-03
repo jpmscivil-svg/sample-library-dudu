@@ -96,6 +96,9 @@ public:
     // writable root lies inside it, and callers must then fail closed.
     Status addOffline (const std::string& id, const std::string& path, RootKind kind, const FileIdentity& identity);
     const std::vector<Root>& offline() const { return offline_; }
+    // N20 R11-05/R12-01: a saved export/assets root that is unavailable at start. Not protection (nothing is refused
+    // inside it except a SOURCE, and writable roots may nest): a source added inside or around it is refused.
+    void addOfflineWritable (const std::string& id, const std::string& path, RootKind kind, const FileIdentity& identity);
     // L0b T-ID-4: an offline saved root has come back under ANOTHER path (relabelled drive: same identity). It is
     // registered again under its own id at the new path, only if the folder there has exactly the saved identity.
     Status promoteOffline (const std::string& id, const std::string& newPath);
@@ -107,6 +110,7 @@ public:
 private:
     std::vector<Root> roots_;
     std::vector<Root> offline_;
+    std::vector<Root> offlineWritable_;
 };
 
 // Supplies the bytes of a new file: fills buf (capacity cap) and returns the count, 0 at the end, -1 on a read error.
@@ -260,5 +264,5 @@ bool insideIdentity (const std::string& path, const FileIdentity& container);
 // N20 R3-07 / R4-02: true only if directory `path` is not reached through a final link (symlink, junction, directory
 // link) and its WHOLE ancestor chain up to the volume root could be opened. Callers that must PROVE a location (recover:
 // "not inside a saved root") fail closed on false.
-bool identityChainProven (const std::string& path);
+bool identityChainProven (const std::string& path, bool parentOfNewFolder = false);   // N20 R12-04
 } // namespace sld::fs

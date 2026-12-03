@@ -138,13 +138,14 @@ Diagnosis diagnose (const std::string& dataDir, int verifyBackups)
     rep.set ("entries", top); rep.set ("leftovers_kept", left);
     fs::RootRegistry reg;
     auto a = reg.add ("data", dataDir, fs::RootKind::Data);
+    bool locationNotProvable = false;   // N20 R12-03: then never "healthy", whatever the stores say
     if (! a.ok && a.error == "location_not_provable")
     {   // N20 R10-07: the diagnostic only READS - it still reports the stores and backups of a folder the app will no
         // longer open, so the owner gets the restore advice (registered read-only)
         fs::RootRegistry ro;
         if (auto b = ro.add ("data", dataDir, fs::RootKind::Source); b.ok)
         {
-            reg = std::move (ro); a = b;
+            reg = std::move (ro); a = b; locationNotProvable = true;
             rep.set ("data_folder_location", str ("not provable (the app will not open it here): " + dataDir));
             // N20 R11-01: the lossless way out is a COPY of the folder (no restore - that would drop the changes since the backup)
             d.advice.push_back ("The app will not open this data folder at its current location (it cannot prove the location lies outside your sample folders). "
@@ -205,9 +206,11 @@ Diagnosis diagnose (const std::string& dataDir, int verifyBackups)
     // N20 R9-07: what "verified" covers, stated
     rep.set ("restore_check_covers", str ("structure, columns, value types, per-row rules (NOT NULL, CHECK), duplicate keys and references (up to 2 million "
                                           "keys - beyond that the verdict says so and the restore checks them), and every table's checksum"));
-    d.healthy = okU && okI;
-    rep.set ("state", str (d.healthy ? "healthy" : okU ? "index_needs_attention" : "user_data_needs_attention"));
+    d.healthy = okU && okI && ! locationNotProvable;
+    rep.set ("state", str (d.healthy ? "healthy" : ! okU ? "user_data_needs_attention" : ! okI ? "index_needs_attention" : "stores_intact_location_not_provable"));
     if (d.healthy) d.advice.push_back ("Both stores are readable and consistent. Nothing needs to be done.");
+    else if (okU && okI)   // only the location: the copy advice above is the whole answer
+        d.advice.push_back ("Both stores are readable and consistent - only the folder's location stops the app; the copy is all that is needed.");
     else
     {
         d.advice.push_back ("Nothing in this folder was changed by this check, and the app will not repair it automatically.");
@@ -264,11 +267,11 @@ std::vector<SavedRoot> savedRoots (const std::string& json, bool* ok = nullptr)
 }
 std::vector<std::string> savedRootPaths (const std::string& json) { std::vector<std::string> p; for (auto& r : savedRoots (json)) p.push_back (r.path); return p; }
 // N20 R2-03: inside a saved root by its recorded path OR by its identity (renamed folder, other drive letter)
-bool insideSavedRoot (const std::string& path, const std::vector<SavedRoot>& roots, std::string& which)
+bool insideSavedRoot (const std::string& path, const std::vector<SavedRoot>& roots, std::string& which, bool parentOfNewFolder = false)
 {
     // N20 R3-07 / R4-02: fail CLOSED. Unless the folder is reached without a final link AND its whole ancestor chain to
     // the volume root can be read, it is NOT proven to lie outside the saved roots, so it is treated as inside one.
-    if (! fs::identityChainProven (path)) { which = "(location not provable: a link, or an ancestor that cannot be read: " + path + ")"; return true; }
+    if (! fs::identityChainProven (path, parentOfNewFolder)) { which = "(location not provable: a link, or an ancestor that cannot be read: " + path + ")"; return true; }
     for (auto& r : roots)
         if ((! r.path.empty() && fs::insideByIdentity (path, r.path)) || (r.haveId && fs::insideIdentity (path, r.id))) { which = r.path; return true; }
     return false;
@@ -320,7 +323,8 @@ RecoverResult recoverInto (const std::string& backupFile, const std::string& new
     if (! rootsOk) { r.error = "backup_rejected"; r.detail = "saved roots unreadable"; return r; }
     {   // the target (or, before it exists, its parent) lies in a saved root - by path or by identity (N20 R2-03)
         std::string which;
-        if (insideSavedRoot (where, saved, which)) { r.error = "target_inside_saved_root"; r.detail = newDataDirN + " / " + which; return r; }
+        // N20 R12-04: the parent of a new target without the "nothing mounted below" rule; the target is re-proven once created
+        if (insideSavedRoot (where, saved, which, ! existed)) { r.error = "target_inside_saved_root"; r.detail = newDataDirN + " / " + which; return r; }
     }
     // N20 R6-05: no separate in-memory verification first (that held a second full copy: +1045 MB for a 71.5 MB backup).
     // The import below verifies every table against the manifest and the restored content again before it commits;
