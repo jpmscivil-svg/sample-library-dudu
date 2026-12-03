@@ -51,6 +51,7 @@ public:
     void cancelScan();                                  // stays in force until beginIndexing() (N20 R1-12)
     void beginIndexing() { cancelRequested_.store (false); }
     scan::FollowReport applyIndexEvents();
+    const std::string& startNote() const { return startNote_; }   // N20 R20-01: something the owner should know after open
 
     struct DiscoverFilter
     {
@@ -108,6 +109,7 @@ private:
     std::string discoverWhere (const DiscoverFilter& f, std::vector<store::Value>& args) const;
     store::Db::Checkpoint lastCheckpoint_;
     std::string bootWal_;
+    std::string startNote_;
     std::vector<std::string> bootRoots_;          // complete root records seen by the bootstrap snapshot
 };
 } // namespace sld::app

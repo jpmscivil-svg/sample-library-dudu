@@ -177,8 +177,8 @@ Player::~Player()
 
 void Player::prepare (double deviceRate, int maxBlock)
 {
-    deviceRate_ = deviceRate > 0 ? deviceRate : 48000;
-    scratch_.assign ((size_t) std::max (1, maxBlock) * 2, 0.0f);
+    deviceRate_.store (deviceRate > 0 ? deviceRate : 48000);   // N20 R20-03 (the unused scratch buffer is gone)
+    (void) maxBlock;
 }
 
 void Player::play (const Item& item)
@@ -276,7 +276,7 @@ void Player::feedLoop()
             const auto& c = *f.chunk;
             if (first)
             {
-                ratio_.store (c.rate / deviceRate_);
+                ratio_.store (c.rate / deviceRate_.load());
                 std::lock_guard<std::mutex> g (m_);
                 if (gen == generation_) { status_.state = "playing"; status_.firstChunkMs = f.ms; status_.fromCache = f.fromCache; }
             }

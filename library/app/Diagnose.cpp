@@ -331,7 +331,9 @@ Diagnosis diagnose (const std::string& dataDir, int verifyBackups)
         // likely intact (a save interrupted by a crash): the owner is told to keep it and ask for help FIRST - a restore
         // loses every change made after the backup
         const auto& udState = rep.get ("userdata");
-        const bool walOnly = ! okU && udState.get ("detail").type == mj::Type::String && udState.get ("detail").s.rfind ("wal_unverifiable", 0) == 0;
+        // (not for a damaged WAL header - that is real damage: R20 concern)
+        const bool walOnly = ! okU && udState.get ("detail").type == mj::Type::String && udState.get ("detail").s.rfind ("wal_unverifiable", 0) == 0
+                             && udState.get ("detail").s.find ("header damaged") == std::string::npos;
         if (walOnly)
             d.advice.push_back ("The user data was most likely interrupted while saving (a crash or a kill during a save); it is very likely intact. "
                                 "Keep this folder exactly as it is and ask for help before restoring anything: a restore from a backup loses every change made after that backup.");
@@ -349,7 +351,8 @@ Diagnosis diagnose (const std::string& dataDir, int verifyBackups)
                                 + "); keep it. A restore from an older backup lacks the changes made after that backup.");
         // N20 R8-05: with intact user data, a restore would only lose the changes made since the backup
         if (okU && ! okI) d.advice.push_back ("Only the index is affected. Your user data is intact - do NOT restore a backup (that would lose the changes made since it). The index holds nothing that cannot be rebuilt from your sources; keep this folder and ask for help rebuilding the index.");
-        d.advice.push_back ("Keep the original folder until the restored library has been checked.");
+        if (! okU && ! goodBackup.empty())   // N20 R20-07: only where a restore was advised
+            d.advice.push_back ("Keep the original folder until the restored library has been checked.");
     }
     mj::Value adv = mj::Value::array(); for (auto& a : d.advice) adv.a.push_back (str (a));
     rep.set ("advice", adv);

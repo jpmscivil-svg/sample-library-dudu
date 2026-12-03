@@ -229,7 +229,8 @@ private:
                 {
                     v->scanThread.join();
                     const auto f = v->model.applyIndexEvents();
-                    v->status.setText (juce::String (summary) + (f.moved + f.offers > 0 ? "  | moves followed: " + juce::String (f.moved) + ", re-attach offers: " + juce::String (f.offers) : juce::String()), juce::dontSendNotification);
+                    v->status.setText (juce::String (summary) + (f.moved + f.offers > 0 ? "  | moves followed: " + juce::String (f.moved) + ", re-attach offers: " + juce::String (f.offers) : juce::String())
+                                       + (f.error.empty() ? juce::String() : "  | NOT APPLIED (retried after the next indexing): " + juce::String (f.error)), juce::dontSendNotification);   // N20 R20-01
                     for (auto* b : { &v->addSource, &v->setAssets, &v->addExport, &v->scan }) b->setEnabled (true);
                     v->cancel.setEnabled (false);
                     v->requery();

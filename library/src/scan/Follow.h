@@ -9,11 +9,12 @@
 // between the two databases can neither lose nor repeat an event. If the index is rebuilt (a cache), its event ids
 // restart: the counter is reset when the index identity changes (meta 'index_instance').
 #pragma once
+#include <string>
 #include "store/Stores.h"
 
 namespace sld::scan
 {
-struct FollowReport { int moved = 0, replaced = 0, offers = 0, conflicts = 0; };
+struct FollowReport { int moved = 0, replaced = 0, offers = 0, conflicts = 0; std::string error; };   // error: N20 R20-01 (not applied; retried next time)
 store::DbResult applyIndexEvents (store::UserData& ud, store::Index& idx, FollowReport& out);
 // re-attachment: restore the offered data at its location (refused if the location now has its own data) or discard it
 // N20 R8-03: the index is consulted so that an offer is applied only onto the file it was made for

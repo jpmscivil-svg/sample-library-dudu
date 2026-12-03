@@ -160,8 +160,14 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Index& idx, Follow
         const auto& t = ev.back();
         std::vector<Row> more;
         if (auto r = ix.query (cols + " WHERE scan_root = ? AND generation = ? AND id > ? ORDER BY id", { isNull (t[8]) ? asText (t[2]) : asText (t[8]), asInt (t[9]), asInt (t[0]) }, more); ! r.ok) return r;
-        ev.insert (ev.end(), more.begin(), more.end());
-        std::sort (ev.begin(), ev.end(), [] (const Row& x, const Row& y) { return asInt (x[0]) < asInt (y[0]); });
+        // N20 R20-01: EVERY event up to the extended end is applied - events of other scans that lie between are part of
+        // this chunk too (the marker below covers them); they were skipped for ever before
+        if (! more.empty())
+        {
+            const auto upTo = asInt (more.back()[0]);
+            ev.clear();
+            if (auto r = ix.query (cols + " WHERE id > ? AND id <= ? ORDER BY id", { last, upTo }, ev); ! r.ok) return r;
+        }
     }
     store::Db::Tx tx (u);
     if (! tx.active()) return tx.beginResult();

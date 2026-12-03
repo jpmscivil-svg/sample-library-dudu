@@ -120,8 +120,7 @@ private:
     void feedLoop();
     Auditioner& a_;
     Ring ring_;
-    std::vector<float> scratch_;                             // prepared, interleaved
-    double deviceRate_ = 48000;
+    std::atomic<double> deviceRate_ { 48000 };               // N20 R20-03: written by the audio device thread, read by the feeder
     std::atomic<double> ratio_ { 1.0 };                      // source frames per device frame
     std::atomic<bool> playing_ { false }, flush_ { false }, ended_ { false };
     std::atomic<std::int64_t> framesPlayed_ { 0 };

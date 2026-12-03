@@ -238,7 +238,7 @@ bool AppModel::openImpl (const std::string& dataDir, const std::string& exePath,
     cache_ = std::make_unique<audition::Cache>();
     auditioner_ = std::make_unique<audition::Auditioner> (*pool_, *cache_);
     // N20 R1-13: events left by a session that ended between a scan and their application are applied now
-    { scan::FollowReport fr; scan::applyIndexEvents (ud_, idx_, fr); }
+    { scan::FollowReport fr; if (auto r = scan::applyIndexEvents (ud_, idx_, fr); ! r.ok) startNote_ = "index events not applied yet (retried after the next indexing): " + r.message; }
     return true;
 }
 
@@ -437,7 +437,7 @@ void AppModel::cancelScan()
 scan::FollowReport AppModel::applyIndexEvents()
 {
     scan::FollowReport rep;
-    scan::applyIndexEvents (ud_, idx_, rep);
+    if (auto r = scan::applyIndexEvents (ud_, idx_, rep); ! r.ok) rep.error = r.message;   // N20 R20-01: reported, retried next time
     return rep;
 }
 
