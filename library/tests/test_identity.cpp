@@ -123,8 +123,8 @@ TEST (Identity, TID2_ReplacementIsANewItemAndItsOldDataIsOfferedNotApplied)
     // the owner re-attaches one and discards the other
     if (offers.size() == 2)
     {
-        CHECK (scan::reattach (W.ud, std::get<std::int64_t> (offers[0][0]), true).ok);
-        CHECK (scan::reattach (W.ud, std::get<std::int64_t> (offers[1][0]), false).ok);
+        CHECK (scan::reattach (W.ud, W.idx, std::get<std::int64_t> (offers[0][0]), true).ok);
+        CHECK (scan::reattach (W.ud, W.idx, std::get<std::int64_t> (offers[1][0]), false).ok);
         CHECK_EQ (W.locationRows (std::get<std::string> (offers[0][1])), 3);
         CHECK_EQ (W.locationRows (std::get<std::string> (offers[1][1])), 0);
         CHECK_EQ (W.ud.db().scalarInt ("SELECT count(*) FROM reattach_offers").value_or (-1), 0);

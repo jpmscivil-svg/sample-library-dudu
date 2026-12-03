@@ -1,5 +1,8 @@
 #include <algorithm>
 #include <limits>
+#include <memory>
+#include <set>
+#include <map>
 #include <unordered_set>
 #include "Stores.h"
 #include "sd/Sha256.h"
@@ -115,6 +118,33 @@ CREATE TRIGGER le_col_upd AFTER UPDATE ON collection_items WHEN NEW.scope = 'loc
 CREATE TRIGGER le_col_del AFTER DELETE ON collection_items WHEN OLD.scope = 'location' AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'system_write') BEGIN
   INSERT INTO location_edits (location, kind, ref, at, deleted) VALUES (OLD.key, 'collection', OLD.collection_id, CAST (ROUND ((julianday ('now') - 2440587.5) * 86400000.0) AS INTEGER), 1)
     ON CONFLICT (location, kind, ref) DO UPDATE SET at = excluded.at, deleted = excluded.deleted; END;
+)SQL" },
+        { 7, R"SQL(
+-- N20 R8-01: favourite and protected are two owner facts in one row; their edits are logged separately ('fav', 'prot'),
+-- so editing one never makes the other uncertain (or takes it away from the item it belongs to).
+DROP TRIGGER le_user_ins;
+DROP TRIGGER le_user_upd;
+DROP TRIGGER le_user_del;
+CREATE TRIGGER le_user_ins7 AFTER INSERT ON location_user WHEN NOT EXISTS (SELECT 1 FROM settings WHERE key = 'system_write') BEGIN
+  INSERT INTO location_edits (location, kind, ref, at, deleted) VALUES (NEW.location, 'fav', 0, CAST (ROUND ((julianday ('now') - 2440587.5) * 86400000.0) AS INTEGER), 0)
+    ON CONFLICT (location, kind, ref) DO UPDATE SET at = excluded.at, deleted = excluded.deleted;
+  INSERT INTO location_edits (location, kind, ref, at, deleted) VALUES (NEW.location, 'prot', 0, CAST (ROUND ((julianday ('now') - 2440587.5) * 86400000.0) AS INTEGER), 0)
+    ON CONFLICT (location, kind, ref) DO UPDATE SET at = excluded.at, deleted = excluded.deleted;
+END;
+CREATE TRIGGER le_fav_upd7 AFTER UPDATE OF favourite ON location_user WHEN OLD.favourite IS NOT NEW.favourite AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'system_write') BEGIN
+  INSERT INTO location_edits (location, kind, ref, at, deleted) VALUES (NEW.location, 'fav', 0, CAST (ROUND ((julianday ('now') - 2440587.5) * 86400000.0) AS INTEGER), 0)
+    ON CONFLICT (location, kind, ref) DO UPDATE SET at = excluded.at, deleted = excluded.deleted;
+END;
+CREATE TRIGGER le_prot_upd7 AFTER UPDATE OF protected ON location_user WHEN OLD.protected IS NOT NEW.protected AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'system_write') BEGIN
+  INSERT INTO location_edits (location, kind, ref, at, deleted) VALUES (NEW.location, 'prot', 0, CAST (ROUND ((julianday ('now') - 2440587.5) * 86400000.0) AS INTEGER), 0)
+    ON CONFLICT (location, kind, ref) DO UPDATE SET at = excluded.at, deleted = excluded.deleted;
+END;
+CREATE TRIGGER le_user_del7 AFTER DELETE ON location_user WHEN NOT EXISTS (SELECT 1 FROM settings WHERE key = 'system_write') BEGIN
+  INSERT INTO location_edits (location, kind, ref, at, deleted) VALUES (OLD.location, 'fav', 0, CAST (ROUND ((julianday ('now') - 2440587.5) * 86400000.0) AS INTEGER), 1)
+    ON CONFLICT (location, kind, ref) DO UPDATE SET at = excluded.at, deleted = excluded.deleted;
+  INSERT INTO location_edits (location, kind, ref, at, deleted) VALUES (OLD.location, 'prot', 0, CAST (ROUND ((julianday ('now') - 2440587.5) * 86400000.0) AS INTEGER), 1)
+    ON CONFLICT (location, kind, ref) DO UPDATE SET at = excluded.at, deleted = excluded.deleted;
+END;
 )SQL" } };
     return steps;
 }
@@ -539,6 +569,79 @@ using Spans = std::vector<std::pair<std::string, std::pair<size_t, size_t>>>;
 const std::pair<size_t, size_t>* spanOf (const Spans& s, const std::string& k) { for (auto& x : s) if (x.first == k) return &x.second; return nullptr; }
 } // namespace
 
+namespace
+{
+// N20 R8-04: what the database itself would enforce on a restore, checked while streaming (validate-only): each row is
+// inserted into the empty in-memory schema and removed again (NOT NULL, CHECK, types); duplicates of every PRIMARY KEY
+// and UNIQUE column set are found from sorted 128-bit row-key hashes; foreign keys against the parent values seen.
+struct ConstraintCheck
+{
+    struct KeySet { std::vector<int> cols; std::vector<std::pair<std::uint64_t, std::uint64_t>> hashes; };
+    struct Fk { int col; std::string parent, parentCol; };
+    std::map<std::string, std::vector<KeySet>> keys;                  // table -> unique column sets
+    std::map<std::string, std::vector<Fk>> fks;                       // child table -> its foreign keys
+    std::map<std::string, std::set<std::string>> parentHas, parentNeeds;   // "table.col" -> values (as written)
+    std::map<std::string, std::vector<std::string>> parentCols;       // parent table -> referenced columns
+    static std::pair<std::uint64_t, std::uint64_t> h128 (const std::string& x)
+    {
+        std::uint64_t a = 1469598103934665603ULL, b = 1099511628211ULL ^ x.size();
+        for (unsigned char c : x) { a = (a ^ c) * 1099511628211ULL; b = (b + c) * 0x9E3779B97F4A7C15ULL; b ^= b >> 29; }
+        return { a, b };
+    }
+    void prepare (Db& db, const std::string& t, const std::vector<std::string>& cols)
+    {
+        auto idx = [&] (const std::string& n) { for (size_t i = 0; i < cols.size(); ++i) if (cols[i] == n) return (int) i; return -1; };
+        std::vector<Row> ti; db.query ("SELECT name, pk, upper(type) FROM pragma_table_info(?) ORDER BY pk", { t }, ti);
+        std::vector<int> pk; for (auto& r : ti) if (std::get<std::int64_t> (r[1]) > 0) pk.push_back (idx (std::get<std::string> (r[0])));
+        if (! pk.empty()) keys[t].push_back ({ pk, {} });
+        std::vector<Row> il; db.query ("SELECT name FROM pragma_index_list(?) WHERE \"unique\" = 1 AND origin <> 'pk'", { t }, il);
+        for (auto& r : il)
+        {
+            std::vector<Row> ii; db.query ("SELECT name FROM pragma_index_info(?) ORDER BY seqno", { std::get<std::string> (r[0]) }, ii);
+            KeySet k; for (auto& c : ii) k.cols.push_back (idx (std::get<std::string> (c[0])));
+            keys[t].push_back (std::move (k));
+        }
+        std::vector<Row> fl; db.query ("SELECT \"from\", \"table\", \"to\" FROM pragma_foreign_key_list(?)", { t }, fl);
+        for (auto& r : fl)
+        {
+            Fk f { idx (std::get<std::string> (r[0])), std::get<std::string> (r[1]), std::get<std::string> (r[2]) };
+            fks[t].push_back (f);
+        }
+    }
+    void noteParents (Db& db)
+    {   // every table referenced by some foreign key records the values of the referenced column
+        for (auto& [t, list] : fks) for (auto& f : list) parentCols[f.parent].push_back (f.parentCol);
+        (void) db;
+    }
+    void row (const std::string& t, const std::vector<std::string>& cols, const mj::Value& rr)
+    {
+        for (auto& k : keys[t])
+        {
+            std::string key; bool anyNull = false;
+            for (int c : k.cols) { if (c < 0) continue; if (rr.a[(size_t) c].type == mj::Type::Null) anyNull = true; key += mj::write (rr.a[(size_t) c]); key += '\x1f'; }
+            if (! anyNull) k.hashes.push_back (h128 (key));               // NULLs never collide in UNIQUE
+        }
+        if (auto it = parentCols.find (t); it != parentCols.end())
+            for (auto& pc : it->second)
+                for (size_t i = 0; i < cols.size(); ++i) if (cols[i] == pc) parentHas[t + "." + pc].insert (mj::write (rr.a[i]));
+        if (auto it = fks.find (t); it != fks.end())
+            for (auto& f : it->second)
+                if (f.col >= 0 && rr.a[(size_t) f.col].type != mj::Type::Null) parentNeeds[f.parent + "." + f.parentCol].insert (mj::write (rr.a[(size_t) f.col]));
+    }
+    std::string finish()
+    {
+        for (auto& [t, list] : keys)
+            for (auto& k : list) { std::sort (k.hashes.begin(), k.hashes.end()); if (std::adjacent_find (k.hashes.begin(), k.hashes.end()) != k.hashes.end()) return "duplicate_key: " + t; }
+        for (auto& [pc, need] : parentNeeds)
+        {
+            const auto& has = parentHas[pc];
+            for (auto& v : need) if (! has.count (v)) return "foreign_key_violation: " + pc + " " + v.substr (0, 40);
+        }
+        return {};
+    }
+};
+} // namespace
+
 DbResult UserData::backupTable (const std::string& json, const std::string& table, std::vector<std::string>& columns, std::vector<mj::Value>& rows)
 {
     columns.clear(); rows.clear();
@@ -590,6 +693,18 @@ DbResult UserData::importJson (const std::string& json, const RestoreLimits& lim
     std::uint64_t totalRows = 0;
     std::vector<std::vector<ColInfo>> schema;
     std::vector<std::pair<size_t, size_t>> rowSpans;
+    // N20 R8-04: in validate-only mode the database's own rules are checked too (see ConstraintCheck)
+    ConstraintCheck cc;
+    std::unique_ptr<Db::Tx> probeTx;
+    if (validateOnly)
+    {
+        for (const auto& t : names) { std::vector<std::string> cn; for (auto& c : tableColumns (db_, t)) cn.push_back (c.name); cc.prepare (db_, t, cn); }
+        cc.noteParents (db_);
+        if (auto r = db_.exec ("PRAGMA foreign_keys=OFF"); ! r.ok) return r;          // checked by ConstraintCheck instead
+        probeTx = std::make_unique<Db::Tx> (db_);
+        if (! probeTx->active()) return { false, 0, "probe_begin_failed" };
+        if (auto r = db_.exec ("DELETE FROM meta; INSERT INTO settings (key, value) VALUES ('system_write', '1')"); ! r.ok) return r;
+    }
     for (const auto& t : names)
     {
         const auto* tsp = spanOf (tables, t);
@@ -620,6 +735,14 @@ DbResult UserData::importJson (const std::string& json, const RestoreLimits& lim
                 row.push_back (fromJson (rr.a[i]));
             }
             th.row (row);
+            if (validateOnly)
+            {   // the row as the database would take it, then removed again (constant memory)
+                std::string colList, qs;
+                for (size_t i = 0; i < cols.size(); ++i) { colList += (i ? "," : "") + std::string ("\"") + cols[i].name + "\""; qs += i ? ",?" : "?"; }
+                if (auto r = db_.run ("INSERT INTO " + t + " (" + colList + ") VALUES (" + qs + ")", row); ! r.ok) { bad = "constraint: " + t + ": " + r.message; return false; }
+                if (auto r = db_.run ("DELETE FROM " + t + " WHERE rowid = last_insert_rowid()", {}); ! r.ok) { bad = "constraint: " + t + ": " + r.message; return false; }
+                cc.row (t, cn, rr);
+            }
             ++n; ++totalRows;
             if (n > lim.maxRowsPerTable || totalRows > lim.maxRowsTotal) { bad = "too_many_rows: " + t; return false; }
             return true;
@@ -629,7 +752,11 @@ DbResult UserData::importJson (const std::string& json, const RestoreLimits& lim
         schema.push_back (std::move (cols));
         rowSpans.push_back (*rsp);
     }
-    if (validateOnly) return {};
+    if (validateOnly)
+    {   // nothing is kept: the probe transaction is rolled back when probeTx goes out of scope
+        if (auto e = cc.finish(); ! e.empty()) return { false, 0, e };
+        return {};
+    }
     Db::Tx tx (db_);
     if (! tx.active()) return { false, tx.beginResult().code, "restore_begin_failed: " + tx.beginResult().message };
     if (auto r = db_.exec ("PRAGMA defer_foreign_keys=ON"); ! r.ok) return r;

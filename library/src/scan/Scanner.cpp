@@ -427,9 +427,9 @@ ScanReport Scanner::scanRoot (const std::string& rootId, const ScanOptions& opt)
             // (N20 R6 CI: only when there is something to fold back - above 1 MB - so a scan that writes little does not
             // pay an fsync every 250 ms)
             if (const auto now = wallMs(), wb = db.walBytes();
-                (wb > ((std::int64_t) 1 << 20) && now - lastCheckpointMs >= 250) || (wb > ((std::int64_t) 8 << 20) && now - lastCheckpointMs >= 50))
-            {
-                db.checkpointBounded (wb > ((std::int64_t) 16 << 20) ? 1000 : 50);
+                (wb > ((std::int64_t) 1 << 20) && now - lastCheckpointMs >= 250) || (wb > ((std::int64_t) 4 << 20) && now - lastCheckpointMs >= 50))
+            {   // (N20 R8 CI: 44 MB peak on a fast runner - earlier trigger, and up to 3 s for a reader gap once above 12 MB)
+                db.checkpointBounded (wb > ((std::int64_t) 12 << 20) ? 3000 : 50);
                 lastCheckpointMs = wallMs();
             }
             point ("after_batch");

@@ -16,5 +16,6 @@ namespace sld::scan
 struct FollowReport { int moved = 0, replaced = 0, offers = 0, conflicts = 0; };
 store::DbResult applyIndexEvents (store::UserData& ud, store::Index& idx, FollowReport& out);
 // re-attachment: restore the offered data at its location (refused if the location now has its own data) or discard it
-store::DbResult reattach (store::UserData& ud, std::int64_t offerId, bool accept);
+// N20 R8-03: the index is consulted so that an offer is applied only onto the file it was made for
+store::DbResult reattach (store::UserData& ud, store::Index& idx, std::int64_t offerId, bool accept);
 } // namespace sld::scan

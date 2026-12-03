@@ -99,7 +99,7 @@ TEST (ReviewR4, DismissedOfferMakesMoveTakeAnOlderItemsOffer)
     // the owner dismisses the NEWEST offer at a.wav (item #2's favourite: "not for the new recording")
     const auto newest = W.ud.db().scalarInt ("SELECT max(id) FROM reattach_offers WHERE location = 'src:a.wav'").value_or (0);
     const auto offersBefore = W.offerList();
-    CHECK (scan::reattach (W.ud, newest, false).ok);
+    CHECK (scan::reattach (W.ud, W.idx, newest, false).ok);
     const auto r2 = W.scan(); W.follow();
     sldt::note ("events", W.events());
     sldt::note ("state", std::string ("first: ") + (r1.cancelled ? "cancelled" : r1.completed ? "completed" : "other") + "; offers before dismiss: " + offersBefore

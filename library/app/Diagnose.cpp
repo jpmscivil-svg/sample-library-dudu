@@ -195,7 +195,8 @@ Diagnosis diagnose (const std::string& dataDir, int verifyBackups)
         if (! okU && ! newerUnverified.empty())   // N20 R7-07: after the restore instruction, never as the one to restore
             d.advice.push_back ("Note: a newer backup exists but is larger than this version can restore (" + fsys::path (p8 (newerUnverified)).filename().string()
                                 + "); keep it. A restore from an older backup lacks the changes made after that backup.");
-        if (okU && ! okI) d.advice.push_back ("Only the index is affected. User data is intact. The index can be rebuilt from your sources by restoring the newest verified backup into a new folder (as above) and indexing again.");
+        // N20 R8-05: with intact user data, a restore would only lose the changes made since the backup
+        if (okU && ! okI) d.advice.push_back ("Only the index is affected. Your user data is intact - do NOT restore a backup (that would lose the changes made since it). The index holds nothing that cannot be rebuilt from your sources; keep this folder and ask for help rebuilding the index.");
         d.advice.push_back ("Keep the original folder until the restored library has been checked.");
     }
     mj::Value adv = mj::Value::array(); for (auto& a : d.advice) adv.a.push_back (str (a));

@@ -7,7 +7,7 @@ os.makedirs(dest, exist_ok=True)
 if os.listdir(dest): sys.exit("destination not empty: " + dest)
 work = tempfile.mkdtemp(prefix="sld-corpus-")
 env = dict(os.environ, GIT_LFS_SKIP_SMUDGE="1")
-def git(*a): subprocess.run(["git", "-C", work] + list(a), check=True, env=env, stdout=subprocess.DEVNULL)
+def git(*a): subprocess.run(["git", "-C", work, "-c", "core.autocrlf=false", "-c", "core.eol=lf"] + list(a), check=True, env=env, stdout=subprocess.DEVNULL)
 git("init", "-q"); git("remote", "add", "origin", man["source"])
 git("-c", "protocol.version=2", "fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", man["commit"])
 paths = ["LICENSE"] + [e["rel"] for e in man["entries"]]
@@ -15,7 +15,9 @@ paths = ["LICENSE"] + [e["rel"] for e in man["entries"]]
 # retried (3 attempts). Integrity is unaffected: every file's SHA-256 is verified below either way.
 import time
 for attempt in range(3):
-    r = subprocess.run(["git", "-C", work, "checkout", "-q", man["commit"], "--"] + paths, env=env)
+    # N20: no line-ending conversion (a retried checkout on Windows produced a converted LICENSE), and a retry
+    # overwrites anything a failed attempt left behind (-f)
+    r = subprocess.run(["git", "-C", work, "-c", "core.autocrlf=false", "-c", "core.eol=lf", "checkout", "-q", "-f", man["commit"], "--"] + paths, env=env)
     if r.returncode == 0: break
     print(f"checkout attempt {attempt + 1} failed (exit {r.returncode}); retrying", flush=True)
     time.sleep(15 * (attempt + 1))

@@ -173,13 +173,17 @@ TEST (ReviewR7, UncertainOfferAtTheMovedItemCanNeverBeAccepted)
     fsys::rename (W.base / "Src" / "a.wav", W.base / "Src" / "kept_a.wav");
     writeFile (W.base / "Src" / "a.wav", "A-NEW-TAKE-DIFFERENT");
     CHECK (W.scan().completed); W.follow();
-    const auto id = W.offerId ("src:kept_a.wav", "edited_since_last_check");
+    // N20 R8 (adapted, disclosed): the uncertain rows are now offered where the owner made them (a.wav, the new file). The
+    // defect's essence is kept: the target location already has data of its own, and accepting must still work (merge).
+    CHECK (W.ud.db().run ("INSERT INTO location_user (location, favourite, protected, updated_at) VALUES ('src:a.wav', 1, 0, 1)", {}).ok);
+    const auto id = W.offerId ("src:a.wav", "edited_since_last_check");
     CHECK (id > 0);
-    const auto acc = scan::reattach (W.ud, id, true);
-    sldt::note ("accept", std::string (acc.ok ? "ok" : "REFUSED: " + acc.message) + "; kept_a.wav: tag1=" + std::to_string (W.tagOn ("src:kept_a.wav", 1))
-                          + " tag2=" + std::to_string (W.tagOn ("src:kept_a.wav", 2)) + "; offers: " + W.offerList());
+    const auto acc = scan::reattach (W.ud, W.idx, id, true);
+    sldt::note ("accept", std::string (acc.ok ? "ok" : "REFUSED: " + acc.message) + "; a.wav: tag2=" + std::to_string (W.tagOn ("src:a.wav", 2))
+                          + "; kept_a.wav: tag1=" + std::to_string (W.tagOn ("src:kept_a.wav", 1)) + "; offers: " + W.offerList());
     CHECK (acc.ok);
-    CHECK_EQ (W.tagOn ("src:kept_a.wav", 2), (std::int64_t) 1);
+    CHECK_EQ (W.tagOn ("src:a.wav", 2), (std::int64_t) 1);
+    CHECK_EQ (W.tagOn ("src:kept_a.wav", 1), (std::int64_t) 1);
 }
 
 #if defined(__linux__)

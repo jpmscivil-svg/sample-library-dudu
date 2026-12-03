@@ -21,6 +21,7 @@
   #define NOMINMAX
  #endif
  #include <windows.h>
+ #include <winioctl.h>
  #include <winternl.h>
  #include <aclapi.h>
  #include <sddl.h>
@@ -294,6 +295,18 @@ bool identityChainProvenImpl (const std::string& path)
     wchar_t buf[32768]; const DWORD n = GetFinalPathNameByHandleW (f.h, buf, 32768, FILE_NAME_NORMALIZED | VOLUME_NAME_GUID);
     if (n == 0 || n >= 32768) return false;
     std::wstring p (buf, n);
+    {   // N20 R8-02: a volume on a FILE-BACKED virtual disk (VHD/VHDX attached as a drive or folder) may live inside a
+        // source: never provable. The disk's bus type is asked through the volume; if it cannot be read: not provable.
+        if (p.size() < 48) return false;
+        HANDLE v = CreateFileW (p.substr (0, 48).c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (v == INVALID_HANDLE_VALUE) return false;
+        Handle vh (v);
+        STORAGE_PROPERTY_QUERY q {}; q.PropertyId = StorageDeviceProperty; q.QueryType = PropertyStandardQuery;
+        alignas (8) unsigned char out[1024] {}; DWORD got = 0;
+        if (! DeviceIoControl (vh.h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof q, out, sizeof out, &got, nullptr) || got < sizeof (STORAGE_DEVICE_DESCRIPTOR)) return false;
+        const auto* dd = reinterpret_cast<const STORAGE_DEVICE_DESCRIPTOR*> (out);
+        if (dd->BusType == BusTypeFileBackedVirtual) return false;
+    }
     for (int depth = 0; depth < 4096 && ! p.empty(); ++depth)
     {
         HANDLE x = CreateFileW (p.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
@@ -1193,14 +1206,14 @@ bool mountRootIsWhole (const std::string& path)
             else o += x[i];
         return o;
     };
-    struct M { std::string dev, root, mnt, type; };
+    struct M { std::string dev, root, mnt, type, source; };
     std::vector<M> ms; std::map<std::string, int> devCount;
     std::string line;
     while (std::getline (mi, line))
     {
         std::istringstream ls (line); std::string id, parent; M m;
         if (! (ls >> id >> parent >> m.dev >> m.root >> m.mnt)) continue;
-        if (const auto dash = line.find (" - "); dash != std::string::npos) { std::istringstream ts (line.substr (dash + 3)); ts >> m.type; }
+        if (const auto dash = line.find (" - "); dash != std::string::npos) { std::istringstream ts (line.substr (dash + 3)); ts >> m.type >> m.source; m.source = unescape (m.source); }
         m.root = unescape (m.root); m.mnt = unescape (m.mnt);
         ++devCount[m.dev]; ms.push_back (m);
     }
@@ -1215,22 +1228,19 @@ bool mountRootIsWhole (const std::string& path)
         }
         return best;
     };
-    // N20 R7-02: a filesystem stacked on other directories (overlay upper/lower dirs, FUSE such as bindfs/mergerfs,
-    // network shares that may loop back) can show a source's folders under its own device: never provable
-    auto stacked = [] (const std::string& t)
-    {
-        static const char* bad[] = { "overlay", "aufs", "unionfs", "nfs", "nfs4", "cifs", "smb3", "smbfs", "9p", "virtiofs", "ceph", "glusterfs" };
-        if (t.empty() || t.rfind ("fuse", 0) == 0) return true;
-        for (auto* b : bad) if (t == b) return true;
-        return false;
-    };
-    if (const M* r = containing ("/"); ! r || r->root != "/" || devCount[r->dev] != 1 || stacked (r->type)) return false;
+    // N20 R7-02/R8-02: only local block filesystems on a real device are provable - an ALLOW-list (a deny-list missed
+    // types), and never one backed by a file (loop) or a network block device: its writes would land in a file that may
+    // itself sit inside a source (an image file mounted from a sample library).
+    auto stacked = [&ms] (const std::string& t) { (void) ms; static const char* ok[] = { "ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "jfs", "reiserfs", "tmpfs", "ramfs" };
+                                                  for (auto* x : ok) if (t == x) return false; return true; };
+    auto fileBacked = [] (const std::string& src) { return src.rfind ("/dev/loop", 0) == 0 || src.rfind ("/dev/nbd", 0) == 0; };
+    if (const M* r = containing ("/"); ! r || r->root != "/" || devCount[r->dev] != 1 || stacked (r->type) || fileBacked (r->source)) return false;
     for (size_t at = 0;;)
     {   // "/" (above), then each longer prefix up to the location itself
         const auto cut = target.find ('/', at + 1);
         const std::string prefix = target.substr (0, cut == std::string::npos ? target.size() : std::max<size_t> (cut, 1));
         const M* m = containing (prefix);
-        if (! m || m->root != "/" || devCount[m->dev] != 1 || stacked (m->type)) return false;
+        if (! m || m->root != "/" || devCount[m->dev] != 1 || stacked (m->type) || fileBacked (m->source)) return false;
         if (cut == std::string::npos) break;
         at = cut;
     }

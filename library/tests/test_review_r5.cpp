@@ -108,7 +108,9 @@ TEST (ReviewR5, EditOnNotYetReadReplacementIsSilentlyAppliedToTheKeptOldTake)
     CHECK (r2.completed);
     // N20 R6 (adapted, disclosed): tag 1 was also given after the last check, so it is uncertain too: it is OFFERED at
     // the moved old take (reason edited_since_last_check), not applied - nothing is lost, nothing is guessed
-    CHECK (W.tagOn (kept, 1) == 1 || W.offerList().find (kept + "/edited_since_last_check") != std::string::npos);
+    // N20 R8 (adapted again, disclosed): uncertain rows are now offered where the owner made them (the location, i.e. the
+    // new take); tag 1 is on the old take or offered - never lost
+    CHECK (W.tagOn (kept, 1) == 1 || W.offerList().find (k + "/edited_since_last_check") != std::string::npos);
     // the edit made on the new take is never SILENTLY put on another file: it stays on the new take or is offered
     CHECK_EQ (W.tagOn (kept, 2), (std::int64_t) 0);
 }

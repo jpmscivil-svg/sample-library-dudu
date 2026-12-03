@@ -408,7 +408,7 @@ TEST (ReviewR6, UncheckedEditsAreOfferedAtTheMovedItem)
     CHECK_EQ (r.moved, (std::int64_t) 1);
     CHECK_EQ (W.tagOn ("src:kept_a.wav", 1), (std::int64_t) 1);               // checked: follows
     CHECK_EQ (W.tagOn ("src:kept_a.wav", 2), (std::int64_t) 0);               // unchecked: not applied...
-    CHECK (W.offerList().find ("src:kept_a.wav/edited_since_last_check") != std::string::npos);   // ...offered there
+    CHECK (W.offerList().find ("src:a.wav/edited_since_last_check") != std::string::npos);   // ...offered where it was made (N20 R8)
     CHECK (W.offerList().find ("\"tags\":[2]") != std::string::npos);
     CHECK_EQ (W.tagOn ("src:a.wav", 1) + W.tagOn ("src:a.wav", 2), (std::int64_t) 0);   // nothing kept on the new file
 }
