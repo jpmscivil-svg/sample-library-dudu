@@ -168,10 +168,16 @@ TEST (ReviewR11, SourceAddedInsideAnUnavailableExportRootLocksTheLibraryOut)
     }
     std::string addedWhileUnavailable;
     {
+        // (adapted, disclosed: the Windows volume names, as in test_n19 - "local" refuses the data folder itself on Windows)
+#ifdef _WIN32
+        fs::testVolumeName = [] (const std::string& p) { return p.find ("Out") != std::string::npos ? std::string ("exFAT") : std::string ("NTFS"); };
+#else
         fs::testVolumeName = [] (const std::string& p) { return p.find ("Out") != std::string::npos ? std::string ("exfat") : std::string ("local"); };
+#endif
         app::AppModel m; std::string err;
         const bool opened = m.open (s8 (base / "Data"), SLD_TEST_WORKER_EXE, err);
         fs::testVolumeName = nullptr;
+        if (! opened) sldt::note ("open_while_unavailable", err);
         CHECK (opened);
         const auto s = m.addSource (s8 (base / "Out" / "Lib"));
         addedWhileUnavailable = s.ok ? "ok" : s.error + " " + s.detail;
