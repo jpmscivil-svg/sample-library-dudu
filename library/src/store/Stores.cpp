@@ -571,36 +571,25 @@ const std::pair<size_t, size_t>* spanOf (const Spans& s, const std::string& k) {
 
 namespace
 {
-// N20 R8-04: what the database itself would enforce on a restore, checked while streaming (validate-only): each row is
-// inserted into the empty in-memory schema and removed again (NOT NULL, CHECK, types); duplicates of every PRIMARY KEY
-// and UNIQUE column set are found from sorted 128-bit row-key hashes; foreign keys against the parent values seen.
+// N20 R8-04/R9-06/R9-07: what the database itself would enforce on a restore, checked while streaming (validate-only):
+// each row is inserted into the empty in-memory schema and removed again (NOT NULL, CHECK, types), a NULL INTEGER
+// PRIMARY KEY is refused, and foreign keys are checked against the parent values seen. DUPLICATE keys are not checked
+// here (memory): the restore finds them and then rolls back, removing everything it created.
 struct ConstraintCheck
 {
-    struct KeySet { std::vector<int> cols; std::vector<std::pair<std::uint64_t, std::uint64_t>> hashes; };
     struct Fk { int col; std::string parent, parentCol; };
-    std::map<std::string, std::vector<KeySet>> keys;                  // table -> unique column sets
+    std::map<std::string, int> intPk;                                 // table -> its INTEGER PRIMARY KEY column
+    std::string nullIntPk;
     std::map<std::string, std::vector<Fk>> fks;                       // child table -> its foreign keys
     std::map<std::string, std::set<std::string>> parentHas, parentNeeds;   // "table.col" -> values (as written)
     std::map<std::string, std::vector<std::string>> parentCols;       // parent table -> referenced columns
-    static std::pair<std::uint64_t, std::uint64_t> h128 (const std::string& x)
-    {
-        std::uint64_t a = 1469598103934665603ULL, b = 1099511628211ULL ^ x.size();
-        for (unsigned char c : x) { a = (a ^ c) * 1099511628211ULL; b = (b + c) * 0x9E3779B97F4A7C15ULL; b ^= b >> 29; }
-        return { a, b };
-    }
     void prepare (Db& db, const std::string& t, const std::vector<std::string>& cols)
     {
         auto idx = [&] (const std::string& n) { for (size_t i = 0; i < cols.size(); ++i) if (cols[i] == n) return (int) i; return -1; };
         std::vector<Row> ti; db.query ("SELECT name, pk, upper(type) FROM pragma_table_info(?) ORDER BY pk", { t }, ti);
         std::vector<int> pk; for (auto& r : ti) if (std::get<std::int64_t> (r[1]) > 0) pk.push_back (idx (std::get<std::string> (r[0])));
-        if (! pk.empty()) keys[t].push_back ({ pk, {} });
-        std::vector<Row> il; db.query ("SELECT name FROM pragma_index_list(?) WHERE \"unique\" = 1 AND origin <> 'pk'", { t }, il);
-        for (auto& r : il)
-        {
-            std::vector<Row> ii; db.query ("SELECT name FROM pragma_index_info(?) ORDER BY seqno", { std::get<std::string> (r[0]) }, ii);
-            KeySet k; for (auto& c : ii) k.cols.push_back (idx (std::get<std::string> (c[0])));
-            keys[t].push_back (std::move (k));
-        }
+        if (pk.size() == 1) for (auto& r : ti) if (std::get<std::int64_t> (r[1]) == 1 && std::get<std::string> (r[2]) == "INTEGER") intPk[t] = pk[0];
+
         std::vector<Row> fl; db.query ("SELECT \"from\", \"table\", \"to\" FROM pragma_foreign_key_list(?)", { t }, fl);
         for (auto& r : fl)
         {
@@ -615,12 +604,10 @@ struct ConstraintCheck
     }
     void row (const std::string& t, const std::vector<std::string>& cols, const mj::Value& rr)
     {
-        for (auto& k : keys[t])
-        {
-            std::string key; bool anyNull = false;
-            for (int c : k.cols) { if (c < 0) continue; if (rr.a[(size_t) c].type == mj::Type::Null) anyNull = true; key += mj::write (rr.a[(size_t) c]); key += '\x1f'; }
-            if (! anyNull) k.hashes.push_back (h128 (key));               // NULLs never collide in UNIQUE
-        }
+        // N20 R9-06: no per-row key hashes any more (they exceeded the memory budget on large valid backups). Duplicate
+        // keys are left to the restore itself, which then rolls back and removes everything it created.
+        // N20 R9-07: an INTEGER PRIMARY KEY that is NULL would get an automatic id in the probe - refused explicitly
+        if (auto ip = intPk.find (t); ip != intPk.end() && ip->second >= 0 && rr.a[(size_t) ip->second].type == mj::Type::Null) nullIntPk = t;
         if (auto it = parentCols.find (t); it != parentCols.end())
             for (auto& pc : it->second)
                 for (size_t i = 0; i < cols.size(); ++i) if (cols[i] == pc) parentHas[t + "." + pc].insert (mj::write (rr.a[i]));
@@ -630,8 +617,7 @@ struct ConstraintCheck
     }
     std::string finish()
     {
-        for (auto& [t, list] : keys)
-            for (auto& k : list) { std::sort (k.hashes.begin(), k.hashes.end()); if (std::adjacent_find (k.hashes.begin(), k.hashes.end()) != k.hashes.end()) return "duplicate_key: " + t; }
+        if (! nullIntPk.empty()) return "null_primary_key: " + nullIntPk;
         for (auto& [pc, need] : parentNeeds)
         {
             const auto& has = parentHas[pc];

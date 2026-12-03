@@ -247,7 +247,7 @@ TEST (ReviewR8, TwinOfferAtTheOldLocationIsAcceptedOntoAThirdFileAndWithdrawsThe
 
 // N20 R8-04 (author): validate-only also refuses what the database itself would refuse - a duplicate primary key, a
 // violated CHECK, a NULL in a NOT NULL column - so "verified" means the restore will accept it
-TEST (ReviewR8, ValidateOnlyRefusesDuplicateKeysChecksAndNulls)
+TEST (ReviewR8, ValidateOnlyRefusesChecksAndNullsAndTheRestoreRefusesDuplicates)
 {
     const auto base = fsys::path (sldt::tempDir ("r8-validate"));
     fsys::create_directories (base / "A");
@@ -271,5 +271,9 @@ TEST (ReviewR8, ValidateOnlyRefusesDuplicateKeysChecksAndNulls)
     std::string nul = json; { const auto r = nul.find ("[2,\"y\"]"); nul.replace (r, 7, "[2,null]"); }
     const auto vd = verdict (manifestFixed (dup)), vc = verdict (manifestFixed (chk)), vn = verdict (manifestFixed (nul));
     sldt::note ("verdicts", "duplicate id: " + vd + " | CHECK scope: " + vc + " | NULL name: " + vn);
-    CHECK (vd != "ACCEPTED"); CHECK (vc != "ACCEPTED"); CHECK (vn != "ACCEPTED");
+    // N20 R9-06 (author test changed, disclosed): duplicate keys are no longer checked by validate-only (memory); the
+    // restore itself refuses them and rolls back
+    CHECK (vc != "ACCEPTED"); CHECK (vn != "ACCEPTED");
+    { store::UserData b; CHECK (b.open (reg, "a", "dup.sqlite").ok); const auto r = b.importJson (manifestFixed (dup)); sldt::note ("restore_of_duplicate", r.ok ? "ACCEPTED" : r.message);
+      CHECK (! r.ok); CHECK_EQ (b.db().scalarInt ("SELECT count(*) FROM tags").value_or (-1), (std::int64_t) 0); }
 }

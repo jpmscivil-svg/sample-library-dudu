@@ -193,6 +193,7 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Index& idx, Follow
         if (auto r = collect (u, from, data, any); ! r.ok) return r;
         if (! any) continue;
         if (auto r = remove (u, from); ! r.ok) return r;
+        data.set ("for_content", val (e[13]));                         // N20 R9-05: the file at `to`
         if (auto r = offer (u, to, "ambiguous_move (from " + from + "; several names of one file)", e[6], e[7], data); ! r.ok) return r;
         ++out.offers;
     }
@@ -244,13 +245,17 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Index& idx, Follow
         ++out.moved;
         if (! m.any) continue;
         if (m.anyUncertain)
-        {   // N20 R8-03: uncertain rows stay OFFERED where the owner made them (the location, now holding the new file),
-            // naming that file's content and where the earlier file went; one offer, no twin
-            mj::Value un = m.uncertain;
-            un.set ("for_content", m.fromNewContent);
+        {   // N20 R9-04: uncertain rows (changed after the last check, while the library still showed the departed item at
+            // `from`) are offered to BOTH candidates - the moved departed item at `to` and the new file now at `from`.
+            // Each offer is bound to its file's content (a stale one is refused); accepting one withdraws the other.
+            const std::string group = std::to_string (*inst) + ":" + std::to_string (asInt ((*m.e)[0])) + ":uncertain";
+            mj::Value atTo = m.uncertain, atFrom = m.uncertain;
+            atTo.set ("for_content", val ((*m.e)[13])); atTo.set ("group", mj::Value::string (group));
+            atFrom.set ("for_content", m.fromNewContent); atFrom.set ("group", mj::Value::string (group));
+            if (auto r = offer (u, m.to, "edited_since_last_check (changed after the library last checked " + m.from + "; this file was there then)", (*m.e)[6], (*m.e)[7], atTo); ! r.ok) return r;
             if (auto r = offer (u, m.from, "edited_since_last_check (changed after the library last checked this location; the earlier file there is now "
-                                + m.to + " and received its other data)", (*m.e)[6], (*m.e)[7], un); ! r.ok) return r;
-            ++out.offers;
+                                + m.to + ")", (*m.e)[6], (*m.e)[7], atFrom); ! r.ok) return r;
+            out.offers += 2;
             const auto& d = m.data;
             if (d.get ("location_user").type != mj::Type::Object && d.get ("collections").a.empty() && d.get ("tags").a.empty()) continue;   // nothing certain
         }
@@ -263,6 +268,19 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Index& idx, Follow
             ++out.conflicts; ++out.offers;
         }
         else if (auto r = restore (u, m.to, m.data); ! r.ok) return r;
+    }
+    // N20 R9-04: pending offers meant for a file that moved follow it (their for_content is that file's content)
+    for (auto& m : moves)
+    {
+        std::vector<Row> po;
+        if (auto r = u.query ("SELECT id, payload FROM reattach_offers WHERE location = ?", { m.from }, po); ! r.ok) return r;
+        for (auto& x : po)
+        {
+            mj::Value pl; std::string pe;
+            if (! mj::parse (asText (x[1]), pl, pe)) continue;
+            if (pl.get ("for_content").type == mj::Type::String && ! isNull ((*m.e)[13]) && pl.get ("for_content").s == asText ((*m.e)[13]))
+                if (auto r = u.run ("UPDATE reattach_offers SET location = ? WHERE id = ?", { m.to, x[0] }); ! r.ok) return r;
+        }
     }
     const std::string mark = std::to_string (*inst) + ":" + std::to_string (asInt (ev.back()[0]));
     if (auto r = u.run ("INSERT INTO settings (key, value) VALUES ('index_events_applied', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", { mark }); ! r.ok) return r;
@@ -287,6 +305,9 @@ store::DbResult reattach (store::UserData& ud, store::Index& idx, std::int64_t o
         if (! mj::parse (asText (o[0][1]), payload, perr)) return { false, 0, "offer_unreadable: " + perr };
         // N20 R8-03: the offer is applied only onto the file it was made for - if the location now holds other content,
         // it is stale (refused; the owner can still dismiss it)
+        // N20 R9-05: an offer that does not name the content it is meant for (made by an earlier version) cannot be
+        // checked - it is not applied blind (it can still be dismissed)
+        if (payload.get ("for_content").type != mj::Type::String) return { false, 0, "offer_unverifiable (made by an earlier version; dismiss it and re-apply by hand)" };
         if (const auto& fc = payload.get ("for_content"); fc.type == mj::Type::String)
         {
             const auto c = loc.find (':');
@@ -301,6 +322,18 @@ store::DbResult reattach (store::UserData& ud, store::Index& idx, std::int64_t o
         }
         // N20 R7-04/R8-01: merged into the location's own data (sets; flags OR-ed) - nothing is overwritten or removed
         if (auto r = restore (u, loc, payload); ! r.ok) return r;
+        // N20 R9-04: the twin of a grouped offer (the other candidate) is withdrawn once this one is accepted
+        if (const auto& g = payload.get ("group"); g.type == mj::Type::String)
+        {
+            std::vector<Row> twins;
+            if (auto r = u.query ("SELECT id, payload FROM reattach_offers WHERE id <> ?", { offerId }, twins); ! r.ok) return r;
+            for (auto& t : twins)
+            {
+                mj::Value tp; std::string te;
+                if (mj::parse (asText (t[1]), tp, te) && tp.get ("group").type == mj::Type::String && tp.get ("group").s == g.s)
+                    if (auto r = u.run ("DELETE FROM reattach_offers WHERE id = ?", { t[0] }); ! r.ok) return r;
+            }
+        }
     }
     if (auto r = u.run ("DELETE FROM reattach_offers WHERE id = ?", { offerId }); ! r.ok) return r;
     return tx.commit();

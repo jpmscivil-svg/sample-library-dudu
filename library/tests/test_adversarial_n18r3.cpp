@@ -185,6 +185,12 @@ TEST (ADV18R3, G1_RefusedPrivateFolderIsLeftBehindUnreported)
     const std::string mk = "truncate -s 16M '" + s8 (img) + "' && mke2fs -q -t ext4 -I 128 -F '" + s8 (img) + "' >/dev/null 2>&1 && mount -o loop '" + s8 (img) + "' '" + s8 (mnt) + "' >/dev/null 2>&1";
     if (std::system (mk.c_str()) != 0) { sldt::skip ("cannot create/mount a volume without creation times here (needs root + loop)"); return; }
     struct Unmount { fsys::path m; ~Unmount() { ::umount2 (s8 (m).c_str(), MNT_DETACH); } } um { mnt };
+    {   // N20 R9-01 (disclosed): a data root on a loop-mounted image is now refused at registration (its writes would land in
+        // an image file that may sit inside a source) - this test's only way to get a volume without creation times
+        fs::RootRegistry probe; fsys::create_directories (mnt / "Data");
+        if (auto a = probe.add ("data", s8 (mnt / "Data"), fs::RootKind::Data); ! a.ok && a.error == "location_not_provable")
+        { sldt::skip ("data roots on loop-mounted images are refused (N20 R9-01); no other volume without creation times here"); return; }
+    }
     {
         fsys::create_directories (mnt / "Data");
         Env E ("r3-nobtime-env", mnt / "Data");

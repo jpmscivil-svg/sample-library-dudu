@@ -182,6 +182,9 @@ Diagnosis diagnose (const std::string& dataDir, int verifyBackups)
         ba.a.push_back (o);
     }
     rep.set ("backups", ba);
+    // N20 R9-07: what "verified" covers, stated
+    rep.set ("restore_check_covers", str ("structure, columns, value types, per-row rules (NOT NULL, CHECK), references, and every table's checksum; "
+                                          "duplicate keys are found by the restore itself, which then removes everything it created"));
     d.healthy = okU && okI;
     rep.set ("state", str (d.healthy ? "healthy" : okU ? "index_needs_attention" : "user_data_needs_attention"));
     if (d.healthy) d.advice.push_back ("Both stores are readable and consistent. Nothing needs to be done.");

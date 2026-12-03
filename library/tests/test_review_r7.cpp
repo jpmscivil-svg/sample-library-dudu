@@ -148,10 +148,14 @@ TEST (ReviewR7, EditOnTheNewFileAfterTheScanShowedItIsTakenOffItAndOfferedOnlyAt
     CHECK_EQ (W.tagOn ("src:kept_a.wav", 1), (std::int64_t) 1);
     // the owner's edit on the shown new take stays on it (or, at the very least, is offered AT THE NEW TAKE)
     const auto offers = W.offerList();
-    const bool offeredAtNew = offers.find ("src:a.wav/") != std::string::npos && offers.find ("[2]") != std::string::npos
-                              && offers.find ("[2]") > offers.find ("src:a.wav/");
+    // N20 R9 (adapted, disclosed): R8 established that the library still shows the departed item at a.wav until events
+    // are applied, and R9 requires that the moved item can still receive such an edit - so the edit is ambiguous (N01:
+    // offer, never guess): it is offered at the new take AND at the moved old take, as one group (accepting one withdraws
+    // the other). This test's requirement "never offered at the old item" therefore no longer holds; the requirement that
+    // the edit is offered at the new take does. (The former search also matched "[2]" inside the other offer.)
+    const auto atNew = offers.find ("src:a.wav/edited_since_last_check");
+    const bool offeredAtNew = atNew != std::string::npos && offers.find ("\"tags\":[2]", atNew) != std::string::npos;
     CHECK (W.tagOn ("src:a.wav", 2) == 1 || offeredAtNew);
-    CHECK (offers.find ("src:kept_a.wav/edited_since_last_check") == std::string::npos);
 }
 
 // R7-03: a continuing move whose departed item has BOTH certain rows (checked) and uncertain rows (edited since the

@@ -429,7 +429,9 @@ ScanReport Scanner::scanRoot (const std::string& rootId, const ScanOptions& opt)
             if (const auto now = wallMs(), wb = db.walBytes();
                 (wb > ((std::int64_t) 1 << 20) && now - lastCheckpointMs >= 250) || (wb > ((std::int64_t) 4 << 20) && now - lastCheckpointMs >= 50))
             {   // (N20 R8 CI: 44 MB peak on a fast runner - earlier trigger, and up to 3 s for a reader gap once above 12 MB)
-                db.checkpointBounded (wb > ((std::int64_t) 12 << 20) ? 3000 : 50);
+                if (wb <= ((std::int64_t) 12 << 20)) db.checkpointBounded (50);
+                else for (int i = 0; i < 30 && ! cancelled(); ++i)   // N20 R9-08: up to 3 s, in 100 ms steps that see a cancel
+                    if (! db.checkpointBounded (100).busy) break;
                 lastCheckpointMs = wallMs();
             }
             point ("after_batch");

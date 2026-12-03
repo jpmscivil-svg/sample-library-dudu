@@ -1,6 +1,7 @@
 #include "SafeWriter.h"
 #include "util/Platform.h"
 #include <sstream>
+#include <functional>
 #include <map>
 #include <fstream>
 #include <cstring>
@@ -305,7 +306,10 @@ bool identityChainProvenImpl (const std::string& path)
         alignas (8) unsigned char out[1024] {}; DWORD got = 0;
         if (! DeviceIoControl (vh.h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof q, out, sizeof out, &got, nullptr) || got < sizeof (STORAGE_DEVICE_DESCRIPTOR)) return false;
         const auto* dd = reinterpret_cast<const STORAGE_DEVICE_DESCRIPTOR*> (out);
-        if (dd->BusType == BusTypeFileBackedVirtual) return false;
+        // N20 R9-03: also virtual-bus (ImDisk-style drivers), iSCSI (may loop back to a VHDX) and unknown bus types. Volumes
+        // that present as ordinary disks while backed by a file (e.g. encrypted file containers) cannot be told apart
+        // here - disclosed as the boundary of what the app can observe.
+        if (dd->BusType == BusTypeFileBackedVirtual || dd->BusType == BusTypeVirtual || dd->BusType == BusTypeiScsi || dd->BusType == BusTypeUnknown) return false;
     }
     for (int depth = 0; depth < 4096 && ! p.empty(); ++depth)
     {
@@ -376,6 +380,11 @@ Status RootRegistry::add (const std::string& id, const std::string& path, RootKi
     if (! (attrs & FILE_ATTRIBUTE_DIRECTORY)) return Status::fail ("not_directory", path);
     if (isWritable (kind) && kind != RootKind::Data)                 // N19 §6 D (registration modifies nothing)
         if (auto v = checkWritableVolume (path); ! v.ok) return v;
+    // N20 R9-01: a WRITABLE root must lie where its location can be proven (the same proof as a recover target: no final
+    // link, whole ancestor chain, and - Linux - every mount crossed is a whole local filesystem on a real device;
+    // Windows - not a file-backed/virtual/iSCSI disk). A writable root reached through a bind mount, a loop/VHD image
+    // or similar could otherwise lie inside a source while its ancestor walk never passes the source root.
+    if (isWritable (kind) && ! identityChainProvenImpl (path)) return Status::fail ("location_not_provable", path);
     Root r { id, path, kind, ident, volumeGuidOf (path) };
     // disjointness: compare by identity along the ancestor chains (catches junction/symlink/subst aliases) and by
     // final normalised path (catches different spellings of the same location)
@@ -1233,14 +1242,44 @@ bool mountRootIsWhole (const std::string& path)
     // itself sit inside a source (an image file mounted from a sample library).
     auto stacked = [&ms] (const std::string& t) { (void) ms; static const char* ok[] = { "ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "jfs", "reiserfs", "tmpfs", "ramfs" };
                                                   for (auto* x : ok) if (t == x) return false; return true; };
-    auto fileBacked = [] (const std::string& src) { return src.rfind ("/dev/loop", 0) == 0 || src.rfind ("/dev/nbd", 0) == 0; };
-    if (const M* r = containing ("/"); ! r || r->root != "/" || devCount[r->dev] != 1 || stacked (r->type) || fileBacked (r->source)) return false;
+    // N20 R9-02: judged by the DEVICE NUMBER (mountinfo field 3), not the source name: loop (major 7) and nbd (43)
+    // directly, or anywhere below a device-mapper/md/partition stack (sysfs slaves / parent disk). Unknown: file-backed.
+    std::function<bool (const std::string&, int)> backed = [&backed] (const std::string& majmin, int depth) -> bool
+    {
+        if (depth > 16) return true;
+        const auto colon = majmin.find (':'); if (colon == std::string::npos) return true;
+        const int major = std::atoi (majmin.substr (0, colon).c_str());
+        if (major == 7 || major == 43) return true;
+        if (major == 0) return false;                                   // no block device (tmpfs, ramfs)
+        const std::string dir = "/sys/dev/block/" + majmin;
+        std::error_code ec;
+        if (! std::filesystem::exists (dir, ec)) return true;
+        auto devOf = [] (const std::filesystem::path& p) { std::ifstream f (p / "dev"); std::string d; f >> d; return d; };
+        if (std::filesystem::exists (std::filesystem::path (dir) / "partition", ec))
+        {   // a partition: judge the disk it belongs to
+            const auto parent = std::filesystem::canonical (dir, ec).parent_path();
+            const auto d = ec ? std::string() : devOf (parent);
+            return d.empty() ? true : backed (d, depth + 1);
+        }
+        const auto slaves = std::filesystem::path (dir) / "slaves";
+        if (std::filesystem::exists (slaves, ec))
+            for (auto& e : std::filesystem::directory_iterator (slaves, ec))
+            {
+                const auto n = e.path().filename().string();
+                if (n.rfind ("loop", 0) == 0 || n.rfind ("nbd", 0) == 0) return true;
+                const auto d = devOf (std::filesystem::path ("/sys/class/block") / n);
+                if (d.empty() || backed (d, depth + 1)) return true;
+            }
+        return false;
+    };
+    auto fileBacked = [&backed] (const M& m) { return m.source.rfind ("/dev/loop", 0) == 0 || m.source.rfind ("/dev/nbd", 0) == 0 || backed (m.dev, 0); };
+    if (const M* r = containing ("/"); ! r || r->root != "/" || devCount[r->dev] != 1 || stacked (r->type) || fileBacked (*r)) return false;
     for (size_t at = 0;;)
     {   // "/" (above), then each longer prefix up to the location itself
         const auto cut = target.find ('/', at + 1);
         const std::string prefix = target.substr (0, cut == std::string::npos ? target.size() : std::max<size_t> (cut, 1));
         const M* m = containing (prefix);
-        if (! m || m->root != "/" || devCount[m->dev] != 1 || stacked (m->type) || fileBacked (m->source)) return false;
+        if (! m || m->root != "/" || devCount[m->dev] != 1 || stacked (m->type) || fileBacked (*m)) return false;
         if (cut == std::string::npos) break;
         at = cut;
     }
@@ -1360,6 +1399,11 @@ Status RootRegistry::add (const std::string& id, const std::string& path, RootKi
     if (! h.valid()) return Status::fail (errno == ENOTDIR ? "not_directory" : "open_failed", path);
     if (isWritable (kind) && kind != RootKind::Data)                 // N19 §6 D (registration modifies nothing)
         if (auto v = checkWritableVolume (path); ! v.ok) return v;
+    // N20 R9-01: a WRITABLE root must lie where its location can be proven (the same proof as a recover target: no final
+    // link, whole ancestor chain, and - Linux - every mount crossed is a whole local filesystem on a real device;
+    // Windows - not a file-backed/virtual/iSCSI disk). A writable root reached through a bind mount, a loop/VHD image
+    // or similar could otherwise lie inside a source while its ancestor walk never passes the source root.
+    if (isWritable (kind) && ! identityChainProvenImpl (path)) return Status::fail ("location_not_provable", path);
     struct stat st {}; ::fstat (h.fd, &st);
     const Root r { id, path, kind, identityOf (st) };
     const auto mine = ancestorIdentities (path);
