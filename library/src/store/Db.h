@@ -111,7 +111,7 @@ private:
 };
 
 // Returns the absolute OS path of rootId/relPath after validating every component and the files SQLite will touch.
-DbResult validatedDbPath (const fs::RootRegistry& reg, const std::string& rootId, const std::string& relPath, std::string& outPath);
+DbResult validatedDbPath (const fs::RootRegistry& reg, const std::string& rootId, const std::string& relPath, std::string& outPath, bool readOnly = false);
 // N13 SLD-G1a-020: one session per store, held from BEFORE the bootstrap snapshot until the session ends, so no other
 // instance can change the root authority between the snapshot and the writable open. Taken on the existing database
 // file without writing it: Windows LockFileEx on a byte far beyond any SQLite lock range; POSIX flock (independent of

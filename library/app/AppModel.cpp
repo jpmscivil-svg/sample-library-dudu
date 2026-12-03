@@ -58,6 +58,15 @@ bool AppModel::open (const std::string& dataDir, const std::string& exePath, std
         const bool exists = fsys::exists (p8 (dataDir_), ec);
         const auto where = exists ? dataDir_ : s8 (p8 (dataDir_).parent_path());
         if (auto v = fs::checkWritableVolume (where); ! v.ok) { error = "data folder: " + v.error + " " + v.detail; return false; }
+        // N20 R11-04: and its LOCATION is proven before anything is created (as for a recover target)
+        if (! fs::identityChainProven (where))
+        {
+            error = "data folder refused: location_not_provable " + dataDir_ + " - the folder is on a location the app cannot prove is outside your"
+                    " sample folders (a mounted disk image, a virtual or network disk, or a folder mounted inside it). Nothing was changed."
+                    + std::string (exists ? " With the app closed, copy the whole data folder to a folder on an ordinary local disk and start the app"
+                                            " with --data \"<that folder>\" - nothing is lost." : " Choose a data folder on an ordinary local disk.");
+            return false;
+        }
     }
     if (! fsys::exists (p8 (dataDir_), ec)) fsys::create_directory (p8 (dataDir_), ec);   // the data root itself only (its parent must exist)
     if (ec) { error = "cannot create the data folder: " + ec.message(); return false; }
@@ -65,9 +74,8 @@ bool AppModel::open (const std::string& dataDir, const std::string& exePath, std
     {   // N20 R10-03/R10-07: say what to do, not only what failed
         error = "data folder refused: " + s.error + " " + s.detail;
         if (s.error == "location_not_provable")
-            error += " - the folder is on a location the app cannot prove is outside your sample folders (a mounted disk image, a"
-                     " virtual or network disk, or a folder mounted inside it). Nothing was changed. Run --diagnose on it to see"
-                     " its backups, then --recover the newest one into a folder on an ordinary local disk.";
+            error += " - the folder is on a location the app cannot prove is outside your sample folders. With the app closed, copy the"
+                     " whole data folder to a folder on an ordinary local disk and start the app with --data \"<that folder>\" - nothing is lost.";
         return false;
     }
     writer_ = std::make_unique<fs::SafeWriter> (reg_);
@@ -166,7 +174,11 @@ bool AppModel::open (const std::string& dataDir, const std::string& exePath, std
             const bool unsupportedVolume = s.error == "unsupported_filesystem" || s.error == "unsupported_volume_features" || s.error == "no_stable_file_ids"
                                         || s.error == "network_volume_unsupported" || s.error == "cloud_or_placeholder_folder_unsupported" || s.error == "cloud_sync_folder_unsupported"
                                         || s.error == "location_not_provable";   // N20 R10-03: unavailable, not fatal
-            if (unsupportedVolume && ! protectedKind) { failed_.push_back ({ id, path, kind, "unavailable: " + s.error + " (not written)" }); continue; }
+            if (unsupportedVolume && ! protectedKind)
+            {   // N20 R11-05: still known by identity, so no source can be added inside (or around) it meanwhile
+                if (haveSaved) (void) reg_.addOffline (id, path, kindFrom (kind), saved);
+                failed_.push_back ({ id, path, kind, "unavailable: " + s.error + " (not written)" }); continue;
+            }
             error = "protection unresolved for saved " + kind + " root " + path + ": " + s.error + " " + s.detail;
             return false;                                                   // fail closed
         }

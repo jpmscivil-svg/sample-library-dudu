@@ -66,6 +66,32 @@ const char* toString (RootKind k)
     return "?";
 }
 
+// N20 R11-05: a source may not be added inside (or around) a WRITABLE root that is currently offline/unavailable
+Status disjointFromOfflineWritable (const std::vector<FileIdentity>& mine, const std::string& path, const std::vector<Root>& offline)
+{
+    auto norm = [] (std::string x)
+    {
+        for (auto& c : x) { if (c == '\\') c = '/';
+#ifdef _WIN32
+                            c = (char) std::tolower ((unsigned char) c);
+#endif
+                          }
+        while (x.size() > 1 && x.back() == '/') x.pop_back();
+        return x;
+    };
+    const auto me = norm (path);
+    for (const auto& o : offline)
+    {
+        if (! isWritable (o.kind)) continue;
+        const auto them = norm (o.path);
+        const bool inside = std::find (mine.begin(), mine.end(), o.identity) != mine.end()
+                            || me == them || (me.size() > them.size() && me.compare (0, them.size(), them) == 0 && me[them.size()] == '/');
+        const bool around = them.size() > me.size() && them.compare (0, me.size(), me) == 0 && them[me.size()] == '/';
+        if (inside || around) return Status::fail ("not_disjoint", path + " overlaps unavailable " + std::string (toString (o.kind)) + " root " + o.path);
+    }
+    return Status::good();
+}
+
 bool ownerTokenMatches (const RootRegistry& reg, const std::string& rootId, const std::string& rel, const std::string& token);
 
 std::string sha256Hex (const std::vector<std::uint8_t>& data)
@@ -376,6 +402,7 @@ Status checkWritableVolume (const std::string& path)
     Status ok = Status::good(); ok.detail = name; return ok;
 }
 
+
 Status RootRegistry::add (const std::string& id, const std::string& path, RootKind kind)
 {
     if (find (id)) return Status::fail ("duplicate_id", id);
@@ -396,6 +423,7 @@ Status RootRegistry::add (const std::string& id, const std::string& path, RootKi
     // disjointness: compare by identity along the ancestor chains (catches junction/symlink/subst aliases) and by
     // final normalised path (catches different spellings of the same location)
     const auto mine = ancestorIdentities (path);
+    if (! isWritable (kind)) if (auto d = disjointFromOfflineWritable (mine, path, offline_); ! d.ok) return d;
     if (isWritable (kind))
         for (const auto& o : offline_)
             if (std::find (mine.begin(), mine.end(), o.identity) != mine.end())
@@ -1421,6 +1449,7 @@ Status RootRegistry::add (const std::string& id, const std::string& path, RootKi
     struct stat st {}; ::fstat (h.fd, &st);
     const Root r { id, path, kind, identityOf (st) };
     const auto mine = ancestorIdentities (path);
+    if (! isWritable (kind)) if (auto d = disjointFromOfflineWritable (mine, path, offline_); ! d.ok) return d;
     if (isWritable (kind))
         for (const auto& o : offline_)
             if (std::find (mine.begin(), mine.end(), o.identity) != mine.end())

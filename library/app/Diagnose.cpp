@@ -146,7 +146,10 @@ Diagnosis diagnose (const std::string& dataDir, int verifyBackups)
         {
             reg = std::move (ro); a = b;
             rep.set ("data_folder_location", str ("not provable (the app will not open it here): " + dataDir));
-            d.advice.push_back ("The app will not open this data folder at its current location (it cannot prove the location lies outside your sample folders). Restore the newest backup below into a folder on an ordinary local disk.");
+            // N20 R11-01: the lossless way out is a COPY of the folder (no restore - that would drop the changes since the backup)
+            d.advice.push_back ("The app will not open this data folder at its current location (it cannot prove the location lies outside your sample folders). "
+                                "With the app closed, copy the whole data folder to a folder on an ordinary local disk and start the app with --data \"<that folder>\" - "
+                                "nothing is lost. Restore a backup only if the checks below report damage.");
         }
     }
     if (! a.ok)
@@ -216,7 +219,7 @@ Diagnosis diagnose (const std::string& dataDir, int verifyBackups)
         if (! okU && ! goodBackup.empty() && ! nextGood.empty())
             d.advice.push_back ("Use the next backup only if that fails (a failed restore leaves nothing behind): SampleLibraryDudu --recover \"" + nextGood
                                 + "\" \"<new data folder>\" - it lacks the changes made after it.");
-        else if (! okU) d.advice.push_back ("No verified backup that this version can restore was found. Keep this folder as it is and ask for help before changing anything in it.");
+        if (! okU && goodBackup.empty()) d.advice.push_back ("No verified backup that this version can restore was found. Keep this folder as it is and ask for help before changing anything in it.");
         if (! okU && ! newerUnverified.empty())   // N20 R7-07: after the restore instruction, never as the one to restore
             d.advice.push_back ("Note: a newer backup exists but is larger than this version can restore (" + fsys::path (p8 (newerUnverified)).filename().string()
                                 + "); keep it. A restore from an older backup lacks the changes made after that backup.");

@@ -31,11 +31,13 @@ fsys::path fromUtf8 (const std::string& s) { return fsys::path (std::u8string (s
 std::string toUtf8 (const fsys::path& p) { const auto u = p.u8string(); return std::string (u.begin(), u.end()); }
 } // namespace
 
-DbResult validatedDbPath (const fs::RootRegistry& reg, const std::string& rootId, const std::string& relPath, std::string& outPath)
+DbResult validatedDbPath (const fs::RootRegistry& reg, const std::string& rootId, const std::string& relPath, std::string& outPath, bool readOnly)
 {
     const auto* root = reg.find (rootId);
     if (! root) return { false, 0, "unknown_root" };
-    if (root->kind != fs::RootKind::Data) return { false, 0, "db_outside_data_root" };
+    // N20 R11-01: a READ-ONLY use (snapshot, fingerprint) may also read stores in a folder registered read-only (the
+    // diagnostic of a data folder the app will no longer open); anything that opens a store for writing needs Data
+    if (root->kind != fs::RootKind::Data && ! (readOnly && root->kind == fs::RootKind::Source)) return { false, 0, "db_outside_data_root" };
     std::vector<std::string> comps;
     if (auto s = fs::splitRelativePath (relPath, comps); ! s.ok) return { false, 0, s.error + ": " + s.detail };
     if (auto s = reg.revalidate(); ! s.ok) return { false, 0, s.error + ": " + s.detail };
@@ -241,7 +243,7 @@ void* budgetedAlloc (std::uint64_t n)
 DbResult Db::fingerprint (const fs::RootRegistry& reg, const std::string& rootId, const std::string& relPath, Fingerprint& out)
 {
     std::string p;
-    if (auto r = validatedDbPath (reg, rootId, relPath, p); ! r.ok) return r;
+    if (auto r = validatedDbPath (reg, rootId, relPath, p, true); ! r.ok) return r;
     HeldFile m, w;
     const auto mr = m.open (p), wr = w.open (p + "-wal");
     if (mr == OpenRc::InUse || wr == OpenRc::InUse) return { false, SQLITE_BUSY, "store_in_use" };
@@ -257,7 +259,7 @@ DbResult Db::openSnapshot (const fs::RootRegistry& reg, const std::string& rootI
 {
     close();
     std::string p;
-    if (auto r = validatedDbPath (reg, rootId, relPath, p); ! r.ok) return r;
+    if (auto r = validatedDbPath (reg, rootId, relPath, p, true); ! r.ok) return r;
     auto refuse = [] (int code, const std::string& m) { return DbResult { false, code, m }; };
     // 1. both files held for the whole snapshot
     HeldFile main, wal;

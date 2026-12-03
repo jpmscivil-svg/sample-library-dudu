@@ -599,13 +599,14 @@ struct ConstraintCheck
         dupUnchecked = true;
         for (auto& [tt, l] : keys) for (auto& kk : l) std::vector<std::uint64_t>().swap (kk.hashes);
         for (auto& [pc, v] : parentHas) std::vector<std::uint64_t>().swap (v);
-        parentNeeds.clear();
+        for (auto& [pc, v] : parentNeeds) std::vector<std::uint64_t>().swap (v);
     }
     std::string nullIntPk;
     std::map<std::string, std::vector<Fk>> fks;                       // child table -> its foreign keys
     // N20 R10-04: the parent values are kept as 64-bit hashes (8 bytes each; a std::set of strings was ~80 bytes per row)
     std::map<std::string, std::vector<std::uint64_t>> parentHas;      // "table.col" -> hashes of the values seen
-    std::map<std::string, std::set<std::string>> parentNeeds;          // "table.col" -> distinct values referenced
+    // N20 R11-06: the referenced values are hashes too, and count against the same cap
+    std::map<std::string, std::vector<std::uint64_t>> parentNeeds;     // "table.col" -> hashes of the values referenced
     static std::uint64_t h64 (const std::string& x) { std::uint64_t a = 1469598103934665603ULL; for (unsigned char c : x) a = (a ^ c) * 1099511628211ULL; return a ^ (a >> 31); }
     std::map<std::string, std::vector<std::string>> parentCols;       // parent table -> referenced columns
     void prepare (Db& db, const std::string& t, const std::vector<std::string>& cols)
@@ -658,7 +659,11 @@ struct ConstraintCheck
                     }
         if (auto it = fks.find (t); it != fks.end() && ! dupUnchecked)
             for (auto& f : it->second)
-                if (f.col >= 0 && rr.a[(size_t) f.col].type != mj::Type::Null) parentNeeds[f.parent + "." + f.parentCol].insert (mj::write (rr.a[(size_t) f.col]));
+                if (f.col >= 0 && rr.a[(size_t) f.col].type != mj::Type::Null && ! dupUnchecked)
+                {
+                    parentNeeds[f.parent + "." + f.parentCol].push_back (h64 (mj::write (rr.a[(size_t) f.col])));
+                    if (++keyHashes > kMaxKeyHashes) dropHashes();
+                }
     }
     std::string finish()
     {
@@ -675,7 +680,7 @@ struct ConstraintCheck
         {   // (a hash collision could only let a missing parent pass here; the restore's own foreign-key check then refuses)
             auto& has = parentHas[pc];
             std::sort (has.begin(), has.end());
-            for (auto& v : need) if (! std::binary_search (has.begin(), has.end(), h64 (v))) return "foreign_key_violation: " + pc + " " + v.substr (0, 40);
+            for (auto v : need) if (! std::binary_search (has.begin(), has.end(), v)) return "foreign_key_violation: " + pc;
         }
         return {};
     }

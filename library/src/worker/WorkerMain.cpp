@@ -53,7 +53,15 @@ void sendResult (std::int64_t id, mj::Value result)
 }
 void sendProgress (std::int64_t id, std::uint64_t bytes)
 {
-    auto r = reply (id); r.set ("progress", mj::Value::integer ((std::int64_t) bytes)); send (r);
+    // N20 R11-02: progress is MONOTONIC per request. A pass that counts from 0 again (the exact-facts pass after the hash
+    // and PcmId passes) continues from the last value sent, so the host's stall watchdog sees it advance; a worker that
+    // really stops still stalls (the same value is never an advance).
+    static std::int64_t curId = -1; static std::uint64_t last = 0, offset = 0;
+    if (id != curId) { curId = id; last = 0; offset = 0; }
+    if (bytes + offset < last) offset = last;
+    const std::uint64_t out = bytes + offset;
+    last = out;
+    auto r = reply (id); r.set ("progress", mj::Value::integer ((std::int64_t) out)); send (r);
 }
 
 // ---- the stable read: one deny-write handle for all passes (N01 §5.3)
