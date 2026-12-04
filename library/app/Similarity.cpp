@@ -37,7 +37,8 @@ AppModel::DescribeReport AppModel::describeImpl (int maxItems, std::function<voi
                             " WHERE f.state = 'present' AND f.pcm_id IS NOT NULL AND f.weak_id = 0"
                             " AND NOT EXISTS (SELECT 1 FROM audio_descriptors d WHERE d.pcm_id = f.pcm_id AND d.descriptor_version = ?)"
                             " AND f.root_id NOT IN (SELECT value FROM json_each (?))";   // B5-05: never a removed source
-    const auto removed = removedRootsJson();
+    bool removedOk = false; const auto removed = removedRootsJson (&removedOk);
+    if (! removedOk) { rep.error = "user data: the removed sources could not be read"; return rep; }   // B6-05 / B7
     std::vector<store::Row> rows;
     std::string cursor; { std::lock_guard<std::mutex> g (cursorMu_); cursor = describeCursor_; }
     const auto limit = (std::int64_t) std::max (0, maxItems);

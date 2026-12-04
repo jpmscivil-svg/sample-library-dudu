@@ -267,6 +267,10 @@ private:
     EditReport locationEdit (const std::vector<DiscoverRow>& rows, const std::string& kind, bool protectBlocks,
                              const std::function<store::DbResult (const std::string& location)>& fn);
     bool userSet (const std::string& sql, const store::Row& args, std::string& jsonOut, std::string& error);
+    static constexpr std::size_t kKeySetCacheBytes = 32u << 20;   // L-P2: cached key sets (counted against the UI budget)
+    std::mutex countMu_; std::map<std::size_t, std::pair<std::size_t, std::int64_t>> countCache_; std::array<std::int64_t, 3> countVer_ { -1, -1, -1 };
+    std::mutex keySetMu_; std::map<std::string, std::string> keySets_; std::size_t keySetBytes_ = 0;
+    std::pair<std::int64_t, std::int64_t> keySetVer_ { -1, -1 };
     std::string organiseWhere (const DiscoverFilter& f, std::vector<store::Value>& args, std::string& error);   // rule + archive terms
     store::Db::Checkpoint lastCheckpoint_;
     std::string bootWal_;
@@ -280,6 +284,7 @@ private:
     fs::Status deleteRootQuarantine (const std::string& rootId);
     void purgeRemovedLeftovers();
     std::string removedRootsJson (bool* ok = nullptr);
+    store::DbResult rebuildDuplicatesSafe();
     bool joinScan (int deadlineMs);
     std::vector<std::string> bootRoots_;          // complete root records seen by the bootstrap snapshot
 };

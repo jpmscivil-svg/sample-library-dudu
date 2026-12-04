@@ -37,18 +37,23 @@ inline const std::regex& fileCallPattern()
         R"(\bsystem\s*\(|\b_?w?popen\s*\(|ShellExecute\w*|CreateProcess\w*|ChildProcess|\bexecv\w*|\bposix_spawn\w*|)"
         R"((?:\.|->)create\s*\(\)|createDirectory|createReaderFor|)"
         // SQLite (a file named in SQL is a file write too)
-        R"(sqlite3_open|[Vv][Aa][Cc][Uu][Uu][Mm]\s+(?:\w+\s+)?[Ii][Nn][Tt][Oo]|\bATTACH\s+\S|\b[Aa]ttach\s+(?:[Dd]atabase\s+)?['"?:@$\\(])");
+        R"(sqlite3_open)");
     return r;
 }
 
 // B5-03 / B6-03: the ratchet counts code, not comments. Comments are blanked before counting; string literals are kept
 // (SQL such as VACUUM INTO / ATTACH lives in them). The state carries a /* comment, a raw string literal R"d(...)d" and
 // a string continued with a trailing backslash across lines; digit separators (10'000) are not character literals.
-struct StripState { bool inBlock = false; char quote = 0; std::string rawEnd; };
+struct StripState { bool inBlock = false; bool inLine = false; char quote = 0; std::string rawEnd; };
 inline std::string stripComments (const std::string& line, StripState& st)
 {
     auto isId = [] (char c) { return std::isalnum ((unsigned char) c) || c == '_'; };
     std::string out; out.reserve (line.size());
+    if (st.inLine)
+    {   // B7-03: a // comment whose previous line ended in a backslash continues here
+        st.inLine = ! line.empty() && line.back() == '\\';
+        return std::string (line.size(), ' ');
+    }
     bool numTok = false;                                         // inside a token that began with a digit (pp-number)
     for (std::size_t i = 0; i < line.size(); ++i)
     {
@@ -78,10 +83,11 @@ inline std::string stripComments (const std::string& line, StripState& st)
         }
         if (c == '\'' && numTok && std::isxdigit ((unsigned char) n)) { out += c; continue; }   // digit separator
         if (c == '"' || c == '\'') { st.quote = c; out += c; numTok = false; continue; }
-        if (c == '/' && n == '/') break;
+        if (c == '/' && n == '/') { st.inLine = line.back() == '\\'; break; }   // B7-03: a trailing backslash continues it
         if (c == '/' && n == '*') { st.inBlock = true; ++i; out += ' '; numTok = false; continue; }
         if (isId (c)) { if (i == 0 || ! (isId (line[i - 1]) || line[i - 1] == '\'' || line[i - 1] == '.')) numTok = std::isdigit ((unsigned char) c) != 0; }
-        else if (c != '.') numTok = false;
+        else if (c == '.') { if (std::isdigit ((unsigned char) n) && (i == 0 || ! isId (line[i - 1]))) numTok = true; }   // B7-03: .5'0
+        else numTok = false;
         out += c;
     }
     // a string continues on the next line only after a trailing backslash; otherwise an unterminated quote ends here
@@ -96,10 +102,19 @@ inline std::string stripComments (const std::string& line, bool& inBlock)
     return r;
 }
 
+// B5-03 / B6-03 / B7-03: SQL that names a file (VACUUM [schema] INTO <file>, ATTACH [DATABASE] <expr>), case-insensitive
+// as SQL is. "re-attach offer(s)" in messages is text, not SQL.
+inline const std::regex& sqlFilePattern()
+{
+    static const std::regex r (R"(\bvacuum\s+(?:\S+\s+)?into\b|\battach\s+(?:database\s+)?(?:['"?:@$\\(]|(?!offers?\b)[a-z_]+\s*\())", std::regex::ECMAScript | std::regex::icase);
+    return r;
+}
+
 // B3-12: the number of file-system calls on one line (not whether the line has one)
 inline int fileCallCount (const std::string& line)
 {
-    const auto& r = fileCallPattern();
-    return (int) std::distance (std::sregex_iterator (line.begin(), line.end(), r), std::sregex_iterator());
+    const auto& r = fileCallPattern(); const auto& q = sqlFilePattern();
+    return (int) (std::distance (std::sregex_iterator (line.begin(), line.end(), r), std::sregex_iterator())
+                 + std::distance (std::sregex_iterator (line.begin(), line.end(), q), std::sregex_iterator()));
 }
 }

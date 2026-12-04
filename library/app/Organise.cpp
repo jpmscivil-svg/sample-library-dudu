@@ -43,12 +43,36 @@ const char* kInSet = "(SELECT value FROM json_each(?))";
 // ------------------------------------------------------------------------------------------------- key sets (phase 1)
 bool AppModel::userSet (const std::string& sql, const store::Row& args, std::string& jsonOut, std::string& error)
 {
+    // L-P2 (CI bench, 50k tagged): a key set is computed once per state of the user data, not once per query (count and
+    // page of one view ask for the same sets). The cache is keyed by the exact SQL and arguments and is valid while the
+    // user data is unchanged: PRAGMA data_version (other connections) and total_changes() (this one) are both the same.
+    std::string key = sql;
+    for (auto& a : args)
+    {
+        key += '\x1f';
+        if (std::holds_alternative<std::int64_t> (a)) key += "i" + std::to_string (std::get<std::int64_t> (a));
+        else if (std::holds_alternative<double> (a)) key += "d" + std::to_string (std::get<double> (a));
+        else if (std::holds_alternative<std::string> (a)) key += "s" + std::get<std::string> (a);
+        else key += "n";
+    }
+    const auto v1 = ud_.db().scalarInt ("PRAGMA data_version"), v2 = ud_.db().scalarInt ("SELECT total_changes()");
+    {
+        std::lock_guard<std::mutex> g (keySetMu_);
+        if (! v1 || ! v2 || *v1 != keySetVer_.first || *v2 != keySetVer_.second) { keySets_.clear(); keySetBytes_ = 0; if (v1 && v2) keySetVer_ = { *v1, *v2 }; }
+        else if (auto it = keySets_.find (key); it != keySets_.end()) { jsonOut = it->second; return true; }
+    }
     std::vector<store::Row> rows;
     if (auto r = ud_.db().query (sql + " LIMIT " + std::to_string (kMaxKeySet + 1), args, rows); ! r.ok) { error = "user data: " + r.message; return false; }
     if (rows.size() > kMaxKeySet) { error = "rule_too_broad: a user-data term matches more than " + std::to_string (kMaxKeySet) + " items - narrow the rule"; return false; }
     mj::Value a = mj::Value::array();
     for (auto& r : rows) a.a.push_back (mj::Value::string (str (r[0])));
     jsonOut = mj::write (a);
+    if (v1 && v2)
+    {
+        std::lock_guard<std::mutex> g (keySetMu_);
+        if (keySetVer_ == std::make_pair (*v1, *v2) && keySetBytes_ + jsonOut.size() <= kKeySetCacheBytes)
+        { keySetBytes_ += jsonOut.size() + key.size(); keySets_[key] = jsonOut; }
+    }
     return true;
 }
 
@@ -109,7 +133,7 @@ std::string AppModel::organiseWhere (const DiscoverFilter& f, std::vector<store:
                 if (fd != "archived" && ! userSet ("SELECT location FROM location_user WHERE " + col + " = 1", {}, loc, error)) return "0";
                 std::string s = "(f.pcm_id IN " + std::string (kInSet);
                 args.push_back (pcm);
-                if (fd != "archived") { s += " OR (f.root_id || ':' || f.rel_path) IN " + std::string (kInSet); args.push_back (loc); }
+                if (fd != "archived" && loc != "[]") { s += " OR (f.root_id || ':' || f.rel_path) IN " + std::string (kInSet); args.push_back (loc); }
                 s += ")";
                 return x.flag ? s : "(NOT " + s + ")";
             }
@@ -131,6 +155,9 @@ std::string AppModel::organiseWhere (const DiscoverFilter& f, std::vector<store:
                 const std::string from = fd == "tag" ? "item_tags i JOIN tags t ON t.id = i.tag_id" : "collection_items i JOIN collections c ON c.id = i.collection_id";
                 if (! userSet ("SELECT i.key FROM " + from + " WHERE i.scope = 'pcm' AND " + cond, a, pcm, error)) return "0";
                 if (! userSet ("SELECT i.key FROM " + from + " WHERE i.scope = 'location' AND " + cond, a, loc, error)) return "0";
+                // L-P2: an empty set adds no clause (the location form cannot use an index: it is only paid when used)
+                if (loc == "[]") { args.push_back (pcm); return "(f.pcm_id IN " + std::string (kInSet) + ")"; }
+                if (pcm == "[]") { args.push_back (loc); return "((f.root_id || ':' || f.rel_path) IN " + std::string (kInSet) + ")"; }
                 args.push_back (pcm); args.push_back (loc);
                 return "(f.pcm_id IN " + std::string (kInSet) + " OR (f.root_id || ':' || f.rel_path) IN " + kInSet + ")";
             }

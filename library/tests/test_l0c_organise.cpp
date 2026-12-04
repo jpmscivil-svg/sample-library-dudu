@@ -239,3 +239,23 @@ TEST (L0cOrganise, AnInterruptedRemovalIsFinishedByTheNextIndexingRun)
     CHECK (w.m.index().db().scalarInt ("SELECT count(*) FROM files WHERE root_id = ?", { w.src }).value_or (-1) == 0);
     CHECK (w.m.close());
 }
+
+// L-P2 caches (key sets and counts per state of the data) never serve a stale answer: an edit of the user data on this
+// connection, a commit to the index by another connection, and a different filter each give the current count
+TEST (L0cOrganise, CachedCountsAndKeySetsFollowEveryChange)
+{
+    World w ("l0c-org6");
+    app::AppModel::DiscoverFilter tagged; tagged.rule = R"({"f":"tag","op":"has","v":"t1"})";
+    CHECK (w.m.discoverCount (tagged) == 0);
+    CHECK (w.m.discoverCount (tagged) == 0);                                 // the cached answer
+    auto kick = *w.row ("Drums/Kick/Kick 01.wav");
+    CHECK (w.m.tagItems ({ kick }, "t1", true).ok == 1);                     // user data changed (this connection)
+    CHECK (w.m.discoverCount (tagged) == 2);                                 // p1: Kick 01 and its copy
+    CHECK (w.m.tagItems ({ kick }, "t1", false).ok == 1);
+    CHECK (w.m.discoverCount (tagged) == 0);
+    app::AppModel::DiscoverFilter all;
+    const auto before = w.m.discoverCount (all);
+    CHECK (w.m.index().db().run ("UPDATE files SET state = 'missing' WHERE id = ?", { kick.id }).ok);   // the index changed (another connection)
+    CHECK (w.m.discoverCount (all) == before - 1);
+    CHECK (w.m.close());
+}

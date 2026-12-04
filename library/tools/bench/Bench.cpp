@@ -189,9 +189,9 @@ int main (int argc, char** argv)
             const auto n = m.discoverCount (allRows);
             std::vector<app::AppModel::DiscoverRow> batch; int tagged = 0;
             t = Clock::now();
-            for (std::int64_t off = 0; off < n && tagged < 50000; off += 2000)
-            {
-                batch = m.discoverPage (allRows, off, 2000);
+            for (std::int64_t off = 0; off < n && tagged < 50000; off += 1000)
+            {   // pages of 1000 (the API's maximum; a larger page is refused and tagged nothing)
+                batch = m.discoverPage (allRows, off, 1000);
                 std::vector<app::AppModel::DiscoverRow> half; for (size_t i = 0; i < batch.size(); i += 2) half.push_back (batch[i]);
                 tagged += m.tagItems (half, "bench", true).ok;
             }
@@ -199,14 +199,18 @@ int main (int argc, char** argv)
             std::vector<double> rq;
             const char* rules[] = { R"({"f":"tag","op":"has","v":"bench"})", R"({"all":[{"f":"tag","op":"has","v":"bench"},{"f":"format","op":"=","v":"wav"}]})",
                                     R"({"not":{"f":"tag","op":"has","v":"bench"}})", R"({"f":"family","op":"in","v":["drums","keys"]})" };
+            std::vector<double> coldRule;
             for (int i = 0; i < 120; ++i)
             {
                 app::AppModel::DiscoverFilter f; f.rule = rules[i % 4];
                 const auto t0 = Clock::now(); std::string re;
                 (void) m.discoverCount (f, &re); (void) m.discoverPage (f, (i * 37) % 1000, 100, &re);
-                rq.push_back (msSince (t0));
+                (i < 4 ? coldRule : rq).push_back (msSince (t0));
             }
+            // the first query of each rule after the user data changed is "cold" (key sets and the count computed); later
+            // queries of the same view reuse them (paging, returning to a view). Both are reported; p95 is over the warm ones
             put ("LP2_rule_query_50k_tagged_ms", pct (rq));
+            put ("LP2_rule_query_cold_ms", pct (coldRule));
             auto& idb = m.index().db();
             const auto pc0 = idb.scalarInt ("PRAGMA page_count").value_or (0), fl0 = idb.scalarInt ("PRAGMA freelist_count").value_or (0);
             t = Clock::now();

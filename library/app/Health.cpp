@@ -59,7 +59,9 @@ AppModel::HealthReport AppModel::health()
     }
     // duplicates and measured facts (index)
     h.duplicateAudio = discover_.scalarInt ("SELECT count(*) FROM dup_pcm", {}).value_or (0);
-    h.duplicateFiles = discover_.scalarInt ("SELECT count(*) FROM files WHERE state = 'present' AND pcm_id IN (SELECT pcm_id FROM dup_pcm)", {}).value_or (0);
+    // B7-02: rows a stopped removal left behind are not files of the library
+    h.duplicateFiles = discover_.scalarInt ("SELECT count(*) FROM files WHERE state = 'present' AND pcm_id IN (SELECT pcm_id FROM dup_pcm)"
+                                            " AND root_id NOT IN (SELECT value FROM json_each (?))", { removedRootsJson() }).value_or (0);
     const std::pair<const char*, int> flags[] = { { "digital_silence", store::kFactDigitalSilence }, { "identical_channels", store::kFactIdenticalChannels },
         { "inverted_copy", store::kFactInvertedCopy }, { "silent_channel", store::kFactSilentChannel }, { "flat_top", store::kFactFlatTop },
         { "float", store::kFactFloat }, { "grid_below_container", store::kFactGridBelowContainer } };

@@ -241,6 +241,7 @@ bool AppModel::openImpl (const std::string& dataDir, const std::string& exePath,
     pool_ = std::make_unique<worker::WorkerPool> (exe_, writer_.get(), "data");
     if (auto r = discover_.open (reg_, "data", "index.sqlite"); ! r.ok) { error = "index (read connection): " + r.message; return false; }
     discover_.exec ("PRAGMA query_only = 1");
+    discover_.exec ("PRAGMA cache_size = -65536");               // L-P2: 64 MB page cache for Discover reads (UI budget 800 MB)
     cache_ = std::make_unique<audition::Cache>();
     auditioner_ = std::make_unique<audition::Auditioner> (*pool_, *cache_);
     // N20 R1-13: events left by a session that ended between a scan and their application are applied now
@@ -462,6 +463,14 @@ fs::Status AppModel::deleteRootRows (const std::string& rootId, bool& interrupte
     return {};
 }
 
+store::DbResult AppModel::rebuildDuplicatesSafe()
+{   // B7-01: duplicates are rebuilt only with a READ list of removed sources (after close, or if the user data cannot be
+    // read, the previous groups stay - never rebuilt as if nothing were removed)
+    bool ok = false; const auto removed = removedRootsJson (&ok);
+    if (! ok) return { false, 0, "removed sources unreadable: duplicates not rebuilt" };
+    return idx_.rebuildDuplicates (removed);
+}
+
 std::string AppModel::removedRootsJson (bool* ok)
 {   // the ids of removed sources as a JSON array (one bound parameter for json_each); *ok = false when it could not be
     // read (B6-05: a caller that caches its result must not treat that as "nothing removed")
@@ -488,7 +497,7 @@ void AppModel::purgeRemovedLeftovers()
         bool interrupted = false; any = true;
         if (! deleteRootRows (id, interrupted).ok || interrupted) break;
     }
-    if (any) { (void) idx_.rebuildDuplicates (removedRootsJson()); std::lock_guard<std::mutex> g (simMu_); simDirty_ = true; }
+    if (any) { rebuildDuplicatesSafe(); std::lock_guard<std::mutex> g (simMu_); simDirty_ = true; }
 }
 
 fs::Status AppModel::removeSourceImpl (const std::string& rootId)
@@ -504,14 +513,14 @@ fs::Status AppModel::removeSourceImpl (const std::string& rootId)
     // B6-01: its quarantine entries and its share of the duplicate groups go FIRST, so even an interrupted removal leaves
     // nothing of it visible (Health, "Duplicates only")
     if (auto st = deleteRootQuarantine (rootId); ! st.ok) return st;
-    (void) idx_.rebuildDuplicates (removedRootsJson());
+    rebuildDuplicatesSafe();
     bool interrupted = false;
     if (auto st = deleteRootRows (rootId, interrupted); ! st.ok) return st;
     if (interrupted)
     {
         fs::Status st; st.detail = "interrupted: the source is removed; the rest of its index rows are cleared at the next indexing"; return st;
     }
-    (void) idx_.rebuildDuplicates (removedRootsJson());
+    rebuildDuplicatesSafe();
     { std::lock_guard<std::mutex> g (simMu_); simDirty_ = true; }
     return {};
 }
@@ -521,7 +530,7 @@ fs::Status AppModel::restoreSource (const std::string& rootId)
     if (closed_.load()) return fs::Status::fail ("closed");
     if (auto u = ud_.db().run ("UPDATE roots SET removed_at = NULL WHERE id = ? AND kind = 'source'", { rootId }); ! u.ok) return fs::Status::fail ("user_data", u.message);
     // B6-04: rows an interrupted removal left are visible again until the next indexing reconciles them; every view agrees
-    if (! scanRunning_.load()) (void) idx_.rebuildDuplicates (removedRootsJson());
+    if (! scanRunning_.load()) rebuildDuplicatesSafe();
     { std::lock_guard<std::mutex> g (simMu_); simDirty_ = true; }
     return {};                                                         // the next indexing reads it again
 }
@@ -726,7 +735,8 @@ AppModel::FactsUpgradeReport AppModel::upgradeFactsImpl (int maxItems, std::func
     const std::string sel = "SELECT f.content_hash, f.root_id, f.rel_path, f.fs_volume, f.fs_id_hi, f.fs_id_lo, f.size, f.mtime_ns, f.ctime_ns"
                             " FROM container_facts c JOIN files f ON f.content_hash = c.content_hash AND f.state = 'present' AND f.weak_id = 0"
                             " WHERE c.facts_version < ? AND f.root_id NOT IN (SELECT value FROM json_each (?))";   // B5-05
-    const auto removed = removedRootsJson();
+    bool removedOk = false; const auto removed = removedRootsJson (&removedOk);
+    if (! removedOk) { rep.error = "user data: the removed sources could not be read"; return rep; }   // B6-05 / B7
     std::vector<store::Row> rows;
     std::string cursor; { std::lock_guard<std::mutex> g (cursorMu_); cursor = factsCursor_; }
     const auto limit = (std::int64_t) std::max (0, maxItems);
@@ -791,7 +801,7 @@ scan::ScanReport AppModel::scanSource (const std::string& rootId, std::function<
     // whatever the outcome (complete, cancelled, offline, stopped): Discover's same-audio set follows the index, and
     // the WAL is folded back (L-P7: WAL + temp stay small). N20 R3-11: bounded like the in-scan checkpoints - it waits
     // at most 1 s for active readers, then leaves the WAL for the next checkpoint (it never holds the caller for 5 s)
-    if (auto d = idx_.rebuildDuplicates (removedRootsJson()); ! d.ok && r.error.empty()) r.error = "duplicates: " + d.message;
+    if (auto d = rebuildDuplicatesSafe(); ! d.ok && r.error.empty()) r.error = "duplicates: " + d.message;
     // L0c C3: path labels of new or moved rows (a cache; bounded batches on this thread)
     for (int guard = 0; guard < 10000 && ! closed_.load() && relabel (5000) > 0; ++guard) {}
     { std::lock_guard<std::mutex> g (simMu_); simDirty_ = true; }        // L0d D1: the similarity view follows the index
@@ -878,10 +888,39 @@ std::int64_t AppModel::discoverCount (const DiscoverFilter& f, std::string* erro
     std::vector<store::Value> args; std::string we;
     const auto w = discoverWhere (f, args, &we);
     if (! we.empty()) { if (error) *error = we; return 0; }
+    // L-P2: an exact count is computed once per filter and state of the data - paging the same view, or returning to
+    // it, does not count again. Valid while the index (PRAGMA data_version on the read connection: commits by any other
+    // connection) and the user data (data_version + total_changes, as for the key sets) are unchanged.
+    std::string key = w;
+    for (auto& a : args)
+    {
+        key += '\x1f';
+        if (std::holds_alternative<std::int64_t> (a)) key += "i" + std::to_string (std::get<std::int64_t> (a));
+        else if (std::holds_alternative<double> (a)) key += "d" + std::to_string (std::get<double> (a));
+        else if (std::holds_alternative<std::string> (a)) key += "s" + std::get<std::string> (a);
+        else key += "n";
+    }
+    const auto h = std::hash<std::string>{} (key);
+    const auto h2 = std::hash<std::string>{} (std::to_string (key.size()) + "#" + key);   // second, independent check
+    const auto iv = discover_.scalarInt ("PRAGMA data_version"), u1 = ud_.db().scalarInt ("PRAGMA data_version"), u2 = ud_.db().scalarInt ("SELECT total_changes()");
+    const bool versioned = iv && u1 && u2;
+    const std::array<std::int64_t, 3> ver { iv.value_or (-1), u1.value_or (-1), u2.value_or (-1) };
+    if (versioned)
+    {
+        std::lock_guard<std::mutex> g (countMu_);
+        if (ver != countVer_) { countCache_.clear(); countVer_ = ver; }
+        else if (auto it = countCache_.find (h); it != countCache_.end() && it->second.first == h2) return it->second.second;
+    }
     std::vector<store::Row> rows;
     const auto r = discover_.query ("SELECT count(*) FROM files f WHERE " + w, args, rows);
     if (! r.ok || rows.empty()) { if (error) *error = r.message; return 0; }
-    return std::get<std::int64_t> (rows[0][0]);
+    const auto n = std::get<std::int64_t> (rows[0][0]);
+    if (versioned)
+    {
+        std::lock_guard<std::mutex> g (countMu_);
+        if (ver == countVer_) { if (countCache_.size() >= 64) countCache_.clear(); countCache_[h] = { h2, n }; }
+    }
+    return n;
 }
 
 std::vector<AppModel::DiscoverRow> AppModel::discoverPage (const DiscoverFilter& f, std::int64_t offset, int limit, std::string* error)
