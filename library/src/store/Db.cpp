@@ -265,6 +265,16 @@ struct SnapSource
     std::uint64_t mainSize = 0, dbBytes = 0;
     std::uint32_t pageSize = 0;
     std::unordered_map<std::uint32_t, std::uint64_t> committed;     // page -> offset of its committed copy in the WAL
+    // N20 R26-05: the verified identity of both files - every read is followed by a check that they are unchanged
+    bool walPresent = false;
+    std::uint64_t mVol = 0, mIdx = 0, mSize = 0, wVol = 0, wIdx = 0, wSize = 0; std::int64_t mMtime = 0, wMtime = 0;
+    bool unchanged() const
+    {
+        std::uint64_t v = 0, i = 0, z = 0; std::int64_t t = 0;
+        if (! main.stat (v, i, z, t) || v != mVol || i != mIdx || z != mSize || t != mMtime) return false;
+        if (walPresent && (! wal.stat (v, i, z, t) || v != wVol || i != wIdx || z != wSize || t != wMtime)) return false;
+        return true;
+    }
 };
 std::mutex snapMu;
 std::map<std::string, SnapSource*> snapRegistry;                    // name -> source (kept alive by its Db)
@@ -298,6 +308,8 @@ int snapRead (sqlite3_file* f, void* out, int n, sqlite3_int64 off)
         }
         dst += chunk; at += chunk; left -= chunk;
     }
+    // N20 R26-05: bytes written after the snapshot was verified are never served (POSIX has no share-mode protection)
+    if (! src->unchanged()) return SQLITE_IOERR_READ;
     // the snapshot is read in rollback-journal format (as the in-memory image): header bytes 18/19 = 1
     for (std::uint64_t b : { 18ull, 19ull })
         if ((std::uint64_t) off <= b && b < (std::uint64_t) off + (std::uint64_t) n) ((std::uint8_t*) out)[b - (std::uint64_t) off] = 1;
@@ -590,6 +602,9 @@ DbResult Db::openSnapshot (const fs::RootRegistry& reg, const std::string& rootI
         if (void* probe = budgetedAlloc (pageSize)) sqlite3_free (probe); else return refuse (SQLITE_NOMEM, "bootstrap_out_of_memory");
         if (! snapVfsReady()) return refuse (SQLITE_CANTOPEN, "snapshot_vfs_unavailable");
         snapSrc->mainSize = before.mainSize; snapSrc->dbBytes = imageSize; snapSrc->pageSize = (std::uint32_t) pageSize;
+        snapSrc->walPresent = before.walPresent;
+        snapSrc->mVol = before.mainVol; snapSrc->mIdx = before.mainIdx; snapSrc->mSize = before.mainSize; snapSrc->mMtime = before.mainMtime;
+        snapSrc->wVol = before.walVol; snapSrc->wIdx = before.walIdx; snapSrc->wSize = before.walSize; snapSrc->wMtime = before.walMtime;
         for (auto& [pgno, at] : committed) if (pgno <= dbPages) snapSrc->committed.emplace (pgno, at);
         const std::string name = kSnapPrefix + std::to_string (++snapSeq);
         { std::lock_guard<std::mutex> g (snapMu); snapRegistry[name] = snapSrc.get(); }
@@ -604,8 +619,11 @@ DbResult Db::openSnapshot (const fs::RootRegistry& reg, const std::string& rootI
     }
     path_ = p;
     exec ("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;");
-    std::vector<Row> ok; query ("PRAGMA quick_check", {}, ok);
-    if (ok.empty() || ! std::holds_alternative<std::string> (ok[0][0]) || std::get<std::string> (ok[0][0]) != "ok") { close(); return refuse (SQLITE_CORRUPT, "snapshot_corrupt"); }
+    if (fits)                                                  // (the streamed path checked every page above)
+    {
+        std::vector<Row> ok; query ("PRAGMA quick_check", {}, ok);
+        if (ok.empty() || ! std::holds_alternative<std::string> (ok[0][0]) || std::get<std::string> (ok[0][0]) != "ok") { close(); return refuse (SQLITE_CORRUPT, "snapshot_corrupt"); }
+    }
     if (walInfo) *walInfo = info;
     if (fpOut) *fpOut = before;
     return {};
@@ -665,6 +683,7 @@ std::int64_t Db::walBytes() const
 Db::Checkpoint Db::checkpointBounded (int waitMs)
 {
     std::lock_guard<std::recursive_mutex> own (own_);
+    if (! syncUnsyncedCheckpoint()) { Checkpoint f; f.rc = SQLITE_IOERR; return f; }   // N20 R26-01
     // A TRUNCATE checkpoint can reset the WAL only in a moment with no reader on an old snapshot. With no wait at all
     // (R2-07 first attempt) a steady stream of Discover queries meant that moment was never caught and the WAL grew to
     // 228 MB at 100k files; an unbounded wait would stall the scan behind readers. A short bounded wait catches a gap.
@@ -681,6 +700,7 @@ Db::Checkpoint Db::checkpointBounded (int waitMs)
 Db::Checkpoint Db::checkpoint()
 {
     std::lock_guard<std::recursive_mutex> own (own_);
+    if (! syncUnsyncedCheckpoint()) { Checkpoint f; f.rc = SQLITE_IOERR; return f; }   // N20 R26-01
     Checkpoint c;
     if (! db_) { c.rc = SQLITE_MISUSE; return c; }
     c.rc = sqlite3_wal_checkpoint_v2 (db_, "main", SQLITE_CHECKPOINT_TRUNCATE, &c.logFrames, &c.checkpointed);
@@ -843,6 +863,7 @@ DbResult Db::Tx::commit()
     // a failed COMMIT (e.g. SQLITE_BUSY / SQLITE_FULL) may leave the transaction open: roll it back so nothing half-done stays
     if (db_.inTransaction()) db_.exec ("ROLLBACK");
     active_ = false;
+    restoreSync();                                             // R26-02 (the lock is released only by ~Tx, after this)
     return r;
 }
 
@@ -850,7 +871,7 @@ DbResult Db::Tx::rollback()
 {
     if (! active_) return { false, SQLITE_MISUSE, "no_owned_transaction" };
     active_ = false;
-    struct Release { std::unique_lock<std::recursive_mutex>& h; ~Release() { if (h.owns_lock()) h.unlock(); } } release { hold_ };
+    struct Release { Tx& t; ~Release() { t.restoreSync(); if (t.hold_.owns_lock()) t.hold_.unlock(); } } release { *this };   // R26-02: full sync before release
     if (! db_.inTransaction()) return { false, SQLITE_ERROR, "transaction_already_ended" };   // e.g. SQLite rolled back on error
     return db_.exec ("ROLLBACK");
 }
@@ -1141,6 +1162,13 @@ bool Db::armIfWriting (sqlite3_stmt* st)
                 if (words[1].rfind (x, 0) == 0 && words[1].size() > std::strlen (x)) return true;
         return false;
     }
+    if (I.ckptUnsynced)
+    {   // pages a deferred checkpoint copied are made durable before a write could restart the WAL over their frames
+        sqlite3_file* mf = nullptr;
+        if (sqlite3_file_control (db_, "main", SQLITE_FCNTL_FILE_POINTER, &mf) != SQLITE_OK || ! mf || ! mf->pMethods || mf->pMethods->xSync (mf, SQLITE_SYNC_NORMAL) != SQLITE_OK)
+        { I.disable ("database_sync_failed (disk full or I/O error)"); return false; }
+        I.ckptUnsynced = false;
+    }
     if (I.needTruncate)
     {   // a tail after the tracked end (a failed commit): dropped before anything else is written
         if (sqlite3_get_autocommit (db_) == 0 || ! I.truncateNow (db_)) { I.disable ("wal_truncate_failed (disk full or I/O error)"); return false; }
@@ -1153,13 +1181,7 @@ bool Db::armIfWriting (sqlite3_stmt* st)
         { I.disable ("wal_sync_failed (disk full or I/O error)"); return false; }
         I.syncPending = false;
     }
-    if (I.ckptUnsynced)
-    {   // pages a deferred checkpoint copied are made durable before a write could restart the WAL over their frames
-        sqlite3_file* mf = nullptr;
-        if (sqlite3_file_control (db_, "main", SQLITE_FCNTL_FILE_POINTER, &mf) != SQLITE_OK || ! mf || ! mf->pMethods || mf->pMethods->xSync (mf, SQLITE_SYNC_NORMAL) != SQLITE_OK)
-        { I.disable ("database_sync_failed (disk full or I/O error)"); return false; }
-        I.ckptUnsynced = false;
-    }
+
     if (I.prearmed && I.prearmWalEnd == I.walEnd && I.prearmSeq == I.seq.load())
     {   // armed ahead by the background thread (Db::prearm), for exactly this end of the WAL
         I.prearmed = false; I.inFlight = true; I.walHookSeen = false;
@@ -1199,7 +1221,7 @@ void Db::afterCall (bool ok)
         { if (! I.writeRecord (IntentRecord {})) I.disable ("commit_intent_clear_failed (disk full or I/O error)"); }
         else I.needTruncate = true;
     }
-    if (I.needTruncate && I.disabled.empty() && sqlite3_get_autocommit (db_) != 0)
+    if (I.needTruncate && I.disabled.empty() && sqlite3_get_autocommit (db_) != 0 && syncUnsyncedCheckpoint())
     {   // (ii) a failed commit (or a tail SQLite left): drop it now, before anything else is written
         if (I.truncateNow (db_)) { I.needTruncate = false; if (! I.writeRecord (IntentRecord {})) I.disable ("commit_intent_clear_failed (disk full or I/O error)"); }
         else I.disable ("wal_truncate_failed (disk full or I/O error)");
@@ -1212,7 +1234,12 @@ Db::Tx::Tx (Db& d, Sync mode) : db_ (d), hold_ (d.own_)
     if (! db_.isOpen()) { begin_ = { false, SQLITE_MISUSE, "not open" }; return; }
     if (db_.inTransaction()) { begin_ = { false, SQLITE_MISUSE, "transaction_already_open" }; return; }
     if (mode == Sync::Deferred && db_.intent_)
-    {   // the safety level can only change outside a transaction: set here, restored before the connection is released
+    {   // N20 R26-03: the record for this batch is armed WITHOUT the connection - if a UI write used or outdated the one
+        // armed ahead, the connection is given back while it is armed again (no transaction is open yet), a few times
+        for (int again = 0; again < 5 && db_.intent_ && ! db_.prearmValid(); ++again)
+        { hold_.unlock(); db_.prearm(); hold_.lock(); if (db_.inTransaction()) { begin_ = { false, SQLITE_MISUSE, "transaction_already_open" }; return; } }
+        if (! db_.intent_) { begin_ = { false, SQLITE_MISUSE, "not open" }; return; }
+        // the safety level can only change outside a transaction: set here, restored before the connection is released
         // raw: a pragma writes no frame and must not arm the record
         if (sqlite3_exec (db_.db_, "PRAGMA synchronous=NORMAL", nullptr, nullptr, nullptr) != SQLITE_OK) { begin_ = { false, sqlite3_errcode (db_.db_), sqlite3_errmsg (db_.db_) }; return; }
         deferred_ = true; db_.intent_->deferNext = true;
@@ -1258,10 +1285,12 @@ DbResult Db::syncDeferred()
     {   // the checkpoint the deferred commits skipped: pages copied WITHOUT syncs while the connection is held, then the
         // database file synced without it; until then any write syncs it first (armIfWriting: ckptUnsynced)
         I.ckptDue = false;
-        sqlite3_exec (db_, "PRAGMA synchronous=OFF", nullptr, nullptr, nullptr);
-        int l = 0, c = 0; const int rc = sqlite3_wal_checkpoint_v2 (db_, "main", SQLITE_CHECKPOINT_PASSIVE, &l, &c);
-        sqlite3_exec (db_, "PRAGMA synchronous=FULL", nullptr, nullptr, nullptr);
-        if (rc == SQLITE_OK) I.ckptUnsynced = true;
+        if (sqlite3_exec (db_, "PRAGMA synchronous=OFF", nullptr, nullptr, nullptr) == SQLITE_OK)
+        {
+            int l = 0, c = 0; const int rc = sqlite3_wal_checkpoint_v2 (db_, "main", SQLITE_CHECKPOINT_PASSIVE, &l, &c);
+            if (rc == SQLITE_OK) I.ckptUnsynced = true;
+            if (sqlite3_exec (db_, "PRAGMA synchronous=FULL", nullptr, nullptr, nullptr) != SQLITE_OK) I.disable ("synchronous_not_restored");
+        }
     }
     if (! I.ckptUnsynced) return {};
     sqlite3_file* mf = nullptr;
@@ -1274,6 +1303,14 @@ DbResult Db::syncDeferred()
     if (! dbOk) { intent_->disable ("database_sync_failed (disk full or I/O error)"); return { false, SQLITE_IOERR, intentRefusal() }; }
     intent_->ckptUnsynced = false;
     return {};
+}
+
+bool Db::prearmValid() const
+{
+    std::lock_guard<std::recursive_mutex> own (own_);
+    if (! intent_) return true;
+    const auto& I = *intent_;
+    return I.inFlight || (I.prearmed && I.prearmWalEnd == I.walEnd && I.prearmSeq == I.seq.load());
 }
 
 void Db::prearm()
@@ -1296,5 +1333,17 @@ void Db::prearm()
 void Db::flushDeferred()
 {
     if (intent_ && intent_->syncPending && intent_->syncWal()) { intent_->syncPending = false; intent_->writeRecord (IntentRecord {}); }
+    syncUnsyncedCheckpoint();                                  // N20 R26-01: before SQLite's closing checkpoint truncates
+}
+
+bool Db::syncUnsyncedCheckpoint()
+{   // N20 R26-01: database pages a deferred checkpoint copied without syncs are made durable before ANY truncation or
+    // restart of the WAL (explicit checkpoints, truncateNow, close) - the WAL holds their only durable copy until then
+    if (! intent_ || ! db_ || ! intent_->ckptUnsynced) return true;
+    sqlite3_file* mf = nullptr;
+    if (sqlite3_file_control (db_, "main", SQLITE_FCNTL_FILE_POINTER, &mf) != SQLITE_OK || ! mf || ! mf->pMethods || mf->pMethods->xSync (mf, SQLITE_SYNC_NORMAL) != SQLITE_OK)
+    { intent_->disable ("database_sync_failed (disk full or I/O error)"); return false; }
+    intent_->ckptUnsynced = false;
+    return true;
 }
 } // namespace sld::store

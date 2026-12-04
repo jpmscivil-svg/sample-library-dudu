@@ -129,7 +129,8 @@ public:
     };
     // makes the last deferred commit durable (fsync of the WAL WITHOUT holding the connection), then clears its record
     DbResult syncDeferred();
-    void prearm();                             // N20 R25-01: arm the next commit's record without the connection
+    void prearm();
+    bool prearmValid() const;                  // inside a deferred Tx, before its first write: no arm under the connection                             // N20 R25-01: arm the next commit's record without the connection
     // a READ transaction (BEGIN DEFERRED ... COMMIT) that holds the ownership lock for its whole life (one consistent
     // snapshot; no other thread's statement in between)
     class ReadTx
@@ -158,7 +159,8 @@ private:
     bool armIfWriting (sqlite3_stmt* st);
     std::string intentRefusal() const;
     void afterCheckpoint();
-    void flushDeferred();                  // N20 v2: records the outcome of a commit whose intent was written
+    void flushDeferred();
+    bool syncUnsyncedCheckpoint();                  // N20 v2: records the outcome of a commit whose intent was written
     mutable std::recursive_mutex own_;
     sqlite3* db_ = nullptr;
     std::string path_;

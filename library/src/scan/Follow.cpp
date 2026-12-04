@@ -470,7 +470,9 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Db& ix, FollowRepo
         if (bp.steps.empty()) return {};
         // 2. one user-data transaction
         FollowReport part;
-        u.prearm();                                                     // N20 R25-01: the record armed without the connection
+        // N20 R25-01: the record is armed WITHOUT the connection
+        // (the Tx re-arms the record without the connection if a UI write used or outdated this one - R26-03)
+        u.prearm();
         store::Db::Tx tx (u, store::Db::Tx::Sync::Deferred);
         if (! tx.active()) return tx.beginResult();
         hit ("batch_begin");

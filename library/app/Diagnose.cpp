@@ -82,7 +82,8 @@ mj::Value store (fs::RootRegistry& reg, const fsys::path& dir, const std::string
     if (h != "sqlite_wal") { s.set ("state", str (h == "empty" ? "zero_bytes" : h)); ok = false; return s; }
     if (jr > 0) { s.set ("state", str ("rollback_journal_present")); ok = false; return s; }
     store::Db db; std::string walInfo;
-    auto r = db.openSnapshot (reg, "data", name, &walInfo);
+    store::Db::Fingerprint fpSnap;                              // N20 R26-05: re-checked when the check is done
+    auto r = db.openSnapshot (reg, "data", name, &walInfo, store::Db::kBootstrapBudget, &fpSnap);
     // N20: a store held by a running session (Windows: the session's handles refuse the snapshot read) is IN USE, not
     // unreadable - seen on Windows CI as "unreadable / store_in_use" (TMUT.F)
     if (! r.ok && r.message == "store_in_use") { s.set ("wal_info", str (walInfo)); s.set ("state", str ("in_use")); ok = false; return s; }
@@ -95,7 +96,7 @@ mj::Value store (fs::RootRegistry& reg, const fsys::path& dir, const std::string
     {
         tailDetail = r.message;
         db.close();
-        r = db.openSnapshot (reg, "data", name, &walInfo, store::Db::kBootstrapBudget, nullptr, true);
+        r = db.openSnapshot (reg, "data", name, &walInfo, store::Db::kBootstrapBudget, &fpSnap, true);
         tailIgnored = r.ok;
     }
     s.set ("wal_info", str (walInfo));
@@ -163,6 +164,14 @@ mj::Value store (fs::RootRegistry& reg, const fsys::path& dir, const std::string
     }
     else s.set ("indexed_files", mj::Value::integer (db.scalarInt ("SELECT count(*) FROM files WHERE state = 'present'").value_or (-1)));
     s.set ("state", str (qc == "ok" ? (tailIgnored ? "interrupted_write" : "ok") : "integrity_problem"));
+    {   // N20 R26-05: a streamed snapshot reads its files while it is checked - they must still be the files it verified
+        store::Db::Fingerprint now;
+        if (! store::Db::fingerprint (reg, "data", name, now).ok || ! (now == fpSnap))
+        {
+            s.set ("state", str ("changed_during_check")); ok = false;
+            advice.push_back ("The file " + name + " changed while it was being checked (is the app running?). Nothing was changed by this check - close the app and run it again.");
+        }
+    }
     if (tailIgnored)
     {
         s.set ("detail", str (tailDetail));
