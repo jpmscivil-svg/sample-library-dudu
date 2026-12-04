@@ -94,12 +94,14 @@ struct Scenario
 
 // everything the apply may change, canonical (no row ids, no wall-clock times), read through the BOOTSTRAP snapshot of
 // the data folder (read only: the same check the app makes before it opens anything for writing)
-std::string dumpUserData (const fsys::path& dataDir, std::string* walInfo = nullptr, std::string* error = nullptr)
+std::string dumpUserData (const fsys::path& dataDir, std::string* walInfo = nullptr, std::string* error = nullptr, bool streamed = false)
 {
     fs::RootRegistry reg;
     if (! reg.add ("data", s8 (dataDir), fs::RootKind::Data).ok) { if (error) *error = "registry"; return {}; }
     store::Db db; std::string wi;
+    store::Db::testForceStreamedSnapshot = streamed;               // N20 R25-05: the streamed snapshot, same pages
     const auto r = db.openSnapshot (reg, "data", "userdata.sqlite", &wi);
+    store::Db::testForceStreamedSnapshot = false;
     if (walInfo) *walInfo = wi;
     if (! r.ok) { if (error) *error = r.message; return {}; }
     std::vector<std::string> lines;
@@ -299,10 +301,12 @@ TEST (N20B, KillAtEveryWalWriteAndBoundaryOfABoundedApplyRecoversExactly)
     std::string firstFailure;
     auto verify = [&] (const fsys::path& d, const std::string& what, bool viaApp)
     {
-        std::string wi, err;
-        dumpUserData (d, &wi, &err);                                              // the bootstrap after the kill
+        std::string wi, err, wiS, errS;
+        const auto img = dumpUserData (d, &wi, &err);                             // the bootstrap after the kill
+        const auto str = dumpUserData (d, &wiS, &errS, true);                     // and its streamed form (R25-05)
         std::string res;
         if (! err.empty()) res = "bootstrap refused: " + err;
+        else if (! errS.empty() || str != img) res = "streamed snapshot differs from the image: " + errS;
         else if (viaApp)
         {   // the app's own start-up (bootstrap, protection checks, writable open, the resumed apply)
             app::AppModel m; std::string e;
@@ -798,18 +802,14 @@ TEST (N20B, R20ScaleRenameIsAppliedInTheBackgroundWithinBudgets)
     // the message thread stays responsive: an owner edit waits at most about one batch (~50 ms of work + its commit)
     // while the apply runs (the Discover reads use their own connection; their times are reported, CPU-shared on CI)
     CHECK (p95 > 0 && p95 <= 100);
-    // N20 (criterion, disclosed): responsiveness = p95 of an edit's wait <= 100 ms (above), p95 of the UI's wait for the
-    // user-data connection <= 100 ms, its p99 <= 150 ms, and at most 1 wait in 100 over 300 ms. The single worst wait is
-    // REPORTED, not bounded: it is a storage stall in a batch's commit (fsync) - traced on the 2-core VM to commit times of
-    // 0.7-1.4 s about once per ~900 commits while no batch's work exceeded 58 ms; shared CI runners stall idle edits too.
-    // The same stall delays the UI's own saves, with or without an apply.
-    (void) idleMax; (void) mx;
-    double lwP99 = -1; if (auto p = l.find ("lockwait_apply["); p != std::string::npos) if (auto q = l.find ("p99=", p); q != std::string::npos) lwP99 = std::atof (l.c_str() + q + 4);
-    double over300 = -1; if (auto p = l.find ("lockwait_apply_over300_pct="); p != std::string::npos) over300 = std::atof (l.c_str() + p + 27);
+    // N20 R25-01/02: the batches commit without waiting for the disk while they hold the user-data connection (their WAL
+    // sync, record and checkpoint syncs run without it), so the UI's wait for the connection is bounded by a batch's
+    // work: p95 <= 100 ms and the WORST wait <= 300 ms (the criterion of 442234a, restored). The worst full edit (the
+    // UI's own save, whose own syncs can meet a storage stall) is reported.
+    (void) idleMax;
     sldt::note ("worst_waits_ms", "edit " + std::to_string (mx) + ", connection " + std::to_string (lwMax));
     CHECK (lwP95 >= 0 && lwP95 <= 100);
-    CHECK (lwP99 >= 0 && lwP99 <= 150);
-    CHECK (over300 >= 0 && over300 <= 1.0);
+    CHECK (lwMax >= 0 && lwMax <= 300);
     CHECK (moved == N && tagsMoved == (long long) N * K && left == 0 && cursor == 0);
     fsys::remove_all (base, ec);
 #else

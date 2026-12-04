@@ -448,7 +448,9 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Db& ix, FollowRepo
         // "paused") - decided cheaply, before the next batch is planned
         if (ctl.cancelled && ctl.cancelled())
         {
-            if (s.cursor || ix.scalarInt ("SELECT 1 FROM index_events WHERE id > ? LIMIT 1", { s.last })) out.cancelled = true;
+            std::vector<Row> more;
+            // (R25 nit: if the index cannot be read, the stop is reported as a pause, never as a finished apply)
+            if (s.cursor || ! ix.query ("SELECT 1 FROM index_events WHERE id > ? LIMIT 1", { s.last }, more).ok || ! more.empty()) out.cancelled = true;
             return {};
         }
         if (total < 0)
@@ -468,7 +470,8 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Db& ix, FollowRepo
         if (bp.steps.empty()) return {};
         // 2. one user-data transaction
         FollowReport part;
-        store::Db::Tx tx (u);
+        u.prearm();                                                     // N20 R25-01: the record armed without the connection
+        store::Db::Tx tx (u, store::Db::Tx::Sync::Deferred);
         if (! tx.active()) return tx.beginResult();
         hit ("batch_begin");
         {   // compare-and-swap: the state the plan was made from must still be the stored one
@@ -523,6 +526,8 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Db& ix, FollowRepo
         hit ("before_commit");
         if (auto r = tx.commit(); ! r.ok) return r;
         hit ("after_commit");
+        // N20 R25-01: durable now - the WAL's sync (and any due checkpoint's sync) WITHOUT holding the connection
+        if (auto r = u.syncDeferred(); ! r.ok) return r;
         if (ctl.phase) { std::vector<std::string> cp; ctl.phase (! bp.cursor.empty() && parseInts (bp.cursor, cp, 5) && cp[3].size() == 1 ? cp[3][0] : (char) 0); }
         out.moved += part.moved; out.replaced += part.replaced; out.offers += part.offers; out.conflicts += part.conflicts;
         out.applied += bp.events; ++out.batches;

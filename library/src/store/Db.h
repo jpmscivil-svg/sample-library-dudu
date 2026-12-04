@@ -65,6 +65,7 @@ public:
     // Test hooks: called between reading the main file and the -wal; allocation gate (return false = allocation fails)
     static std::function<void()> testBetweenSnapshotReads;
     static std::function<bool (std::uint64_t)> testAllocationGate;
+    static bool testForceStreamedSnapshot;   // N20 R25-05 tests: the streamed snapshot even when the image would fit
     // N11 SLD-G1a-018: TRUNCATE checkpoint with its real outcome (sqlite3_wal_checkpoint_v2), not only a return code.
     struct Checkpoint { int rc = 0; int busy = 0; int logFrames = -1; int checkpointed = -1; bool complete() const { return rc == 0 && busy == 0 && logFrames == checkpointed; } };
     Checkpoint checkpoint();
@@ -108,6 +109,13 @@ public:
     {
     public:
         explicit Tx (Db& d);
+        // N20 R25-01: a transaction whose commit does NOT wait for the WAL's sync while it holds the connection: the
+        // commit is written with synchronous=NORMAL (still atomic: SQLite's WAL commit), the commit-intent record stays
+        // armed (it still names where this commit started), and the owner calls Db::syncDeferred() AFTER the commit -
+        // without the connection - to make it durable. Any later write syncs first (armIfWriting). For bulk background
+        // work only (the bounded apply): a UI thread never waits for that sync while it holds the connection.
+        enum class Sync { Full, Deferred };
+        Tx (Db& d, Sync mode);
         ~Tx();
         Tx (const Tx&) = delete;
         Tx& operator= (const Tx&) = delete;
@@ -116,8 +124,12 @@ public:
         DbResult commit();
         DbResult rollback();
     private:
-        Db& db_; std::unique_lock<std::recursive_mutex> hold_; bool active_ = false; DbResult begin_;
+        Db& db_; std::unique_lock<std::recursive_mutex> hold_; bool active_ = false; DbResult begin_; bool deferred_ = false;
+        void restoreSync();
     };
+    // makes the last deferred commit durable (fsync of the WAL WITHOUT holding the connection), then clears its record
+    DbResult syncDeferred();
+    void prearm();                             // N20 R25-01: arm the next commit's record without the connection
     // a READ transaction (BEGIN DEFERRED ... COMMIT) that holds the ownership lock for its whole life (one consistent
     // snapshot; no other thread's statement in between)
     class ReadTx
@@ -139,11 +151,14 @@ public:
 private:
     struct Intent;
     friend struct IntentHooks;
-    std::shared_ptr<Intent> intent_;           // shared_ptr: deleter bound where Intent is complete
+    std::shared_ptr<Intent> intent_;
+    std::shared_ptr<void> snap_;               // N20 R25-05: the streamed snapshot's held files (after the connection closes)
+    std::string snapName_;           // shared_ptr: deleter bound where Intent is complete
     void afterCall (bool ok);
     bool armIfWriting (sqlite3_stmt* st);
     std::string intentRefusal() const;
-    void afterCheckpoint();                  // N20 v2: records the outcome of a commit whose intent was written
+    void afterCheckpoint();
+    void flushDeferred();                  // N20 v2: records the outcome of a commit whose intent was written
     mutable std::recursive_mutex own_;
     sqlite3* db_ = nullptr;
     std::string path_;
