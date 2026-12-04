@@ -75,13 +75,35 @@ Db::~Db() { close(); }
 
 namespace { void releaseSnapName (const std::string& name); }
 
+// L0c C1: called while holding own_; false = the Db is closing (the caller skips its unlocked step)
+bool Db::enterUnlocked()
+{
+    std::lock_guard<std::mutex> g (gateMu_);
+    if (closing_) return false;
+    ++unlocked_;
+    return true;
+}
+// called after the unlocked step and BEFORE own_ is taken again
+void Db::leaveUnlocked()
+{
+    { std::lock_guard<std::mutex> g (gateMu_); --unlocked_; }
+    gateCv_.notify_all();
+}
+
 void Db::close()
 {
+    // L0c C1 (D2 4.1, B1-03): no section that released the connection to sync or write the record may still be running
+    // when the connection, its files or the record close. closing_ stops new ones; the wait happens WITHOUT own_ (a
+    // caller must not hold the connection - Db::open no longer does); each section leaves before it re-takes own_.
+    { std::lock_guard<std::mutex> g (gateMu_); closing_ = true; }
+    { std::unique_lock<std::mutex> g (gateMu_); gateCv_.wait (g, [this] { return unlocked_ == 0; }); }
     std::lock_guard<std::recursive_mutex> own (own_);
     flushDeferred();
     if (db_) sqlite3_close_v2 (db_);
     db_ = nullptr;
-    intent_.reset();
+    closeIntent();                                             // a late holder of the old Intent can no longer write it
+    ++session_;
+    { std::lock_guard<std::mutex> g (gateMu_); closing_ = false; }
     lock_.reset();
     if (snap_) { releaseSnapName (snapName_); snap_.reset(); snapName_.clear(); }
 }
@@ -111,8 +133,8 @@ bool precreate (const std::string& path)
 // callers fail closed when it fails.
 DbResult Db::open (const fs::RootRegistry& reg, const std::string& rootId, const std::string& relPath)
 {
+    close();                                                   // L0c C1: before own_ is taken (close waits without it)
     std::lock_guard<std::recursive_mutex> own (own_);
-    close();
     if (const auto root = reg.find (rootId); ! root || root->kind != fs::RootKind::Data) return { false, 0, root ? "db_outside_data_root" : "unknown_root" };
     const fs::SafeWriter w (reg);
     const auto slash = relPath.find_last_of ('/');
@@ -151,6 +173,7 @@ std::function<void()> Db::testBetweenSnapshotReads;
 std::function<bool (std::uint64_t)> Db::testAllocationGate;
 bool Db::testForceStreamedSnapshot = false;
 std::uint64_t Db::testDiagnoseBudget = 0;
+std::function<void (const char*)> Db::testUnlockedHook;
 
 bool Db::Fingerprint::operator== (const Fingerprint& o) const
 {
@@ -960,9 +983,11 @@ struct Db::Intent
 #ifdef _WIN32
     HANDLE h = INVALID_HANDLE_VALUE;
     ~Intent() { if (h != INVALID_HANDLE_VALUE) CloseHandle (h); }
+    void closeFile() { std::lock_guard<std::mutex> g (recordMu); if (h != INVALID_HANDLE_VALUE) CloseHandle (h); h = INVALID_HANDLE_VALUE; }
 #else
     int fd = -1;
     ~Intent() { if (fd >= 0) ::close (fd); }
+    void closeFile() { std::lock_guard<std::mutex> g (recordMu); if (fd >= 0) ::close (fd); fd = -1; }
 #endif
     std::string walPath;
     std::uint64_t frameSize = 0, walEnd = 0, lastFileSize = 0;
@@ -998,9 +1023,10 @@ struct Db::Intent
         if (onlyIfSeq && seq.load() != onlyIfSeq) return false;           // a newer record was armed meanwhile
 #ifdef _WIN32
         OVERLAPPED ov {}; DWORD put = 0;
+        if (h == INVALID_HANDLE_VALUE) return false;                       // L0c C1: closed with its Db (closeFile)
         return ::WriteFile (h, b, 64, &put, &ov) && put == 64 && (! sync || ::FlushFileBuffers (h));
 #else
-        if (::pwrite (fd, b, 64, 0) != 64) return false;
+        if (fd < 0 || ::pwrite (fd, b, 64, 0) != 64) return false;          // L0c C1: closed with its Db (closeFile)
         return ! sync || ::fdatasync (fd) == 0;
 #endif
     }
@@ -1342,8 +1368,11 @@ DbResult Db::syncDeferred()
     seq = intent_->pendingSeq;
     if (sqlite3_file_control (db_, "main", SQLITE_FCNTL_JOURNAL_POINTER, &wf) != SQLITE_OK || ! wf || ! wf->pMethods)
     { intent_->disable ("wal_file_unavailable"); return { false, SQLITE_IOERR, intentRefusal() }; }
+    if (! enterUnlocked()) return { false, SQLITE_MISUSE, "closing" };
     own.unlock();
     const bool ok = wf->pMethods->xSync (wf, SQLITE_SYNC_NORMAL) == SQLITE_OK;
+    if (testUnlockedHook) testUnlockedHook ("syncDeferred.wal");
+    leaveUnlocked();
     own.lock();
     if (! intent_) return {};
     auto& I = *intent_;
@@ -1370,8 +1399,11 @@ DbResult Db::syncDeferred()
     sqlite3_file* mf = nullptr;
     if (sqlite3_file_control (db_, "main", SQLITE_FCNTL_FILE_POINTER, &mf) != SQLITE_OK || ! mf || ! mf->pMethods)
     { I.disable ("database_file_unavailable"); return { false, SQLITE_IOERR, intentRefusal() }; }
+    if (! enterUnlocked()) return { false, SQLITE_MISUSE, "closing" };
     own.unlock();
     const bool dbOk = mf->pMethods->xSync (mf, SQLITE_SYNC_NORMAL) == SQLITE_OK;
+    if (testUnlockedHook) testUnlockedHook ("syncDeferred.main");
+    leaveUnlocked();
     own.lock();
     if (! intent_) return {};
     if (! dbOk) { intent_->syncFailed = true; intent_->disable ("database_sync_failed (disk full or I/O error)"); return { false, SQLITE_IOERR, intentRefusal() }; }
@@ -1420,12 +1452,16 @@ DbResult Db::openGeneration (std::unique_lock<std::recursive_mutex>& own)
     const auto keep = intent_;
     const std::uint64_t mark = keep->commits;
     auto level = [&] (const char* sql) { return sqlite3_exec (db_, sql, nullptr, nullptr, nullptr) == SQLITE_OK; };
+    bool closingSeen = false;
     auto syncUnlocked = [&] (int op, const char* why) -> bool
     {
         sqlite3_file* f = nullptr;
         if (sqlite3_file_control (db_, "main", op, &f) != SQLITE_OK || ! f || ! f->pMethods) { keep->disable (why); return false; }
+        if (intent_ != keep || ! enterUnlocked()) { closingSeen = true; return false; }
         own.unlock();
         const bool ok = f->pMethods->xSync (f, SQLITE_SYNC_NORMAL) == SQLITE_OK;
+        if (testUnlockedHook) testUnlockedHook ("openGeneration.sync");
+        leaveUnlocked();
         own.lock();
         if (! ok) { keep->syncFailed = true; keep->disable (why); }
         return ok;
@@ -1439,7 +1475,7 @@ DbResult Db::openGeneration (std::unique_lock<std::recursive_mutex>& own)
     if (! level ("PRAGMA synchronous=FULL")) keep->disable ("synchronous_not_restored");
     if (rc != SQLITE_OK) return {};
     // 2. (also when not everything could be copied: what was copied is made durable here, not by a later write)
-    if (! syncUnlocked (SQLITE_FCNTL_FILE_POINTER, "database_sync_failed (disk full or I/O error)")) return { false, SQLITE_IOERR, intentRefusal() };
+    if (! syncUnlocked (SQLITE_FCNTL_FILE_POINTER, "database_sync_failed (disk full or I/O error)")) return closingSeen ? DbResult { false, SQLITE_MISUSE, "closing" } : DbResult { false, SQLITE_IOERR, intentRefusal() };
     if (intent_ != keep) return {};
     keep->ckptUnsynced = false;
     if (c < l) return {};                                                     // not all in the main file: no restart can follow
@@ -1459,7 +1495,7 @@ DbResult Db::openGeneration (std::unique_lock<std::recursive_mutex>& own)
     }
     keep->walEnd = 0; keep->headerPresent = false; keep->salt1 = keep->salt2 = 0; keep->lastFileSize = 0;
     // 4.
-    if (! syncUnlocked (SQLITE_FCNTL_JOURNAL_POINTER, "wal_sync_failed (disk full or I/O error)")) return { false, SQLITE_IOERR, intentRefusal() };
+    if (! syncUnlocked (SQLITE_FCNTL_JOURNAL_POINTER, "wal_sync_failed (disk full or I/O error)")) return closingSeen ? DbResult { false, SQLITE_MISUSE, "closing" } : DbResult { false, SQLITE_IOERR, intentRefusal() };
     // 5.
     if (! same()) return {};
     own.unlock(); prearmRecord(); own.lock();
@@ -1498,18 +1534,28 @@ DbResult Db::openGenerationCommit()
 void Db::prearmRecord()
 {   // N20 R25-01: the record for the NEXT commit, written and synced without holding the connection (a storage stall
     // here delays the background thread only); used only if nothing was armed or committed meanwhile (armIfWriting)
-    std::shared_ptr<Intent> keep; IntentRecord rec; std::uint64_t we = 0, sq = 0;
+    std::shared_ptr<Intent> keep; IntentRecord rec; std::uint64_t we = 0, sq = 0, sess = 0;
     {
         std::lock_guard<std::recursive_mutex> own (own_);
         if (! intent_ || ! db_) return;
         auto& I = *intent_;
         if (I.inFlight || I.syncPending || I.ckptUnsynced || I.needTruncate || ! I.disabled.empty() || inTransaction()) return;
-        rec = I.current(); we = I.walEnd; sq = rec.seq; keep = intent_;
+        rec = I.current(); we = I.walEnd; sq = rec.seq; keep = intent_; sess = session_;
+        if (! enterUnlocked()) return;                                  // L0c C1: closing
     }
     const bool ok = keep->writeRecord (rec, true, sq);
+    if (testUnlockedHook) testUnlockedHook ("prearmRecord");
+    keep.reset();                                                       // L0c C1: no reference outlives a close
+    leaveUnlocked();
     std::lock_guard<std::recursive_mutex> own (own_);
-    if (! intent_ || intent_ != keep) return;
+    if (! intent_ || session_ != sess) return;                          // closed (and maybe reopened) meanwhile
     if (ok && intent_->walEnd == we && intent_->seq.load() == sq && ! intent_->inFlight) { intent_->prearmed = true; intent_->prearmWalEnd = we; intent_->prearmSeq = sq; }
+}
+
+void Db::closeIntent()
+{
+    if (intent_) intent_->closeFile();
+    intent_.reset();
 }
 
 void Db::flushDeferred()

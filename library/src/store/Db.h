@@ -7,6 +7,8 @@
 #include <optional>
 #include <functional>
 #include <mutex>
+#include <condition_variable>
+#include <functional>
 #include <memory>
 #include <string>
 #include <variant>
@@ -66,7 +68,9 @@ public:
     static std::function<void()> testBetweenSnapshotReads;
     static std::function<bool (std::uint64_t)> testAllocationGate;
     static bool testForceStreamedSnapshot;     // N20 R25-05 tests: the streamed snapshot even when the image would fit
-    static std::uint64_t testDiagnoseBudget;   // N22 tests: diagnose's in-memory snapshot budget (0 = kBootstrapBudget)
+    static std::uint64_t testDiagnoseBudget;
+    // L0c C1 test hook: runs inside every unlocked section, after its I/O, before it is left (stall injection in tests)
+    static std::function<void (const char* site)> testUnlockedHook;   // N22 tests: diagnose's in-memory snapshot budget (0 = kBootstrapBudget)
     // N11 SLD-G1a-018: TRUNCATE checkpoint with its real outcome (sqlite3_wal_checkpoint_v2), not only a return code.
     struct Checkpoint { int rc = 0; int busy = 0; int logFrames = -1; int checkpointed = -1; bool complete() const { return rc == 0 && busy == 0 && logFrames == checkpointed; } };
     Checkpoint checkpoint();
@@ -163,11 +167,20 @@ private:
     void afterCheckpoint (int rc = 0);
     int ckptMode() const;                    // N22 R31-01: TRUNCATE, or PASSIVE after a failed TRUNCATE until the next commit
     void flushDeferred();
+    void closeIntent();                        // L0c C1: the record file closed, then the Intent released
     bool syncUnsyncedCheckpoint();             // N20 R26-01/R27-02: pages a deferred checkpoint copied, synced first
     void prearmRecord();                       // the record for the next commit, written and synced without the connection
     DbResult openGenerationCommit();           // N22: a content-neutral first commit of a WAL generation (no sync inside)
     DbResult openGeneration (std::unique_lock<std::recursive_mutex>& own);   // N22/R29-01: on a durably empty WAL (own: held)
     mutable std::recursive_mutex own_;
+    // L0c C1 (D2 4.1): sections that release own_ to sync or write the record; close() waits for them without own_
+    bool enterUnlocked();
+    void leaveUnlocked();
+    std::mutex gateMu_;
+    std::condition_variable gateCv_;
+    int unlocked_ = 0;
+    bool closing_ = false;
+    std::uint64_t session_ = 0;
     sqlite3* db_ = nullptr;
     std::string path_;
     std::unique_ptr<fs::DirLock> lock_;
