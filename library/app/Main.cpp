@@ -474,7 +474,8 @@ public:
         gainS.setRange (0.0, 1.0, 0.01); gainS.setSliderStyle (juce::Slider::LinearBar); gainS.setTitle ("Audition level");
         gainS.setValue (juce::String (model.setting ("ui.gain", "0.7")).getDoubleValue(), juce::dontSendNotification);
         gainS.onValueChange = [this] { player.gain.store ((float) gainS.getValue()); std::string e; model.setSetting ("ui.gain", juce::String (gainS.getValue(), 2).toStdString(), e); };
-        for (auto* c : std::initializer_list<juce::Component*> { &simB, &likeB, &backB, &aspectBox, &sameFam, &studioB, &reportB, &gainS, &discoverB }) addAndMakeVisible (c);
+        for (auto* c : std::initializer_list<juce::Component*> { &simB, &likeB, &backB, &aspectBox, &sameFam, &studioB, &reportB, &gainS, &discoverB, &menuB }) addAndMakeVisible (c);
+        menuB.onClick = [this] { showMenu(); }; menuB.setTooltip ("Folders, backup, archive and the other actions");
         discoverB.setClickingTogglesState (true);
         discoverB.onClick = [this] { if (discoverB.getToggleState()) { kitB.setToggleState (false, juce::dontSendNotification); healthB.setToggleState (false, juce::dontSendNotification); } panels(); resized(); };
         search.setTitle ("Search"); formatBox.setTitle ("Format"); factBox.setTitle ("Measured flag"); tagText.setTitle ("Tag"); collText.setTitle ("Collection");
@@ -576,22 +577,55 @@ public:
     }
     void resized() override
     {
-        panels();
         const bool c = compact();
+        // compact (small window or 150/200 % DPI, L-P10): the less frequent controls move into the Menu button
+        for (auto* x : std::initializer_list<juce::Component*> { &addSource, &setAssets, &addExport, &backup, &studioB, &reportB, &gainS, &rootsBox, &removeB, &restoreB,
+                                                                 &collText, &collB, &thisFile, &showArch, &archB, &aspectBox, &sameFam, &likeB, &factBox, &sameAudio, &version, &worker })
+            x->setVisible (! c);
+        menuB.setVisible (c);
+        panels();
         auto r = getLocalBounds().reduced (c ? 6 : 12);
-        auto top = r.removeFromTop (24); title.setBounds (top.removeFromLeft (220)); version.setBounds (top);
-        worker.setBounds (r.removeFromTop (18)); r.removeFromTop (4);
-        flow (r, { { &addSource, 150 }, { &setAssets, 150 }, { &addExport, 150 }, { &backup, 140 }, { &scan, 120 }, { &cancel, 130 }, { &studioB, 110 }, { &reportB, 120 }, { &gainS, 140 } });
-        rootsBox.setBounds (r.removeFromTop (c ? 44 : 64)); r.removeFromTop (4);
-        flow (r, { { &search, c ? 220 : 320 }, { &formatBox, 110 }, { &factBox, 170 }, { &sameAudio, 130 }, { &count, 220 } });
-        flow (r, { { &ratingBox, 80 }, { &favB, 84 }, { &archB, 80 }, { &protB, 80 }, { &tagText, 100 }, { &tagB, 44 }, { &collText, 100 }, { &collB, 44 }, { &thisFile, 120 }, { &showArch, 126 } });
-        flow (r, { { &simB, 110 }, { &likeB, 110 }, { &backB, 60 }, { &aspectBox, 110 }, { &sameFam, 120 }, { &discoverB, 90 }, { &kitB, 100 }, { &healthB, 80 }, { &removeB, 120 }, { &restoreB, 120 } });
+        auto top = r.removeFromTop (24); title.setBounds (top.removeFromLeft (220)); version.setBounds (top); count.setBounds (c ? top : juce::Rectangle<int>());
+        if (! c) { worker.setBounds (r.removeFromTop (18)); r.removeFromTop (4); }
+        if (c)
+        {
+            flow (r, { { &menuB, 70 }, { &scan, 110 }, { &cancel, 120 }, { &discoverB, 86 }, { &kitB, 90 }, { &healthB, 76 } });
+            flow (r, { { &search, 220 }, { &formatBox, 110 }, { &ratingBox, 80 }, { &favB, 84 }, { &protB, 76 } });
+            flow (r, { { &tagText, 100 }, { &tagB, 44 }, { &simB, 100 }, { &backB, 56 } });
+        }
+        else
+        {
+            flow (r, { { &addSource, 150 }, { &setAssets, 150 }, { &addExport, 150 }, { &backup, 140 }, { &scan, 120 }, { &cancel, 130 }, { &studioB, 110 }, { &reportB, 120 }, { &gainS, 140 } });
+            rootsBox.setBounds (r.removeFromTop (64)); r.removeFromTop (4);
+            flow (r, { { &search, 320 }, { &formatBox, 110 }, { &factBox, 170 }, { &sameAudio, 130 }, { &count, 220 } });
+            flow (r, { { &ratingBox, 80 }, { &favB, 84 }, { &archB, 80 }, { &protB, 80 }, { &tagText, 100 }, { &tagB, 44 }, { &collText, 100 }, { &collB, 44 }, { &thisFile, 120 }, { &showArch, 126 } });
+            flow (r, { { &simB, 110 }, { &likeB, 110 }, { &backB, 60 }, { &aspectBox, 110 }, { &sameFam, 120 }, { &kitB, 100 }, { &healthB, 80 }, { &removeB, 120 }, { &restoreB, 120 } });
+        }
         status.setBounds (r.removeFromBottom (22));
         r.removeFromBottom (4);
         if (c) { table.setBounds (r); kitView.setBounds (r); healthView.setBounds (r); return; }
         auto side = r.removeFromRight (std::min (440, r.getWidth() / 3)); r.removeFromRight (8);
         kitView.setBounds (side); healthView.setBounds (side);
         table.setBounds (r);
+    }
+    void showMenu()
+    {   // compact mode: everything that is not on the three toolbar rows
+        juce::PopupMenu m;
+        m.addItem (1, "Add source folder..."); m.addItem (2, "Set assets folder..."); m.addItem (3, "Add export folder...");
+        m.addItem (4, "Back up user data"); m.addItem (5, "Remove the selected file's source"); m.addItem (6, "Restore a removed source");
+        m.addSeparator();
+        m.addItem (7, "Archive selected"); m.addItem (8, "This file only (edits)", true, thisFile.getToggleState()); m.addItem (9, "Show archived", true, showArch.getToggleState());
+        m.addItem (10, "Same audio only", true, sameAudio.getToggleState()); m.addItem (11, "Like a file..."); m.addItem (12, "Similar: same family", true, sameFam.getToggleState());
+        m.addSeparator();
+        m.addItem (13, "Studio mode", true, studioB.getToggleState()); m.addItem (14, "Report problem");
+        juce::Component::SafePointer<MainView> safe (this);
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&menuB), [safe] (int id)
+        {
+            auto* v = safe.getComponent(); if (! v || id == 0) return;
+            juce::Button* b[] = { nullptr, &v->addSource, &v->setAssets, &v->addExport, &v->backup, &v->removeB, &v->restoreB, &v->archB, &v->thisFile, &v->showArch,
+                                  &v->sameAudio, &v->likeB, &v->sameFam, &v->studioB, &v->reportB };
+            if (id >= 1 && id <= 14) b[id]->triggerClick();
+        });
     }
 
     void paint (juce::Graphics& g) override { g.fillAll (juce::Colour (0xff1e2329)); }
@@ -808,6 +842,9 @@ private:
     void panels()
     {   // wide: Discover always, the side panel shows Kit Builder or Health. Compact (small window / high DPI): one at a time.
         const bool c = compact();
+        if (c && ! wasCompact) { kitB.setToggleState (false, juce::dontSendNotification); healthB.setToggleState (false, juce::dontSendNotification); }
+        if (! c && wasCompact && ! healthB.getToggleState()) kitB.setToggleState (true, juce::dontSendNotification);
+        wasCompact = c;
         if (c && ! kitB.getToggleState() && ! healthB.getToggleState()) discoverB.setToggleState (true, juce::dontSendNotification);
         if (c && (kitB.getToggleState() || healthB.getToggleState())) discoverB.setToggleState (false, juce::dontSendNotification);
         discoverB.setVisible (c);
@@ -827,8 +864,10 @@ private:
                      removeB { "Remove source" }, restoreB { "Restore source" };
     juce::TextEditor tagText, collText;
     juce::ToggleButton thisFile, showArch, sameFam;
+    juce::TextButton menuB { "Menu" };
     juce::TextButton simB { "Similar (S)" }, likeB { "Like a file..." }, backB { "Back" }, studioB { "Studio mode" }, reportB { "Report problem" }, discoverB { "Discover" };
     juce::ComboBox aspectBox; juce::Slider gainS;
+    bool wasCompact = false;
     bool simMode = false; std::vector<app::AppModel::DiscoverRow> simRows; std::vector<juce::String> simWhy; std::string simError;
     std::deque<std::string> messages; juce::String lastStatus;
     // MIDI input -> kit preview (any non-audio thread may produce notes)
@@ -906,9 +945,16 @@ int selftest (const juce::StringArray& args)
     }
     MainView v (m, false);
     v.showHealthForSnapshot();
-    const auto img = v.createComponentSnapshot (v.getLocalBounds());
-    juce::MemoryOutputStream png; juce::PNGImageFormat().writeImageToStream (img, png);
-    const auto wr = m.writer().createNew ("data", "selftest/main-view.png", std::vector<std::uint8_t> ((const std::uint8_t*) png.getData(), (const std::uint8_t*) png.getData() + png.getDataSize()));
+    auto shot = [&] (const std::string& rel)
+    {
+        const auto img = v.createComponentSnapshot (v.getLocalBounds());
+        juce::MemoryOutputStream png; juce::PNGImageFormat().writeImageToStream (img, png);
+        return m.writer().createNew ("data", rel, std::vector<std::uint8_t> ((const std::uint8_t*) png.getData(), (const std::uint8_t*) png.getData() + png.getDataSize()));
+    };
+    const auto wr = shot ("selftest/main-view.png");
+    // L-P10: 1280x720 at 150 % and 200 % = 853x480 and 640x360 logical pixels
+    v.setSize (853, 480); (void) shot ("selftest/main-view-853x480.png");
+    v.setSize (640, 360); (void) shot ("selftest/main-view-640x360.png");
     std::string be; const auto bk = m.backup (be);
     std::printf ("{\"ok\":true,\"source\":\"%s\",\"assets_inside_data_refused\":%s,\"screenshot\":%s,\"backup\":\"%s\",\"worker\":\"%s\",\"roots\":%d,\"indexed\":%lld,\"discover\":%lld,\"audition\":\"%s\"}\n",
                  srcResult.c_str(), assetsInData.ok ? "false" : "true", wr.status.ok ? "true" : "false", bk.c_str(), m.workerStatus().c_str(), (int) m.roots().size(),

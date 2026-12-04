@@ -332,6 +332,24 @@ int setup (const std::string& baseText)
     fsys::permissions (src / "Edge/read only.wav", fsys::perms::owner_write | fsys::perms::group_write | fsys::perms::others_write, fsys::perm_options::remove, ec);
 #endif
     for (auto d : { "AppData", "Assets", "Exports" }) fsys::create_directories (base / d);
+#ifdef _WIN32
+    // the setup's cached writes are flushed NOW (before monitoring starts): otherwise the system's lazy writer flushes
+    // them during the run and the trace shows System WriteFile on sources (diagnostic noise, never an app operation)
+    {
+        const auto drive = src.root_name().wstring();                 // e.g. "D:"
+        HANDLE v = CreateFileW ((L"\\\\.\\" + drive).c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        const bool volFlushed = v != INVALID_HANDLE_VALUE && FlushFileBuffers (v);
+        if (v != INVALID_HANDLE_VALUE) CloseHandle (v);
+        if (! volFlushed)
+            for (auto& e : fsys::recursive_directory_iterator (src, ec))
+                if (e.is_regular_file (ec))
+                {
+                    HANDLE h = CreateFileW (e.path().wstring().c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+                    if (h != INVALID_HANDLE_VALUE) { FlushFileBuffers (h); CloseHandle (h); }
+                }
+        std::printf ("n19b setup: cached writes flushed (%s)\n", volFlushed ? "volume" : "per file");
+    }
+#endif
     std::printf ("n19b setup ok: %d audio files + edge cases in %s\n", n, s8 (src).c_str());
     return 0;
 }

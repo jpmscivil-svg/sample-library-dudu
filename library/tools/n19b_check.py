@@ -43,6 +43,11 @@ FSCTL_READ = re.compile(r'Control: FSCTL_(GET_OBJECT_ID|GET_REPARSE_POINT|GET_RE
                         r'IS_VOLUME_DIRTY|QUERY_PERSISTENT_VOLUME_STATE|GET_EXTERNAL_BACKING|QUERY_USN_JOURNAL|FILE_TYPE_NOTIFICATION)\b')
 
 
+# read-only DEVICE queries seen on a source handle (volume / device identification); nothing here changes anything
+IOCTL_READ = re.compile(r'Control: IOCTL_(MOUNTDEV_QUERY_DEVICE_NAME|MOUNTDEV_QUERY_UNIQUE_ID|MOUNTDEV_QUERY_STABLE_GUID|'
+                        r'STORAGE_QUERY_PROPERTY|STORAGE_GET_DEVICE_NUMBER|VOLUME_GET_VOLUME_DISK_EXTENTS|DISK_GET_DRIVE_GEOMETRY(_EX)?)\b')
+
+
 def norm(p):
     p = p.replace("/", "\\")
     if p.startswith("\\\\?\\"):
@@ -91,7 +96,7 @@ def check_procmon(csvfile, src_root):
             ops[op] = ops.get(op, 0) + 1
             where = f"{name} {op} {path} [{row.get('Result')}] {detail}"
             if op == "FileSystemControl" or op == "DeviceIoControl":
-                if not FSCTL_READ.search(detail):
+                if not (FSCTL_READ.search(detail) or (op == "DeviceIoControl" and IOCTL_READ.search(detail))):
                     offences.append("control not on the read-only list: " + where)
                 continue
             if op not in READ_OPS:
@@ -101,7 +106,9 @@ def check_procmon(csvfile, src_root):
                 acc = re.search(r'Desired Access: (.*?)(?:, Disposition:|$)', detail)
                 disp = re.search(r'Disposition: (\w+)', detail)
                 opts = re.search(r'Options: (.*?)(?:, Attributes:|, ShareMode:|$)', detail)
-                is_dir = "Directory File" in (opts.group(1) if opts else "") and "Non-Directory File" not in (opts.group(1) if opts else "")
+                # Procmon writes "Options: Directory, ..." (or "Directory File"); never "Non-Directory File"
+                otoks = [t.strip() for t in (opts.group(1) if opts else "").split(",")]
+                is_dir = any(t in ("Directory", "Directory File") for t in otoks) and "Non-Directory File" not in otoks
                 ok, bad = access_ok(acc.group(1) if acc else "", is_dir)
                 if not ok:
                     offences.append(f"desired access '{bad}': " + where)
