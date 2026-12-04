@@ -595,6 +595,8 @@ scan::ScanReport AppModel::scanSource (const std::string& rootId, std::function<
     // the WAL is folded back (L-P7: WAL + temp stay small). N20 R3-11: bounded like the in-scan checkpoints - it waits
     // at most 1 s for active readers, then leaves the WAL for the next checkpoint (it never holds the caller for 5 s)
     if (auto d = idx_.rebuildDuplicates(); ! d.ok && r.error.empty()) r.error = "duplicates: " + d.message;
+    // L0c C3: path labels of new or moved rows (a cache; bounded batches on this thread)
+    for (int guard = 0; guard < 10000 && ! closed_.load() && relabel (5000) > 0; ++guard) {}
     idx_.db().checkpointBounded (1000);
     return r;
 }
@@ -633,7 +635,7 @@ scan::FollowReport AppModel::applyIndexEvents()
 }
 
 // ------------------------------------------------------------------------------------------------- L0b WP5 Discover
-std::string AppModel::discoverWhere (const DiscoverFilter& f, std::vector<store::Value>& args) const
+std::string AppModel::discoverWhere (const DiscoverFilter& f, std::vector<store::Value>& args, std::string* error)
 {
     std::string w = "f.state = 'present' AND f.content_hash IS NOT NULL";
     // N20 R1-21: only sources that are online now (rows of offline roots are kept, but not offered as playable)
@@ -664,13 +666,18 @@ std::string AppModel::discoverWhere (const DiscoverFilter& f, std::vector<store:
         const auto it = facts.find (f.fact);
         w += it == facts.end() ? std::string (" AND 0") : " AND (f.facts_flags & " + std::to_string (it->second) + ") != 0";
     }
-    return w;
+    // L0c C3: the rule and the archive filter (two-phase: user-data terms become bound key sets)
+    std::string e;
+    const auto more = organiseWhere (f, args, e);
+    if (! e.empty()) { if (error) *error = e; return "0"; }       // an invalid rule matches nothing and says why
+    return w + more;
 }
 
 std::int64_t AppModel::discoverCount (const DiscoverFilter& f, std::string* error)
 {
-    std::vector<store::Value> args;
-    const auto w = discoverWhere (f, args);
+    std::vector<store::Value> args; std::string we;
+    const auto w = discoverWhere (f, args, &we);
+    if (! we.empty()) { if (error) *error = we; return 0; }
     std::vector<store::Row> rows;
     const auto r = discover_.query ("SELECT count(*) FROM files f WHERE " + w, args, rows);
     if (! r.ok || rows.empty()) { if (error) *error = r.message; return 0; }
@@ -681,8 +688,9 @@ std::vector<AppModel::DiscoverRow> AppModel::discoverPage (const DiscoverFilter&
 {
     std::vector<DiscoverRow> out;
     if (offset < 0 || limit < 1 || limit > 1000) { if (error) *error = "bad_page"; return out; }
-    std::vector<store::Value> args;
-    const auto w = discoverWhere (f, args);
+    std::vector<store::Value> args; std::string we;
+    const auto w = discoverWhere (f, args, &we);
+    if (! we.empty()) { if (error) *error = we; return out; }
     args.push_back ((std::int64_t) limit); args.push_back (offset);
     std::vector<store::Row> rows;
     const auto r = discover_.query ("SELECT f.id, f.root_id, f.rel_path, f.format, f.content_hash, f.pcm_id, f.size,"

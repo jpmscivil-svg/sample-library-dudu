@@ -332,6 +332,19 @@ ALTER TABLE index_events ADD COLUMN new_since INTEGER;
 -- at that location (the start of that scan; this machine's clock, like the owner-edit log). Rows the owner last changed
 -- before that certainly belong to the departed item; rows changed since are uncertain - offered, never guessed.
 ALTER TABLE index_events ADD COLUMN old_checked_at INTEGER;
+)SQL" },
+        { 13, R"SQL(
+-- L0c C3 (design D2 4.3): the path label of each file (genre-neutral role model, deterministic lexicon), with the token
+-- that produced it. A cache like everything here: recomputed when the lexicon version or the path changes
+-- (label_ver / label_path). The owner's override lives in user data (label_override) and wins.
+ALTER TABLE files ADD COLUMN label_family TEXT;
+ALTER TABLE files ADD COLUMN label_role TEXT;
+ALTER TABLE files ADD COLUMN label_art TEXT;
+ALTER TABLE files ADD COLUMN label_evidence TEXT;
+ALTER TABLE files ADD COLUMN label_path TEXT;
+ALTER TABLE files ADD COLUMN label_ver INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX files_label ON files (label_family, label_role);
+CREATE INDEX files_label_ver ON files (label_ver);
 )SQL" } };
     return steps;
 }

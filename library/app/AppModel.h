@@ -100,11 +100,40 @@ public:
         std::string rootId;          // "" = all sources
         bool duplicatesOnly = false; // same audio (PcmId) as another indexed file
         std::string fact;            // "" | digital_silence | identical_channels | inverted_copy | silent_channel | flat_top | float | grid_below_container
+        // L0c C3: a validated rule (organise/Rule.h) - a smart collection's or a saved search's, or typed
+        std::string rule;
+        // L0c C3: soft-archived audio is hidden unless asked for (the count of hidden items is reported)
+        bool showArchived = false;
     };
     struct DiscoverRow { std::int64_t id = 0; std::string rootId, rel, format, contentHash, pcmId; std::int64_t size = 0, sameAudio = 0; };
     std::int64_t discoverCount (const DiscoverFilter& f, std::string* error = nullptr);
     std::vector<DiscoverRow> discoverPage (const DiscoverFilter& f, std::int64_t offset, int limit, std::string* error = nullptr);
     bool auditionItem (std::int64_t fileRowId, audition::Item& out, std::string& error);
+
+    // ---- L0c C3 Organise (design D2 4.2/4.3) ---------------------------------------------------------------------------
+    // Edits name the rows the owner SAW (id + the PcmId shown). Default scope is the audio (PcmId): an edit lands on the
+    // audio the owner heard, wherever it lives. Each item has its own outcome - nothing is skipped silently:
+    //   "ok"; "changed" (the row's audio is no longer what was shown - re-scan); "not_current" (no longer an indexed
+    //   playable file); "protected" (protected items are excluded from archiving and from edits of several items).
+    struct EditOutcome { std::int64_t id = 0; std::string pcmId, result; };
+    struct EditReport { int ok = 0; std::vector<EditOutcome> skipped; std::string error; };
+    enum class ItemField { Rating, Favourite, Archived, Protected };
+    EditReport setItemField (const std::vector<DiscoverRow>& rows, ItemField field, int value);
+    EditReport tagItems (const std::vector<DiscoverRow>& rows, const std::string& tag, bool add);
+    EditReport collectItems (const std::vector<DiscoverRow>& rows, const std::string& collection, bool add);
+    EditReport setLabel (const std::vector<DiscoverRow>& rows, const std::string& family, const std::string& role, const std::string& articulation);
+    EditReport clearLabel (const std::vector<DiscoverRow>& rows);
+    struct ItemLabel { std::string family, role, articulation, evidence; bool overridden = false; };
+    ItemLabel labelOf (const DiscoverRow& row);
+    // smart collections / saved searches: the rule is validated now AND on every later use
+    bool saveSmartCollection (const std::string& name, const std::string& rule, std::string& error);
+    bool saveSearch (const std::string& name, const std::string& rule, std::string& error);
+    struct NamedRule { std::string name, rule; bool smart = false; };
+    std::vector<NamedRule> smartCollections();
+    std::vector<NamedRule> savedSearches();
+    std::int64_t archivedHidden (const DiscoverFilter& f);      // items the filter matches that are hidden as archived
+    // path labels in the index (a cache): rows whose lexicon version or path changed; returns rows labelled
+    int relabel (int maxRows = 5000);
 
     // ---- N19 §6 C: failed publications retained at an export name -----------------------------------------------
     // Recorded with the actual path and reason; publicationStatus() reports such a path as NOT a valid export, so no
@@ -148,7 +177,11 @@ private:
     std::mutex scanMu_; scan::Scanner* activeScan_ = nullptr;
     std::atomic<bool> cancelRequested_ { false };
     std::vector<RootRow> failed_;
-    std::string discoverWhere (const DiscoverFilter& f, std::vector<store::Value>& args) const;
+    std::string discoverWhere (const DiscoverFilter& f, std::vector<store::Value>& args, std::string* error = nullptr);
+    struct ResolvedRow { std::int64_t id = 0; std::string pcmId, rootId, rel, state; };
+    std::string resolveRow (const DiscoverRow& shown, ResolvedRow& now);   // "" = still the row that was shown
+    bool userSet (const std::string& sql, const store::Row& args, std::string& jsonOut, std::string& error);
+    std::string organiseWhere (const DiscoverFilter& f, std::vector<store::Value>& args, std::string& error);   // rule + archive terms
     store::Db::Checkpoint lastCheckpoint_;
     std::string bootWal_;
     std::string startNote_;
