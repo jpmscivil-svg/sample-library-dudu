@@ -599,6 +599,11 @@ bool AppModel::startScan (const std::vector<std::string>& rootIds, std::function
         {   // L0c C6: older container facts are upgraded in the background after indexing (bounded per run; resumable)
             const auto u = upgradeFactsImpl (5000, {});
             if (u.upgraded || u.remaining) summary += " facts upgraded: " + std::to_string (u.upgraded) + (u.remaining ? ", " + std::to_string (u.remaining) + " left" : std::string());
+            if (! closed_.load() && ! cancelRequested_.load())
+            {   // L0d D1: similarity descriptors for audio indexed without one (bounded per run; resumable)
+                const auto d = describeImpl (5000, {});
+                if (d.described || d.remaining) summary += " similarity: " + std::to_string (d.described) + " analysed" + (d.remaining ? ", " + std::to_string (d.remaining) + " left" : std::string());
+            }
         }
         if (! closed_.load() && onDone) onDone (summary);
         { std::lock_guard<std::mutex> g (lifeMu_); scanRunning_.store (false); }
@@ -679,6 +684,7 @@ scan::ScanReport AppModel::scanSource (const std::string& rootId, std::function<
     if (auto d = idx_.rebuildDuplicates(); ! d.ok && r.error.empty()) r.error = "duplicates: " + d.message;
     // L0c C3: path labels of new or moved rows (a cache; bounded batches on this thread)
     for (int guard = 0; guard < 10000 && ! closed_.load() && relabel (5000) > 0; ++guard) {}
+    { std::lock_guard<std::mutex> g (simMu_); simDirty_ = true; }        // L0d D1: the similarity view follows the index
     idx_.db().checkpointBounded (1000);
     return r;
 }

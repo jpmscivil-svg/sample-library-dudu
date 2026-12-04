@@ -9,6 +9,8 @@
 #include "scan/ApplyRunner.h"
 #include "audition/Audition.h"
 #include "organise/Group.h"
+#include "similarity/Descriptor.h"
+#include <array>
 #include <atomic>
 #include <mutex>
 #include <thread>
@@ -146,6 +148,16 @@ public:
     std::int64_t discoverCount (const DiscoverFilter& f, std::string* error = nullptr);
     std::vector<DiscoverRow> discoverPage (const DiscoverFilter& f, std::int64_t offset, int limit, std::string* error = nullptr);
     bool auditionItem (std::int64_t fileRowId, audition::Item& out, std::string& error);
+    // ---- L0d D1 similarity (N01 §8; L-P3): descriptor v1 per PcmId computed by a scan worker after indexing (bound to the
+    // indexed file, like the facts upgrade); queries are brute force over z-scored vectors with aspect weights and an
+    // explanation (each aspect's share of the distance). An external one-shot reference (any file the owner points at,
+    // outside the library) is analysed by a worker too - nothing is parsed in this process.
+    struct DescribeReport { int described = 0, skippedChanged = 0, failed = 0, remaining = 0; bool cancelled = false; std::string error; };
+    DescribeReport describe (int maxItems, std::function<void (int done, int total)> onProgress = {});
+    struct SimilarHit { DiscoverRow row; float distance = 0; std::array<float, 3> share {}; };   // share: timbre, envelope, pitch
+    struct SimilarQuery { int k = 20; float timbre = 1, envelope = 1, pitch = 1; bool sameFamily = false; };
+    std::vector<SimilarHit> similarTo (const DiscoverRow& row, const SimilarQuery& q, std::string* error = nullptr);
+    std::vector<SimilarHit> similarToFile (const std::string& absPath, const SimilarQuery& q, std::string* error = nullptr);
 
     // ---- L0c C3 Organise (design D2 4.2/4.3) ---------------------------------------------------------------------------
     // Edits name the rows the owner SAW (id + the PcmId shown). Default scope is the audio (PcmId): an edit lands on the
@@ -228,6 +240,11 @@ private:
     std::string discoverWhere (const DiscoverFilter& f, std::vector<store::Value>& args, std::string* error = nullptr);
     struct ResolvedRow { std::int64_t id = 0; std::string pcmId, rootId, rel, state; };
     FactsUpgradeReport upgradeFactsImpl (int maxItems, std::function<void (int, int)> onProgress);
+    DescribeReport describeImpl (int maxItems, std::function<void (int, int)> onProgress);
+    bool ensureSimilarityIndex (std::string& error);
+    std::vector<SimilarHit> similarHits (const similarity::Vec& v, std::int64_t excludePcmKey, const std::string& family, const SimilarQuery& q);
+    std::mutex simMu_; similarity::Index simIndex_; bool simDirty_ = true;
+    std::vector<std::string> simPcm_; std::map<std::string, int> simFamilies_;
     std::string resolveRow (const DiscoverRow& shown, ResolvedRow& now);   // "" = still the row that was shown
     struct LocIdent { ResolvedRow now; std::string dir; std::int64_t vol = 0, hi = 0, lo = 0, size = 0, mt = 0, ct = 0; bool weak = false; std::string why; };
     std::string locIdentity (const DiscoverRow& shown, LocIdent& out);    // resolveRow + the index's identity values

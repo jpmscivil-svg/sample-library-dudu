@@ -1,5 +1,6 @@
 #include "WorkerMain.h"
 #include "util/Base64.h"
+#include "similarity/Descriptor.h"
 #include "Ipc.h"
 #include "Preflight.h"
 #include "sd/Sha256.h"
@@ -731,6 +732,51 @@ void opKitDecode (std::int64_t id, const mj::Value& req)
     sendResult (id, r);
 }
 
+// L0d D1 (N01 §3 / §8): descriptor v1 for similarity - at most the first 30 s, the first 8 channels mixed to mono,
+// analysis decode <= 256 MB float (30 s x 8 ch x 768 kHz is the bound). Non-finite samples refuse (no descriptor).
+void opDescriptor (std::int64_t id, const mj::Value& req)
+{
+    SourceFile f;
+    if (! f.open (req)) { sendError (id, f.error); return; }
+    const auto before = f.meta();
+    if (! before.ok) { sendError (id, "stat_failed"); return; }
+    auto a = admit (f, before.size);
+    if (! a.reader) { sendError (id, "not_playable:" + a.status); return; }
+    auto& rd = *a.reader;
+    const int nch = (int) std::min<unsigned int> (8u, rd.numChannels);
+    const double rate = rd.sampleRate;
+    if (! (rate >= 1000.0 && rate <= 768000.0)) { sendError (id, "not_playable:rate"); return; }
+    const juce::int64 total = std::min<juce::int64> (rd.lengthInSamples, (juce::int64) std::llround (rate * 30.0));
+    std::vector<float> mono ((size_t) std::max<juce::int64> (0, total), 0.0f);
+    constexpr int kBlock = 65536;
+    juce::AudioBuffer<float> buf (std::max (1, (int) rd.numChannels), kBlock);
+    for (juce::int64 pos = 0; pos < total; pos += kBlock)
+    {
+        const int n = (int) std::min<juce::int64> (kBlock, total - pos);
+        if (! rd.read (&buf, 0, n, pos, true, true)) { sendError (id, "truncated"); return; }
+        for (int i = 0; i < n; ++i)
+        {
+            double s = 0; for (int c = 0; c < nch; ++c) { const float v = buf.getSample (c, i); if (! std::isfinite (v)) { sendError (id, "not_playable:nonfinite"); return; } s += v; }
+            mono[(size_t) (pos + i)] = (float) (s / nch);
+        }
+    }
+    const auto v = similarity::computeDescriptor (mono.data(), (std::int64_t) mono.size(), rate);
+    const auto after = f.meta();
+    mj::Value r = mj::Value::object();
+    r.set ("descriptor", mj::Value::string (similarity::encode (v)));
+    r.set ("version", mj::Value::integer (similarity::kDescriptorVersion));
+    r.set ("partial", mj::Value::boolean (rd.lengthInSamples > total));                 // "analysis: partial (long file)"
+    r.set ("stable", mj::Value::boolean (sameMeta (before, after)));
+    mj::Value fs = metaJson (before);
+#ifdef _WIN32
+    fs.set ("mtime_ns", mj::Value::integer (plat::fileTimeToUnixNs ((std::int64_t) before.mtime)));
+#else
+    fs.set ("mtime_ns", mj::Value::integer (before.mtime));
+#endif
+    r.set ("fs", fs);
+    sendResult (id, r);
+}
+
 void opAuditionDecode (std::int64_t id, const mj::Value& req)
 {
     if (req.get ("start").type != mj::Type::Int || req.get ("frames").type != mj::Type::Int) { sendError (id, "bad_request"); return; }
@@ -930,6 +976,7 @@ int loop()
         else if (op == "identify" && gRole == "scan") opIdentify (id, req);
         else if (op == "audition_decode" && gRole == "audition") opAuditionDecode (id, req);
         else if (op == "kit_decode" && gRole == "scan") opKitDecode (id, req);
+        else if (op == "descriptor" && gRole == "scan") opDescriptor (id, req);
 #endif
         else if (op == "shutdown") return 0;
 #ifdef SLD_WORKER_TEST_OPS
