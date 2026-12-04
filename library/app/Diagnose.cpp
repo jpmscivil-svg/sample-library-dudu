@@ -84,7 +84,7 @@ mj::Value store (fs::RootRegistry& reg, const fsys::path& dir, const std::string
     store::Db db; std::string walInfo;
     store::Db::Fingerprint fpSnap, fpBefore;                    // N20 R26-05: re-checked when the check is done
     (void) store::Db::fingerprint (reg, "data", name, fpBefore);   // N20 R27-01: compared on any refusal
-    auto r = db.openSnapshot (reg, "data", name, &walInfo, store::Db::kBootstrapBudget, &fpSnap);
+    auto r = db.openSnapshot (reg, "data", name, &walInfo, (store::Db::testDiagnoseBudget ? store::Db::testDiagnoseBudget : store::Db::kBootstrapBudget), &fpSnap);
     // N20: a store held by a running session (Windows: the session's handles refuse the snapshot read) is IN USE, not
     // unreadable - seen on Windows CI as "unreadable / store_in_use" (TMUT.F)
     if (! r.ok && r.message == "store_in_use") { s.set ("wal_info", str (walInfo)); s.set ("state", str ("in_use")); ok = false; return s; }
@@ -97,7 +97,7 @@ mj::Value store (fs::RootRegistry& reg, const fsys::path& dir, const std::string
     {
         tailDetail = r.message;
         db.close();
-        r = db.openSnapshot (reg, "data", name, &walInfo, store::Db::kBootstrapBudget, &fpSnap, true);
+        r = db.openSnapshot (reg, "data", name, &walInfo, (store::Db::testDiagnoseBudget ? store::Db::testDiagnoseBudget : store::Db::kBootstrapBudget), &fpSnap, true);
         tailIgnored = r.ok;
     }
     s.set ("wal_info", str (walInfo));

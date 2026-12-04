@@ -278,32 +278,49 @@ TEST (ReviewR25, UiDoesNotWaitForAStorageStallInACommitOfTheBackgroundApply)
 #endif
 }
 
-// R25-02: 01932e8 replaced N20B.R20Scale's bound on the worst wait (max <= 300 ms, 442234a) by per-SAMPLE statistics of the
-// UI loop: lockwait p95 <= 100, p99 <= 150, at most 1 % of samples over 300 ms, edit p95 <= 100; the worst wait is only
-// reported. A frozen UI loop takes no samples while it is frozen, so every freeze - of ANY length - is one sample: the
-// criterion accepts a run in which the UI is frozen for seconds. Required ("UI responsive" stays a meaningful, asserted
-// criterion; no weakened tests): a run with multi-second UI freezes FAILS N20B's criterion.
-TEST (ReviewR25, R20ScaleCriterionRejectsARunInWhichTheUiFreezesForSeconds)
+// R25-02 - REPLACED as authorised by GPT N21 section 4 (4 Dec 2026). The original reviewer test
+// "R20ScaleCriterionRejectsARunInWhichTheUiFreezesForSeconds" (a valid failing-first demonstration on 01932e8: two
+// 2.5 s storage stalls froze the UI ~5 s while the per-sample criterion of 01932e8 still passed) is kept unchanged in
+// the history (c590224 and earlier) and in the N20a/N22a evidence. Since the R25-01 fix the UI no longer freezes in that
+// scenario, so its precondition (>= 4 s frozen) cannot hold. Its replacement is the POSITIVE regression below on the same
+// scenario, plus a small deterministic check of why a bound on the worst wait (not per-sample percentiles) is required.
+
+// the same scenario: two 2500 ms storage stalls in the apply's commits - both injected, the apply correct and complete,
+// and the UI's worst read of the user data and worst wait for its connection stay <= 300 ms (measurements non-empty)
+TEST (ReviewR25, TwoMultiSecondStorageStallsInTheApplyNeverFreezeTheUi)
 {
 #if defined(__linux__) && ! defined(__SANITIZE_ADDRESS__) && ! defined(__SANITIZE_THREAD__)
     const int n = std::getenv ("R25_N2") ? std::atoi (std::getenv ("R25_N2")) : 30000;
-    const auto base = buildRenameScenario ("r25-crit", n, 10);           // N20B's 10 tags per file: enough UI samples
-    // two storage stalls of 2.5 s in apply commits (far apart): the UI is frozen ~5 s in total
-    const auto r = runUiDuringApply (base, 2, 2500, 100, false);
-    const double lwP95 = pctOf (r.lockWait, 0.95), lwP99 = pctOf (r.lockWait, 0.99), edP95 = pctOf (r.edit, 0.95);
-    double over = 0; for (double v : r.lockWait) over += v > 300; over = r.lockWait.empty() ? 100 : 100.0 * over / (double) r.lockWait.size();
-    const bool n20bPasses = edP95 > 0 && edP95 <= 100 && lwP95 >= 0 && lwP95 <= 100 && lwP99 >= 0 && lwP99 <= 150 && over >= 0 && over <= 1.0;
+    const auto base = buildRenameScenario ("r25-crit", n, 10);
+    const auto r = runUiDuringApply (base, 2, 2500, 100, true);
+    const double readMax = r.read.empty() ? -1 : *std::max_element (r.read.begin(), r.read.end());
+    const double lwMax = r.lockWait.empty() ? -1 : *std::max_element (r.lockWait.begin(), r.lockWait.end());
     sldt::note ("run", "injected " + std::to_string (r.injected) + " stalls, batches " + std::to_string (r.batches) + ", moved " + std::to_string (r.moved)
-                + "; lockwait [" + stats (r.lockWait) + "] edit [" + stats (r.edit) + "]");
-    sldt::note ("ui_frozen_ms_total", std::to_string ((long long) r.frozenMs) + " in " + std::to_string (r.lockWait.size()) + " samples; over-300 share " + std::to_string (over) + " %");
-    sldt::note ("n20b_criterion_01932e8", std::string (n20bPasses ? "PASSES" : "fails") + " (edit p95 " + std::to_string (edP95) + ", lockwait p95 " + std::to_string (lwP95) + ", p99 " + std::to_string (lwP99) + ")");
-    CHECK (r.injected == 2);
-    CHECK (r.frozenMs >= 4000);                                             // the scenario did freeze the UI for seconds
-    CHECK (! n20bPasses);                                                   // required: such a run is not "responsive"
+                + " left " + std::to_string (r.left) + "; ui read [" + stats (r.read) + "] lockwait [" + stats (r.lockWait) + "] edit [" + stats (r.edit) + "]");
+    sldt::note ("ui_frozen_ms_total", std::to_string ((long long) r.frozenMs));
+    CHECK (r.injected == 2);                                                // both stalls really happened
+    CHECK (r.error.empty());                                                // no operation error
+    CHECK (r.moved == n && r.left == 0);                                    // complete: all moved, nothing stale (no false completion)
+    CHECK (! r.read.empty() && ! r.lockWait.empty());                       // the UI was measured while the apply ran
+    CHECK (readMax >= 0 && readMax <= 300);                                 // worst UI read of the user data
+    CHECK (lwMax >= 0 && lwMax <= 300);                                     // worst wait for the user-data connection
     std::error_code ec; fsys::remove_all (base, ec);
 #else
     sldt::skip ("Release Linux (timing)");
 #endif
+}
+
+// deterministic: per-sample percentiles cannot see a rare multi-second freeze (a frozen loop takes one sample per freeze),
+// which is why N20B and the test above bound the WORST wait
+TEST (ReviewR25, PercentileOnlyStatisticsMissARareMultiSecondFreeze)
+{
+    std::vector<double> waits (999, 10.0); waits.push_back (5000.0);    // one 5 s freeze among 1000 samples
+    const double p95 = pctOf (waits, 0.95), p99 = pctOf (waits, 0.99);
+    double over = 0; for (double v : waits) over += v > 300; over = 100.0 * over / (double) waits.size();
+    const bool percentileCriterion = p95 <= 100 && p99 <= 150 && over <= 1.0;       // 01932e8's statistics
+    const bool worstWaitBound = *std::max_element (waits.begin(), waits.end()) <= 300;
+    CHECK (percentileCriterion);                                            // the freeze is invisible to the percentiles
+    CHECK (! worstWaitBound);                                               // and caught by the bound on the worst wait
 }
 
 // R25-03 (measurement; runs only with R25_SCALE=<files>, e.g. 100000): the R20 scenario (K=10 tags) with the apply
