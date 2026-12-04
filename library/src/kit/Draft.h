@@ -62,6 +62,9 @@ public:
     std::string assign (int pad, int layer, const SampleChoice& c);   // layer == -1 appends
     std::string removeLayer (int pad, int layer);
     std::string clearPad (int pad);
+    // replaces a pad wholesale (one undo step): the layers' library entries are given per layer index; every entry
+    // must match its layer's digests (a plan materialised from re-identified files)
+    std::string setPad (int pad, const sd::Pad& p, const std::map<int, LibEntry>& layerLib);
     std::string setPadName (int pad, const std::string& name);
     std::string setPadNumber (int pad, const std::string& field, double value);   // levelDb, pan, tuneSemis, chokeGroup, output, polyLimit, note
     std::string setName (const std::string& name);

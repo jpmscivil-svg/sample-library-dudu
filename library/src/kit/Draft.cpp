@@ -303,6 +303,24 @@ std::string Draft::clearPad (int pad)
     return commitEdit (pad, std::move (op));
 }
 
+std::string Draft::setPad (int pad, const sd::Pad& np, const std::map<int, LibEntry>& layerLib)
+{
+    if (pad < 0 || pad >= sd::kMaxPads) return "pad out of range";
+    if (! np.used) return clearPad (pad);
+    if (auto w = limits (pad, np.layers.size()); ! w.empty()) return w;
+    for (auto& [l, e] : layerLib)
+    {
+        if (l < 0 || l >= (int) np.layers.size()) return "library entry for a missing layer";
+        const auto& s = np.layers[(size_t) l].sample;
+        if (u (s.fileHash) != e.fileHash || u (s.pcmDigest) != e.pcm) return "library entry does not match its layer";
+    }
+    Op op; begin (pad, op);
+    kit_.pads[(size_t) pad] = np;
+    for (auto& k : libOfPad (pad)) lib_.erase (k.first);
+    for (auto& [l, e] : layerLib) lib_[key (pad, l)] = e;
+    return commitEdit (pad, std::move (op));
+}
+
 std::string Draft::setPadName (int pad, const std::string& name)
 {
     if (pad < 0 || pad >= sd::kMaxPads || ! kit_.pads[(size_t) pad].used) return "empty pad";

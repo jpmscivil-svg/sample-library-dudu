@@ -54,6 +54,7 @@ add_library(sld_safety STATIC
   src/facts/ExactFacts.cpp
   src/organise/Roles.cpp
   src/organise/Rule.cpp
+  src/organise/Group.cpp
   app/AppModel.cpp
   app/Organise.cpp
   app/SavedRoots.cpp
@@ -120,14 +121,14 @@ if(SLD_WITH_JUCE)
   # JUCE-side tests: assets, validator, exports, T-ASSET-1; interop T-L04a/b with the pinned VST3 binary (Windows).
   juce_add_console_app(sld_juce_tests PRODUCT_NAME "sld_juce_tests")
   target_sources(sld_juce_tests PRIVATE tests/TMain.cpp tests/juce/JuceUtil.cpp tests/juce/test_export.cpp tests/juce/test_interop.cpp tests/juce/test_scan_worker.cpp tests/juce/test_scan_facts.cpp tests/juce/test_scan_corpus.cpp tests/juce/test_audition.cpp tests/juce/test_scan_mutation.cpp tests/juce/test_public_corpus.cpp tests/juce/test_worker_memory.cpp tests/juce/test_review_r11_juce.cpp tests/juce/test_review_r20_juce.cpp tests/Corpus.cpp
-    tests/juce/test_facts_worker.cpp tests/juce/test_l0c_kit.cpp tests/juce/test_l0c_preview.cpp tests/juce/test_l0c_facts.cpp src/kit/Export.cpp src/kit/Draft.cpp src/kit/Preview.cpp)
+    tests/juce/test_facts_worker.cpp tests/juce/test_l0c_kit.cpp tests/juce/test_l0c_preview.cpp tests/juce/test_l0c_facts.cpp tests/juce/test_l0c_plan.cpp src/kit/Export.cpp src/kit/Draft.cpp src/kit/Preview.cpp src/kit/Plan.cpp)
   target_include_directories(sld_juce_tests PRIVATE tests tests/juce)
   add_dependencies(sld_juce_tests SampleLibraryDudu)
   target_compile_definitions(sld_juce_tests PRIVATE SLD_PRODUCT_EXE="$<TARGET_FILE:SampleLibraryDudu>")
   target_link_libraries(sld_juce_tests PRIVATE sld_safety sld_core juce::juce_recommended_config_flags)
   # Full library session for the file-write / socket monitors (tools/write_monitor.py).
   juce_add_console_app(sld_fullrun PRODUCT_NAME "sld_fullrun")
-  target_sources(sld_fullrun PRIVATE tests/fullrun/FullRun.cpp tests/fullrun/N19B.cpp src/kit/Export.cpp src/kit/Draft.cpp src/kit/Preview.cpp)
+  target_sources(sld_fullrun PRIVATE tests/fullrun/FullRun.cpp tests/fullrun/N19B.cpp src/kit/Export.cpp src/kit/Draft.cpp src/kit/Preview.cpp src/kit/Plan.cpp)
   target_link_libraries(sld_fullrun PRIVATE sld_safety sld_core juce::juce_recommended_config_flags)
   if(WIN32)
     target_compile_definitions(sld_juce_tests PRIVATE SLD_VST3_HOST=1 JUCE_PLUGINHOST_VST3=1 JUCE_PLUGINHOST_AU=0 JUCE_PLUGINHOST_LADSPA=0
@@ -147,7 +148,7 @@ target_compile_definitions(sld_testworker PRIVATE SLD_WORKER_TEST_OPS=1)
 target_link_libraries(sld_testworker PRIVATE sld_safety)
 
 enable_testing()
-add_executable(sld_tests tests/TMain.cpp tests/test_safewriter.cpp tests/test_stores.cpp tests/test_preflight.cpp tests/test_worker.cpp tests/test_facts.cpp tests/test_appmodel.cpp tests/test_n11.cpp tests/test_n13.cpp tests/test_n15.cpp tests/test_n17.cpp tests/test_adversarial_n16.cpp tests/test_adversarial_n18.cpp tests/test_adversarial_n18r3.cpp tests/test_adversarial_n18r4.cpp tests/test_scanner.cpp tests/test_identity.cpp tests/test_corpus.cpp tests/test_n11_trace.cpp tests/test_n19.cpp tests/test_review_r1.cpp tests/test_review_r2.cpp tests/test_review_r3.cpp tests/test_review_r4.cpp tests/test_review_r5.cpp tests/test_review_r6.cpp tests/test_review_r7.cpp tests/test_review_r8.cpp tests/test_review_r9.cpp tests/test_review_r10.cpp tests/test_review_r11.cpp tests/test_review_r12.cpp tests/test_review_r13.cpp tests/test_review_r14.cpp tests/test_review_r15.cpp tests/test_review_r16.cpp tests/test_review_r17.cpp tests/test_review_r18.cpp tests/test_review_r19.cpp tests/test_review_r20.cpp tests/test_n20_bounded.cpp tests/test_review_r21.cpp tests/test_review_r22.cpp tests/test_review_r23.cpp tests/test_review_r24.cpp tests/test_review_r25.cpp tests/test_review_r26.cpp tests/test_review_r27.cpp tests/test_n22_large.cpp tests/test_n22_restart.cpp tests/test_review_r28.cpp tests/test_review_r29.cpp tests/test_review_r30.cpp tests/test_review_r31.cpp tests/test_l0c_life.cpp tests/test_l0c_backup.cpp tests/test_l0c_organise.cpp tests/test_l0c_identity.cpp tests/test_l0c_lint.cpp tests/Corpus.cpp tests/FaultVfs.cpp)
+add_executable(sld_tests tests/TMain.cpp tests/test_safewriter.cpp tests/test_stores.cpp tests/test_preflight.cpp tests/test_worker.cpp tests/test_facts.cpp tests/test_appmodel.cpp tests/test_n11.cpp tests/test_n13.cpp tests/test_n15.cpp tests/test_n17.cpp tests/test_adversarial_n16.cpp tests/test_adversarial_n18.cpp tests/test_adversarial_n18r3.cpp tests/test_adversarial_n18r4.cpp tests/test_scanner.cpp tests/test_identity.cpp tests/test_corpus.cpp tests/test_n11_trace.cpp tests/test_n19.cpp tests/test_review_r1.cpp tests/test_review_r2.cpp tests/test_review_r3.cpp tests/test_review_r4.cpp tests/test_review_r5.cpp tests/test_review_r6.cpp tests/test_review_r7.cpp tests/test_review_r8.cpp tests/test_review_r9.cpp tests/test_review_r10.cpp tests/test_review_r11.cpp tests/test_review_r12.cpp tests/test_review_r13.cpp tests/test_review_r14.cpp tests/test_review_r15.cpp tests/test_review_r16.cpp tests/test_review_r17.cpp tests/test_review_r18.cpp tests/test_review_r19.cpp tests/test_review_r20.cpp tests/test_n20_bounded.cpp tests/test_review_r21.cpp tests/test_review_r22.cpp tests/test_review_r23.cpp tests/test_review_r24.cpp tests/test_review_r25.cpp tests/test_review_r26.cpp tests/test_review_r27.cpp tests/test_n22_large.cpp tests/test_n22_restart.cpp tests/test_review_r28.cpp tests/test_review_r29.cpp tests/test_review_r30.cpp tests/test_review_r31.cpp tests/test_l0c_life.cpp tests/test_l0c_backup.cpp tests/test_l0c_organise.cpp tests/test_l0c_identity.cpp tests/test_l0c_lint.cpp tests/test_l0c_group.cpp tests/Corpus.cpp tests/FaultVfs.cpp)
 add_dependencies(sld_tests SampleLibraryDudu sld_testworker)
 target_compile_definitions(sld_tests PRIVATE SLD_PRODUCT_EXE="$<TARGET_FILE:SampleLibraryDudu>" SLD_TEST_WORKER_EXE="$<TARGET_FILE:sld_testworker>")
 target_include_directories(sld_tests PRIVATE tests)
