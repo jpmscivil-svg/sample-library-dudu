@@ -87,7 +87,9 @@ public:
     // (writeMonolith / openMonolith) are not used: they would write, overwrite or delete in a shared namespace.
     ExportResult monolith (const sd::Kit& kit, const std::string& exportRootId, const std::string& fileRel);
     // Referenced kit (.dudukit) / pad preset (.dudupad): only after the Validator passes.
-    ExportResult referencedKit (const sd::Kit& kit, const std::string& exportRootId, const std::string& fileRel);
+    // keepLibraryLocations: the owner chose to keep the library's source locations ("library.layers.*.location") in
+    // this referenced kit; self-contained exports always strip them (design D2 4.4)
+    ExportResult referencedKit (const sd::Kit& kit, const std::string& exportRootId, const std::string& fileRel, bool keepLibraryLocations = false);
     ExportResult referencedPad (const sd::Pad& pad, bool includeRouting, const std::string& exportRootId, const std::string& fileRel);
     // Asset-independent formats: processing presets (.dudufx) and MIDI maps (.dudumap). No samples, nothing to validate.
     ExportResult fxPreset (const sd::FxPreset& p, const std::string& exportRootId, const std::string& fileRel);
@@ -106,4 +108,5 @@ private:
 // Streams a source file (opened without following links) into a SafeWriter producer.
 fs::Producer fileProducer (const std::string& path, std::shared_ptr<std::string> errorOut = nullptr);
 std::string absPathIn (const fs::RootRegistry& reg, const std::string& rootId, const std::string& rel);
+void stripLibraryLocations (sd::Kit& kit);   // removes library.layers.*.location (owner paths) from a kit copy
 } // namespace sld::kit

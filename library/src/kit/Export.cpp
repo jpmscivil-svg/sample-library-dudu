@@ -88,6 +88,18 @@ juce::String j (const std::string& s) { return juce::String::fromUTF8 (s.c_str()
 std::string u (const juce::String& s) { return s.toStdString(); }
 } // namespace
 
+// ================================================================================================= library namespace
+void stripLibraryLocations (sd::Kit& kit)
+{
+    // {"v":1,"layers":{key:{pcm,fileHash,location,role}},...}: a copy without every "location"
+    if (! kit.library.isObject()) return;
+    auto lib = kit.library.clone();
+    if (auto* layers = lib.getProperty ("layers", {}).getDynamicObject())
+        for (auto& kv : layers->getProperties())
+            if (auto* e = kv.value.getDynamicObject()) e->removeProperty ("location");
+    kit.library = lib;
+}
+
 // ================================================================================================= identity
 SampleIdentity identify (worker::WorkerPool& pool, const fs::RootRegistry& reg, const std::string& path, bool withPcm)
 {
@@ -294,6 +306,7 @@ void Exporter::collectedImpl (const sd::Kit& kit, const std::string& exportRootI
     const std::string stageRel = st.rel + "/kit";
     const std::string stageAbs = absPathIn (reg_, exportRootId, stageRel);
     sd::Kit out = kit;
+    stripLibraryLocations (out);                                             // L0c (D2 4.4): no owner paths leave in a self-contained kit
     std::map<std::string, std::string> byHash;                              // VERIFIED content hash -> rel inside the folder
     std::set<std::string> lowerNames;
     for (int p = 0; p < sd::kMaxPads; ++p)
@@ -425,6 +438,7 @@ bool planArchive (const sd::Kit& kit, const fs::RootRegistry& reg, ArchivePlan& 
 {
     const sd::MonolithLimits lim;
     plan.out = kit;
+    stripLibraryLocations (plan.out);
     std::map<std::string, std::string> byHash; std::set<std::string> lowerNames;
     for (int pi = 0; pi < sd::kMaxPads; ++pi)
     {
@@ -671,9 +685,11 @@ void Exporter::monolithImpl (const sd::Kit& kit, const std::string& exportRootId
     res.ok = true;
 }
 
-ExportResult Exporter::referencedKit (const sd::Kit& kit, const std::string& exportRootId, const std::string& fileRel)
+ExportResult Exporter::referencedKit (const sd::Kit& kitIn, const std::string& exportRootId, const std::string& fileRel, bool keepLibraryLocations)
 {
     ExportResult res;
+    sd::Kit kit = kitIn;
+    if (! keepLibraryLocations) stripLibraryLocations (kit);                 // kept only by the owner's choice
     const auto er = reg_.find (exportRootId);
     if (! er || er->kind != fs::RootKind::Export) { res.issues.push_back ({ "export", "not_an_export_root", exportRootId }); return res; }
     Validator v (reg_, pool_);
