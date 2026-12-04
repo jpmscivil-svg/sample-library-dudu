@@ -5,7 +5,10 @@
 #include "organise/Roles.h"
 #include "organise/Rule.h"
 #include "store/Stores.h"
+#include <atomic>
+#include <chrono>
 #include <filesystem>
+#include <thread>
 #include <fstream>
 #include <string>
 
@@ -212,5 +215,27 @@ TEST (L0cOrganise, RemovingASourceIsMetadataOnlyAndRestorable)
     CHECK (w.m.restoreSource (w.src).ok);
     for (auto& r : w.m.roots()) if (r.id == w.src) state = r.state;
     CHECK (state == "ok");
+    CHECK (w.m.close());
+}
+
+// B5-04/05: a removal stopped between batches (Cancel / a quit) leaves rows only of a root already marked removed; they
+// are hidden, and the next indexing run finishes the removal before it scans anything
+TEST (L0cOrganise, AnInterruptedRemovalIsFinishedByTheNextIndexingRun)
+{
+    World w ("l0c-org5");
+    CHECK (w.m.index().db().run ("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 5000)"
+                                 " INSERT INTO files (root_id, rel_path, generation, state) SELECT ?, 'syn/' || x || '.wav', 1, 'present' FROM c", { w.src }).ok);
+    CHECK (w.m.userData().db().run ("UPDATE roots SET removed_at = 1 WHERE id = ?", { w.src }).ok);   // what an interrupted removal leaves
+    CHECK (w.m.index().db().scalarInt ("SELECT count(*) FROM files WHERE root_id = ?", { w.src }).value_or (0) > 0);
+    CHECK (w.m.discoverCount ({}) == 0);                                      // hidden meanwhile
+    // a second source, indexed: the run first finishes the removal
+    std::error_code ec; fsys::create_directories (w.base / "Other", ec);
+    CHECK (w.m.addSource (s8 (w.base / "Other")).ok);
+    std::string other; for (auto& r : w.m.roots()) if (r.kind == "source" && r.id != w.src) other = r.id;
+    std::atomic<bool> done { false };
+    CHECK (w.m.startScan ({ other }, {}, [&] (const std::string&) { done.store (true); }));
+    for (int i = 0; i < 2000 && ! done.load(); ++i) std::this_thread::sleep_for (std::chrono::milliseconds (5));
+    CHECK (done.load());
+    CHECK (w.m.index().db().scalarInt ("SELECT count(*) FROM files WHERE root_id = ?", { w.src }).value_or (-1) == 0);
     CHECK (w.m.close());
 }

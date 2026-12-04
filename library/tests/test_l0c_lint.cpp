@@ -18,11 +18,12 @@ TEST (L0cLint, SourceFilesAreOpenedOnlyThroughTheReviewedPrimitives)
 {
     const auto lib = fsys::path (__FILE__).parent_path().parent_path();
     // file -> { allowed sites, what they touch }
-    // counts are CALLS (B3-12), with the pattern widened by reviews B3-12 and B4-03; every site below was reviewed.
+    // counts are CALLS in CODE (comments blanked, B5-03), with the pattern widened by reviews B3-12, B4-03 and B5-03;
+    // every file under app/ and src/ is scanned; every site below was reviewed.
     // "name only" entries are member functions / declarations / text that share a C function's name (no file call).
     const std::map<std::string, std::pair<int, const char*>> allowed {
-        { "app/AppModel.cpp",       { 24, "the DATA root only (existence/emptiness checks at open; backups/ listing, dates and reading); path helpers; the fsys alias; 'link (' in a message (name only)" } },
-        { "app/AppModel.h",         {  2, "AppModel::open declaration and a comment (name only)" } },
+        { "app/AppModel.cpp",       { 25, "the DATA root only (existence/emptiness checks at open; backups/ listing, dates and reading); path helpers; the fsys alias; 'link (' in a message (name only); <fstream> include" } },
+        { "app/AppModel.h",         {  1, "AppModel::open declaration (name only)" } },
         { "app/Diagnose.cpp",       { 31, "the DATA root and an owner-chosen restore TARGET (never a source); data-file headers; path helpers; the fsys alias; 'link (' in messages (name only)" } },
         { "app/Main.cpp",           {  9, "console handles (freopen_s of stdout/stderr for --diagnose/--selftest on Windows); TextEditor::setReadOnly and KitView::open (UI, name only)" } },
         { "src/fs/SafeWriter.h",    {  1, "SafeWriter's own API declaration (the reviewed primitive)" } },
@@ -35,25 +36,18 @@ TEST (L0cLint, SourceFilesAreOpenedOnlyThroughTheReviewedPrimitives)
         { "src/store/Stores.cpp",   {  2, "UserData/Index open (SQLite files in the DATA root)" } },
         { "src/store/Stores.h",     {  2, "UserData/Index open declarations (DATA root only)" } },
         { "src/worker/Ipc.cpp",     {  1, "WriteFile on the worker PIPE handle (Windows), not a file" } },
-        { "src/worker/WorkerHost.cpp", { 2, "/proc (Linux worker memory accounting)" } },
-        { "src/worker/WorkerHost.h",   { 1, "a comment ('kill + remove') - name only" } },
+        { "src/worker/WorkerHost.cpp", { 4, "/proc (Linux worker memory accounting); the worker process spawn (CreateProcessAsUserW / execv of the product exe)" } },
         { "src/worker/WorkerMain.cpp", { 8, "test-only write probe (scratch dir) and /dev/null; WriteFile on the reply PIPE (Windows); the request open() (name only); sources via openReadBeneath" } } };
     std::map<std::string, int> found;
     for (const char* dir : { "app", "src" })
         for (auto& e : fsys::recursive_directory_iterator (lib / dir))
         {
-            const auto ext = e.path().extension();
-            static const char* exts[] = { ".cpp", ".h", ".c", ".cc", ".cxx", ".hpp", ".hh", ".inl", ".mm" };   // B4-03: every C/C++ source kind
-            if (std::none_of (std::begin (exts), std::end (exts), [&] (const char* x) { return ext == x; })) continue;
+            if (! e.is_regular_file()) continue;                      // B5-03: EVERY file under app/ and src/, whatever its extension
             const auto rel = fsys::relative (e.path(), lib).generic_string();
             if (rel == "src/fs/SafeWriter.cpp" || rel == "src/util/Platform.cpp") continue;   // the reviewed primitives
-            std::ifstream in (e.path()); std::string line;
+            std::ifstream in (e.path()); std::string line; bool inBlock = false;
             while (std::getline (in, line))
-            {
-                auto s = line.find_first_not_of (" \t");
-                if (s != std::string::npos && line.compare (s, 2, "//") == 0) continue;
-                if (const int n = sldt::fileCallCount (line)) found[rel] += n;   // B3-12: calls, not lines
-            }
+                if (const int n = sldt::fileCallCount (sldt::stripComments (line, inBlock))) found[rel] += n;   // B3-12 calls; B5-03 code only
         }
     CHECK (! found.empty());                                                  // the scan itself works
     for (auto& [file, n] : found)

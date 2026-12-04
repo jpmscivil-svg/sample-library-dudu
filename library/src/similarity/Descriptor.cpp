@@ -37,6 +37,7 @@ void fft (std::vector<std::complex<double>>& a)
     }
 }
 constexpr double kZClip = 8.0;   // B4-05
+constexpr int kMinVarying = 3;   // B5-02: rows that must differ before a mostly constant dimension counts
 float fin (double x) { return std::isfinite (x) ? (float) std::clamp (x, -(double) kMaxAbsValue, (double) kMaxAbsValue) : 0.0f; }
 } // namespace
 
@@ -202,9 +203,18 @@ void Index::finalise()
         std::nth_element (dev.begin(), dm, dev.end());
         double scale = 1.4826 * *dm;
         if (! (scale > 1e-6))
-        {   // MAD 0: fall back to the standard deviation around the median
-            double var = 0; for (auto& x : vecs_) { const double e = (double) x[(size_t) d] - med; var += e * e; }
-            scale = std::sqrt (var / (double) n);
+        {   // B5-01/02: MAD 0 (more than half the rows share one value): the scale is the robust spread of the rows that
+            // DIFFER from it (1.4826 x their median deviation); with fewer than kMinVarying such rows the dimension is
+            // treated as constant (off) - one damaged row can neither switch a dimension off nor switch one on
+            std::vector<double> nz; nz.reserve (n);
+            for (std::size_t i = 0; i < n; ++i) if (dev[i] > 1e-9) nz.push_back (dev[i]);
+            scale = 0;
+            if ((int) nz.size() >= kMinVarying)
+            {
+                auto nm = nz.begin() + (std::ptrdiff_t) (nz.size() / 2);
+                std::nth_element (nz.begin(), nm, nz.end());
+                scale = 1.4826 * *nm;
+            }
         }
         mean_[(size_t) d] = med;
         inv_[(size_t) d] = scale > 1e-6 && std::isfinite (scale) ? 1.0 / scale : 0.0;   // a constant dimension carries no information

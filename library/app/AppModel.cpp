@@ -423,6 +423,7 @@ fs::Status AppModel::removeSource (const std::string& rootId)
     // (B4-02: joinScan waits for the slot even when no scan thread exists)
     { bool idle = false; if (! scanRunning_.compare_exchange_strong (idle, true)) return fs::Status::fail ("busy", "indexing is running"); }
     struct Release { AppModel* m; ~Release() { { std::lock_guard<std::mutex> g (m->lifeMu_); m->scanRunning_.store (false); } m->lifeCv_.notify_all(); } } release { this };
+    beginIndexing();                                            // the slot owner's Cancel / a quit stops it between batches
     return removeSourceImpl (rootId);
 }
 
@@ -431,6 +432,7 @@ bool AppModel::startRemoveSource (const std::string& rootId, std::function<void 
     if (closed_.load()) return false;
     { bool idle = false; if (! scanRunning_.compare_exchange_strong (idle, true)) return false; }
     if (scanThread_.joinable()) scanThread_.join();             // the previous scan / removal has released the slot
+    beginIndexing();
     scanThread_ = std::thread ([this, rootId, onDone = std::move (onDone)]
     {
         const auto st = removeSourceImpl (rootId);
@@ -441,17 +443,59 @@ bool AppModel::startRemoveSource (const std::string& rootId, std::function<void 
     return true;
 }
 
+fs::Status AppModel::deleteRootRows (const std::string& rootId, bool& interrupted)
+{
+    interrupted = false;
+    for (int guard = 0; guard < 100000; ++guard)
+    {
+        if (closed_.load() || cancelRequested_.load()) { interrupted = true; return {}; }
+        if (auto d = idx_.db().run ("DELETE FROM files WHERE id IN (SELECT id FROM files WHERE root_id = ? LIMIT 2000)", { rootId }); ! d.ok) return fs::Status::fail ("index", d.message);
+        if (! idx_.db().scalarInt ("SELECT 1 FROM files WHERE root_id = ? LIMIT 1", { rootId })) break;
+    }
+    return {};
+}
+
+std::string AppModel::removedRootsJson()
+{   // the ids of removed sources as a JSON array (one bound parameter for json_each)
+    mj::Value a = mj::Value::array();
+    std::vector<store::Row> rr;
+    if (! closed_.load() && ud_.db().query ("SELECT id FROM roots WHERE removed_at IS NOT NULL", {}, rr).ok)
+        for (auto& x : rr) if (std::holds_alternative<std::string> (x[0])) a.a.push_back (mj::Value::string (std::get<std::string> (x[0])));
+    return mj::write (a);
+}
+
+void AppModel::purgeRemovedLeftovers()
+{   // B5-05: a removal cut short (quit, Cancel, a crash) leaves rows of a root marked removed; they are finished here,
+    // on the indexing thread, before anything is scanned (cancellable like the scan itself)
+    std::vector<store::Row> rr;
+    if (! ud_.db().query ("SELECT id FROM roots WHERE removed_at IS NOT NULL AND kind = 'source'", {}, rr).ok) return;
+    bool any = false;
+    for (auto& x : rr)
+    {
+        const auto id = std::holds_alternative<std::string> (x[0]) ? std::get<std::string> (x[0]) : std::string();
+        if (id.empty() || ! idx_.db().scalarInt ("SELECT 1 FROM files WHERE root_id = ? LIMIT 1", { id })) continue;
+        bool interrupted = false; any = true;
+        if (! deleteRootRows (id, interrupted).ok || interrupted) break;
+    }
+    if (any) { (void) idx_.rebuildDuplicates(); std::lock_guard<std::mutex> g (simMu_); simDirty_ = true; }
+}
+
 fs::Status AppModel::removeSourceImpl (const std::string& rootId)
 {
     const auto r = reg_.find (rootId);
     if (! r || r->kind != fs::RootKind::Source) return fs::Status::fail ("not_a_source");
     if (applyStatus().running) return fs::Status::fail ("busy", "index changes are being applied - try again when they are done");   // B2-17
     if (auto u = ud_.db().run ("UPDATE roots SET removed_at = ? WHERE id = ? AND kind = 'source'", { (std::int64_t) std::time (nullptr), rootId }); ! u.ok) return fs::Status::fail ("user_data", u.message);
-    // B2-17: the index rows (a cache) go in bounded transactions (N20 bounded saves), then the root's quarantine entries
-    for (int guard = 0; guard < 100000; ++guard)
+    // B2-17: the index rows (a cache) go in bounded transactions (N20 bounded saves), then the root's quarantine entries.
+    // B5-04: a quit (close) or Cancel stops it between batches; the rest is hidden everywhere (the root is marked
+    // removed) and is finished at the start of the next indexing run (B5-05, purgeRemovedLeftovers)
+    { std::lock_guard<std::mutex> g (simMu_); simDirty_ = true; }   // the root's audio leave the similarity index at once
+    bool interrupted = false;
+    if (auto st = deleteRootRows (rootId, interrupted); ! st.ok) return st;
+    if (interrupted)
     {
-        if (auto d = idx_.db().run ("DELETE FROM files WHERE id IN (SELECT id FROM files WHERE root_id = ? LIMIT 2000)", { rootId }); ! d.ok) return fs::Status::fail ("index", d.message);
-        if (! idx_.db().scalarInt ("SELECT 1 FROM files WHERE root_id = ? LIMIT 1", { rootId })) break;
+        { std::lock_guard<std::mutex> g (simMu_); simDirty_ = true; }
+        fs::Status st; st.detail = "interrupted: the source is removed; the rest of its index rows are cleared at the next indexing"; return st;
     }
     if (auto q = idx_.db().run ("DELETE FROM quarantine WHERE location LIKE ? ESCAPE '\\'", { [&] { std::string e; for (char c : rootId) { if (c == '%' || c == '_' || c == '\\') e += '\\'; e += c; } return e + ":%"; }() }); ! q.ok)
         return fs::Status::fail ("index", q.message);
@@ -622,6 +666,7 @@ bool AppModel::startScan (const std::vector<std::string>& rootIds, std::function
     scanThread_ = std::thread ([this, rootIds, onProgress = std::move (onProgress), onDone = std::move (onDone)]
     {
         std::string summary;
+        purgeRemovedLeftovers();                                // B5-05: finishes a removal a quit cut short
         for (auto& id : rootIds)
         {
             if (closed_.load()) break;
@@ -665,16 +710,17 @@ AppModel::FactsUpgradeReport AppModel::upgradeFactsImpl (int maxItems, std::func
     // that fails every time never blocks the rest
     const std::string sel = "SELECT f.content_hash, f.root_id, f.rel_path, f.fs_volume, f.fs_id_hi, f.fs_id_lo, f.size, f.mtime_ns, f.ctime_ns"
                             " FROM container_facts c JOIN files f ON f.content_hash = c.content_hash AND f.state = 'present' AND f.weak_id = 0"
-                            " WHERE c.facts_version < ?";
+                            " WHERE c.facts_version < ? AND f.root_id NOT IN (SELECT value FROM json_each (?))";   // B5-05
+    const auto removed = removedRootsJson();
     std::vector<store::Row> rows;
     std::string cursor; { std::lock_guard<std::mutex> g (cursorMu_); cursor = factsCursor_; }
     const auto limit = (std::int64_t) std::max (0, maxItems);
-    if (auto q = discover_.query (sel + " AND c.content_hash > ? GROUP BY c.content_hash ORDER BY c.content_hash LIMIT ?", { want, cursor, limit }, rows); ! q.ok)
+    if (auto q = discover_.query (sel + " AND c.content_hash > ? GROUP BY c.content_hash ORDER BY c.content_hash LIMIT ?", { want, removed, cursor, limit }, rows); ! q.ok)
     { rep.error = "index: " + q.message; return rep; }
     if ((std::int64_t) rows.size() < limit && ! cursor.empty())
     {
         std::vector<store::Row> more;
-        if (auto q = discover_.query (sel + " AND c.content_hash <= ? GROUP BY c.content_hash ORDER BY c.content_hash LIMIT ?", { want, cursor, limit - (std::int64_t) rows.size() }, more); ! q.ok)
+        if (auto q = discover_.query (sel + " AND c.content_hash <= ? GROUP BY c.content_hash ORDER BY c.content_hash LIMIT ?", { want, removed, cursor, limit - (std::int64_t) rows.size() }, more); ! q.ok)
         { rep.error = "index: " + q.message; return rep; }
         for (auto& m : more) rows.push_back (std::move (m));
     }

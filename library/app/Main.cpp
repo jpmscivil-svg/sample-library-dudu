@@ -853,9 +853,9 @@ private:
     }
     void similarToSelected()
     {
-        ++simGen;                                                   // B4-07
         const auto* d = rowAt (table.getSelectedRow());
         if (! d) { status.setText ("select a sound first", juce::dontSendNotification); return; }
+        ++simGen;                                                   // B4-07 (B5-08: only when the view really changes)
         const auto ref = *d;
         simError.clear();
         showSimilar (model.similarTo (ref, simQuery(), &simError), "like " + juce::String::fromUTF8 (ref.rel.c_str()));

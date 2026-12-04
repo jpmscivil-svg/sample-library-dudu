@@ -276,6 +276,9 @@ private:
     std::thread scanThread_;
     std::mutex lifeMu_; std::condition_variable lifeCv_;
     fs::Status removeSourceImpl (const std::string& rootId);
+    fs::Status deleteRootRows (const std::string& rootId, bool& interrupted);
+    void purgeRemovedLeftovers();
+    std::string removedRootsJson();
     bool joinScan (int deadlineMs);
     std::vector<std::string> bootRoots_;          // complete root records seen by the bootstrap snapshot
 };

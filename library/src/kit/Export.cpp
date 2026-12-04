@@ -334,6 +334,7 @@ void Exporter::collectedImpl (const sd::Kit& kit, const std::string& exportRootI
         if (! pad.used) continue;
         for (size_t l = 0; l < pad.layers.size(); ++l)
         {
+            if (wait.cancel && wait.cancel->load()) { res.issues.push_back ({ "export", "cancelled", "" }); return; }   // B5-06: per sample
             auto& s = pad.layers[l].sample;
             const auto hash = u (s.fileHash);                               // verified equal to the file by the validator
             std::string rel;
@@ -371,6 +372,7 @@ void Exporter::collectedImpl (const sd::Kit& kit, const std::string& exportRootI
         verifyStaged (kit, back, juce::File (j (stageAbs)), stageAbs, pool_, reg_, res.issues, wait);
         if (! res.issues.empty()) return;
     }
+    if (wait.cancel && wait.cancel->load()) { res.issues.push_back ({ "export", "cancelled", "" }); return; }   // B5-06: nothing is published after a cancel
     fs::FileIdentity stagedId;
     if (auto s2 = w_.identityOf (exportRootId, stageRel, stagedId); ! s2.ok) { res.issues.push_back ({ "publish", s2.error, s2.detail }); if (s2.error == "publish_rollback_failed") res.retained.push_back ({ "publish", s2.error, s2.detail }); return; }
     if (auto s2 = w_.publishOwned (exportRootId, stageRel, folderRel, stagedId); ! s2.ok) { res.issues.push_back ({ "publish", s2.error, s2.detail }); if (s2.error == "publish_rollback_failed") res.retained.push_back ({ "publish", s2.error, s2.detail }); return; }
@@ -698,6 +700,7 @@ void Exporter::monolithImpl (const sd::Kit& kit, const std::string& exportRootId
     if (! ph.status.ok || ph.identity != wr.identity) { res.issues.push_back ({ "monolith", "staged_archive_replaced", ph.status.error }); return; }
     fs::closeReadHandle (ah); ah.status.ok = false;
     lock.reset();
+    if (wait.cancel && wait.cancel->load()) { res.issues.push_back ({ "export", "cancelled", "" }); return; }   // B5-06
     if (auto s2 = w_.publishOwned (exportRootId, stagedRel, fileRel, wr.identity); ! s2.ok) { res.issues.push_back ({ "publish", s2.error, s2.detail }); if (s2.error == "publish_rollback_failed") res.retained.push_back ({ "publish", s2.error, s2.detail }); return; }
     res.mainRel = fileRel; res.mainAbs = absPathIn (reg_, exportRootId, fileRel);
     res.copied = plan->copied; res.shared = plan->shared;

@@ -35,16 +35,18 @@ AppModel::DescribeReport AppModel::describeImpl (int maxItems, std::function<voi
     // time (offline drive, deleted file, refused audio) are passed over instead of heading every window
     const std::string sel = "SELECT f.pcm_id, f.root_id, f.rel_path, f.fs_volume, f.fs_id_hi, f.fs_id_lo, f.size, f.mtime_ns, f.ctime_ns FROM files f"
                             " WHERE f.state = 'present' AND f.pcm_id IS NOT NULL AND f.weak_id = 0"
-                            " AND NOT EXISTS (SELECT 1 FROM audio_descriptors d WHERE d.pcm_id = f.pcm_id AND d.descriptor_version = ?)";
+                            " AND NOT EXISTS (SELECT 1 FROM audio_descriptors d WHERE d.pcm_id = f.pcm_id AND d.descriptor_version = ?)"
+                            " AND f.root_id NOT IN (SELECT value FROM json_each (?))";   // B5-05: never a removed source
+    const auto removed = removedRootsJson();
     std::vector<store::Row> rows;
     std::string cursor; { std::lock_guard<std::mutex> g (cursorMu_); cursor = describeCursor_; }
     const auto limit = (std::int64_t) std::max (0, maxItems);
-    if (auto q = discover_.query (sel + " AND f.pcm_id > ? GROUP BY f.pcm_id ORDER BY f.pcm_id LIMIT ?", { ver, cursor, limit }, rows); ! q.ok)
+    if (auto q = discover_.query (sel + " AND f.pcm_id > ? GROUP BY f.pcm_id ORDER BY f.pcm_id LIMIT ?", { ver, removed, cursor, limit }, rows); ! q.ok)
     { rep.error = "index: " + q.message; return rep; }
     if ((std::int64_t) rows.size() < limit && ! cursor.empty())
     {
         std::vector<store::Row> more;
-        if (auto q = discover_.query (sel + " AND f.pcm_id <= ? GROUP BY f.pcm_id ORDER BY f.pcm_id LIMIT ?", { ver, cursor, limit - (std::int64_t) rows.size() }, more); ! q.ok)
+        if (auto q = discover_.query (sel + " AND f.pcm_id <= ? GROUP BY f.pcm_id ORDER BY f.pcm_id LIMIT ?", { ver, removed, cursor, limit - (std::int64_t) rows.size() }, more); ! q.ok)
         { rep.error = "index: " + q.message; return rep; }
         for (auto& m : more) rows.push_back (std::move (m));
     }
@@ -75,7 +77,8 @@ AppModel::DescribeReport AppModel::describeImpl (int maxItems, std::function<voi
         if (onProgress) onProgress (++done, (int) rows.size());
     }
     rep.remaining = (int) discover_.scalarInt ("SELECT count(DISTINCT pcm_id) FROM files f WHERE state = 'present' AND pcm_id IS NOT NULL AND weak_id = 0"
-                                               " AND NOT EXISTS (SELECT 1 FROM audio_descriptors d WHERE d.pcm_id = f.pcm_id AND d.descriptor_version = ?)", { ver }).value_or (0);
+                                               " AND NOT EXISTS (SELECT 1 FROM audio_descriptors d WHERE d.pcm_id = f.pcm_id AND d.descriptor_version = ?)"
+                                               " AND f.root_id NOT IN (SELECT value FROM json_each (?))", { ver, removed }).value_or (0);
     if (rep.described || ! unreadable.empty()) { std::lock_guard<std::mutex> g (simMu_); simDirty_ = true; }
     return rep;
 }
@@ -97,9 +100,9 @@ bool AppModel::ensureSimilarityIndex (std::string& error)
     // B4-04: one row per present FILE of each analysed audio (ordered), so an audio copied into folders of different
     // families belongs to each of them; your label, when set, is its only family
     if (auto q = discover_.query ("SELECT d.pcm_id, hex (d.vec), f.label_family, f.label_ver, f.rel_path FROM audio_descriptors d"
-                                  " JOIN files f ON f.pcm_id = d.pcm_id AND f.state = 'present'"
+                                  " JOIN files f ON f.pcm_id = d.pcm_id AND f.state = 'present' AND f.root_id NOT IN (SELECT value FROM json_each (?))"   // B5-05
                                   " WHERE d.descriptor_version = ? ORDER BY d.pcm_id, f.id",
-                                  { (std::int64_t) similarity::kDescriptorVersion }, rows); ! q.ok) { error = "index: " + q.message; return false; }
+                                  { removedRootsJson(), (std::int64_t) similarity::kDescriptorVersion }, rows); ! q.ok) { error = "index: " + q.message; return false; }
     simFamOf_.clear();
     auto famId = [this] (const std::string& fam) { return simFamilies_.emplace (fam, (int) simFamilies_.size()).first->second; };
     std::string lastPcm; bool lastAdded = false, lastOverridden = false;
