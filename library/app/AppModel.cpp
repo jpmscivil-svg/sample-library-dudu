@@ -6,6 +6,7 @@
 #include "scan/WorkerIdentifier.h"
 #include "worker/Dispatcher.h"
 #include <cctype>
+#include <cstdlib>
 #include <chrono>
 #include <ctime>
 #include <map>
@@ -421,9 +422,18 @@ fs::Status AppModel::removeSource (const std::string& rootId)
     if (scanRunning_.load()) return fs::Status::fail ("busy", "indexing is running");
     const auto r = reg_.find (rootId);
     if (! r || r->kind != fs::RootKind::Source) return fs::Status::fail ("not_a_source");
+    if (applyStatus().running) return fs::Status::fail ("busy", "index changes are being applied - try again when they are done");   // B2-17
     if (auto u = ud_.db().run ("UPDATE roots SET removed_at = ? WHERE id = ? AND kind = 'source'", { (std::int64_t) std::time (nullptr), rootId }); ! u.ok) return fs::Status::fail ("user_data", u.message);
-    if (auto d = idx_.db().run ("DELETE FROM files WHERE root_id = ?", { rootId }); ! d.ok) return fs::Status::fail ("index", d.message);
+    // B2-17: the index rows (a cache) go in bounded transactions (N20 bounded saves), then the root's quarantine entries
+    for (int guard = 0; guard < 100000; ++guard)
+    {
+        if (auto d = idx_.db().run ("DELETE FROM files WHERE id IN (SELECT id FROM files WHERE root_id = ? LIMIT 2000)", { rootId }); ! d.ok) return fs::Status::fail ("index", d.message);
+        if (! idx_.db().scalarInt ("SELECT 1 FROM files WHERE root_id = ? LIMIT 1", { rootId })) break;
+    }
+    if (auto q = idx_.db().run ("DELETE FROM quarantine WHERE location LIKE ? ESCAPE '\\'", { [&] { std::string e; for (char c : rootId) { if (c == '%' || c == '_' || c == '\\') e += '\\'; e += c; } return e + ":%"; }() }); ! q.ok)
+        return fs::Status::fail ("index", q.message);
     (void) idx_.rebuildDuplicates();
+    { std::lock_guard<std::mutex> g (simMu_); simDirty_ = true; }
     return {};
 }
 
@@ -483,7 +493,11 @@ std::string AppModel::autoBackup (bool force, std::string& error)
     if (auto v = validateBackupText (json); ! v.ok) { error = "export_invalid_not_written: " + v.message; return {}; }
     std::int64_t slot = 0;
     { std::vector<store::Row> rows; if (ud_.db().query ("SELECT value FROM settings WHERE key = 'auto_backup_slot'", {}, rows).ok && ! rows.empty())
-          if (auto* s = std::get_if<std::string> (&rows[0][0])) slot = std::atoll (s->c_str()) % kAutoBackupSlots; }
+          if (auto* s = std::get_if<std::string> (&rows[0][0]))
+          {   // B2-13: user data is restorable from an untrusted backup - only a plain number counts, reduced into 0..9
+              char* end = nullptr; const long long v = std::strtoll (s->c_str(), &end, 10);
+              if (end && *end == '\0' && ! s->empty()) slot = ((v % kAutoBackupSlots) + kAutoBackupSlots) % kAutoBackupSlots;
+          } }
     const std::string rel = "backups/auto-" + std::to_string (slot) + ".json";
     if (auto w = ud_.writeValidatedSlot (*writer_, "data", rel, json); ! w.ok) { error = w.message; return {}; }
     if (auto u = ud_.db().run ("INSERT INTO settings (key, value) VALUES ('auto_backup_slot', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
@@ -626,7 +640,7 @@ AppModel::FactsUpgradeReport AppModel::upgradeFactsImpl (int maxItems, std::func
     FactsUpgradeReport rep;
     const std::int64_t want = store::kFactsVersion;
     std::vector<store::Row> rows;
-    if (auto q = discover_.query ("SELECT f.content_hash, f.root_id, f.rel_path, f.fs_volume, f.fs_id_hi, f.fs_id_lo, f.size, f.mtime_ns"
+    if (auto q = discover_.query ("SELECT f.content_hash, f.root_id, f.rel_path, f.fs_volume, f.fs_id_hi, f.fs_id_lo, f.size, f.mtime_ns, f.ctime_ns"
                                   " FROM container_facts c JOIN files f ON f.content_hash = c.content_hash AND f.state = 'present' AND f.weak_id = 0"
                                   " WHERE c.facts_version < ? GROUP BY c.content_hash ORDER BY c.content_hash LIMIT ?", { want, (std::int64_t) std::max (0, maxItems) }, rows); ! q.ok)
     { rep.error = "index: " + q.message; return rep; }
@@ -649,7 +663,7 @@ AppModel::FactsUpgradeReport AppModel::upgradeFactsImpl (int maxItems, std::func
         auto facts = res.result;
         const auto fs = facts.get ("fs");
         const bool same = facts.get ("stable").b && fs.get ("volume").i == i64 (r[3]) && fs.get ("id_hi").i == i64 (r[4]) && fs.get ("id_lo").i == i64 (r[5])
-                          && fs.get ("size").i == i64 (r[6]) && fs.get ("mtime_ns").i == i64 (r[7]);
+                          && fs.get ("size").i == i64 (r[6]) && fs.get ("mtime_ns").i == i64 (r[7]) && fs.get ("ctime_ns").i == i64 (r[8]);   // B2-03: ChangeTime too
         if (! same) { ++rep.skippedChanged; continue; }                       // not the indexed file any more: the next scan
         for (auto it = facts.o.begin(); it != facts.o.end(); ) it = it->first == "fs" ? facts.o.erase (it) : it + 1;
         if (auto w = idx_.db().run ("UPDATE container_facts SET json = ?, facts_version = ? WHERE content_hash = ? AND facts_version < ?",

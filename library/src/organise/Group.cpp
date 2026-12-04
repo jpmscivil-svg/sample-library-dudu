@@ -117,19 +117,29 @@ KitPlan planKit (const std::vector<GroupItem>& itemsIn, const PlanOptions& opt)
         const bool pitched = notes.size() >= 2;
         const bool declaredVel = anyDyn || anyVelIdx;
         const bool inferVel = ! declaredVel && ! anyRR && ! pitched && g.size() > 1 && velocityFolder (dirOf (first.rel));
-        // ---- ambiguous: several items told apart only by plain numbers (or nothing at all)
-        if (g.size() > 1 && ! pitched && ! declaredVel && ! anyRR && ! inferVel)
+        // B2-10 / B2-11: a velocity order is only built from ONE consistent declaration - an item without a token next to
+        // declared ones, or dynamics words mixed with numbered layers, would have to be guessed
+        std::string why;
+        if (declaredVel && ! pitched)
         {
+            bool undeclared = false; for (auto& it : g) undeclared |= it.t.dynamicsRank < 0 && it.t.velIndex < 0;
+            if (undeclared) why = "some files declare a dynamic level and some do not";
+            else if (anyDyn && anyVelIdx) why = "dynamics words and numbered velocity layers are mixed";
+        }
+        // ---- ambiguous: several items told apart only by plain numbers (or nothing at all), or an inconsistent declaration
+        if (g.size() > 1 && ! pitched && ((! declaredVel && ! anyRR && ! inferVel) || ! why.empty()))
+        {
+            if (why.empty()) why = anyPlain ? "numbered variants - round robin, velocity or alternatives cannot be told apart" : "same name - round robin, velocity or alternatives cannot be told apart";
             for (auto& it : g)
             {
                 auto nm = itemName (it); if (const auto d = nm.find_last_of ('.'); d != std::string::npos && d > 0) nm.resize (d);
                 PlanPad p; p.name = nm; p.family = first.family; p.role = first.role; p.articulation = first.articulation;
                 PlanLayer l; l.item = it.idx; p.layers.push_back (l);
-                p.flags.push_back ("ambiguous: " + std::string (anyPlain ? "numbered variants" : "same name") + " - round robin, velocity or alternatives cannot be told apart; not stacked");
+                p.flags.push_back ("ambiguous: " + why + "; not stacked");
                 p.evidence.push_back ("file '" + itemName (it) + "'");
                 plan.pads.push_back (std::move (p));
             }
-            plan.report.push_back ({ "ambiguous", dirOf (first.rel), std::to_string (g.size()) + " items of '" + stemTitle + "' left as separate pads (choose how to stack them)" });
+            plan.report.push_back ({ "ambiguous", dirOf (first.rel), std::to_string (g.size()) + " items of '" + stemTitle + "' left as separate pads (" + why + "; choose how to stack them)" });
             continue;
         }
         // ---- the layers of one zone (all items of a non-pitched group, or the items of one root)
@@ -169,6 +179,45 @@ KitPlan planKit (const std::vector<GroupItem>& itemsIn, const PlanOptions& opt)
                     pad.layers.push_back (l);
                     for (auto& e : it->t.evidence) pad.evidence.push_back (fileOf (x.rel) + ": " + e);
                     if (inferVel && lvl.size() > 1) pad.evidence.push_back (fileOf (x.rel) + ": velocity order inferred from RMS " + std::to_string (x.rms));
+                }
+            }
+            // B2-12: when only some layers declare a range, the others are placed in the velocities nobody declared
+            {
+                std::vector<PlanLayer*> und; std::vector<bool> free (128, true); bool anyDecl = false;
+                for (auto& l : pad.layers) { if (l.velDeclared) { anyDecl = true; for (int v = l.velLo; v <= l.velHi; ++v) free[(size_t) v] = false; } else und.push_back (&l); }
+                if (anyDecl && ! und.empty())
+                {
+                    std::vector<int> freeVel; for (int v = 1; v <= 127; ++v) if (free[(size_t) v]) freeVel.push_back (v);
+                    std::vector<int> levelsU;                            // distinct undeclared levels, in order (layers of one level share it)
+                    std::map<int, int> levelOf; int prevLo = -1, idx = -1;
+                    for (auto* l : und) { if (l->velLo != prevLo) { ++idx; prevLo = l->velLo; } levelOf[(int) (l - pad.layers.data())] = idx; }
+                    const int n = idx + 1;
+                    if ((int) freeVel.size() >= n)
+                    {
+                        for (auto* l : und)
+                        {
+                            const int k = levelOf[(int) (l - pad.layers.data())];
+                            const auto a = (size_t) ((freeVel.size() * (size_t) k) / (size_t) n), b = (size_t) ((freeVel.size() * (size_t) (k + 1)) / (size_t) n) - 1;
+                            // a range is contiguous: the longest run of free velocities in this level's share
+                            std::size_t bestA = a, bestB = a, runA = a;
+                            for (std::size_t x = a; x <= b; ++x)
+                            {
+                                if (x > a && freeVel[x] != freeVel[x - 1] + 1) runA = x;
+                                if (freeVel[x] - freeVel[runA] > freeVel[bestB] - freeVel[bestA]) { bestA = runA; bestB = x; }
+                            }
+                            l->velLo = freeVel[bestA]; l->velHi = freeVel[bestB]; l->velInferred = false;
+                        }
+                        int covered = 0; std::vector<bool> on (128, false);
+                        for (auto& l : pad.layers) for (int v = l.velLo; v <= l.velHi; ++v) on[(size_t) v] = true;
+                        for (int v = 1; v <= 127; ++v) covered += on[(size_t) v];
+                        pad.flags.push_back ("velocity ranges partly declared: the other layers fill the velocities nobody declared"
+                                             + std::string (covered < 127 ? " (" + std::to_string (127 - covered) + " velocities play no layer)" : ""));
+                    }
+                    else
+                    {
+                        pad.flags.push_back ("ambiguous: declared velocity ranges leave no room for the other layers (they overlap)");
+                        plan.report.push_back ({ "velocity_overlap", pad.name, "declared ranges cover every velocity; undeclared layers overlap them" });
+                    }
                 }
             }
             pad.mode = anyRR ? PlanPad::RoundRobin : PlanPad::Velocity;

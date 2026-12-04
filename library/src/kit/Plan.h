@@ -9,6 +9,9 @@
 //    labelled fallback when a pad has no role.
 #pragma once
 #include "kit/Draft.h"
+#include "kit/Export.h"
+#include <atomic>
+#include <set>
 #include "organise/Group.h"
 #include "worker/WorkerHost.h"
 #include "sd/Presets.h"
@@ -22,6 +25,12 @@ struct MaterialiseReport { int pads = 0, layers = 0; std::vector<DraftIssue> iss
 // items[i].rel is relative to root `rootId`. Pads go to draft pads 0.. in plan order (pitched pads keep their key as note).
 MaterialiseReport materialise (Draft& d, const organise::KitPlan& plan, const std::vector<organise::GroupItem>& items, const std::string& rootId,
                                worker::WorkerPool& pool, const fs::RootRegistry& reg, int firstPad = 0);
+// the same in two steps (B2-16): the worker re-identification off the message thread, then the draft edits on it
+struct LayerIds { std::vector<std::vector<SampleIdentity>> perPad; bool cancelled = false; };
+LayerIds identifyPlan (const organise::KitPlan& plan, const std::vector<organise::GroupItem>& items, const std::string& rootId,
+                       worker::WorkerPool& pool, const fs::RootRegistry& reg, const std::atomic<bool>* cancel = nullptr);
+MaterialiseReport applyPlan (Draft& d, const organise::KitPlan& plan, const std::vector<organise::GroupItem>& items, const std::string& rootId,
+                             const fs::RootRegistry& reg, const LayerIds& ids, int firstPad = 0);
 
 struct Profile
 {

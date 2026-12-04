@@ -2,6 +2,7 @@
 // except resolveOffer (an explicit owner action through the reviewed reattach path).
 #include "AppModel.h"
 #include "scan/Follow.h"
+#include <chrono>
 
 namespace sld::app
 {
@@ -63,13 +64,53 @@ AppModel::HealthReport AppModel::health()
     h.factsToUpgrade = discover_.scalarInt ("SELECT count(*) FROM container_facts WHERE facts_version < ?", { (std::int64_t) store::kFactsVersion }).value_or (0);
     if (h.factsToUpgrade) h.advice.push_back (std::to_string (h.factsToUpgrade) + " file(s) have older measurements: they are upgraded after the next indexing.");
     // backups
-    for (auto& b : listBackups())
+    const auto list = listBackups();                              // newest first
+    for (auto& b : list)
     {
         ++h.backups;
         if (b.automatic) h.lastAutoBackup = std::max (h.lastAutoBackup, b.modified); else h.lastBackup = std::max (h.lastBackup, b.modified);
     }
     if (h.backups == 0) h.advice.push_back ("No backup of your user data yet: make one (Backup).");
+    else if (std::string d; ! verifyBackup (list.front().rel, d))    // B2-20: the newest backup is read back (data root only)
+    { h.newestBackupInvalid = true; h.advice.push_back ("Your newest backup (" + list.front().rel + ") does not verify (" + d + "): make a new one (Backup)."); }
     return h;
+}
+
+std::string AppModel::setting (const std::string& key, const std::string& fallback)
+{
+    if (closed_.load() || key.rfind ("ui.", 0) != 0) return fallback;
+    std::vector<store::Row> r;
+    if (! ud_.db().query ("SELECT value FROM settings WHERE key = ?", { key }, r).ok || r.empty()) return fallback;
+    const auto v = str (r[0][0]);
+    return v.size() <= 1024 ? v : fallback;                      // restored backups are untrusted
+}
+
+bool AppModel::setSetting (const std::string& key, const std::string& value, std::string& error)
+{
+    if (closed_.load()) { error = "closed"; return false; }
+    if (key.rfind ("ui.", 0) != 0 || key.size() > 64 || value.size() > 1024) { error = "bad setting"; return false; }
+    if (auto r = ud_.db().run ("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", { key, value }); ! r.ok)
+    { error = r.message; return false; }
+    return true;
+}
+
+std::string AppModel::writeErrorReport (const std::vector<std::string>& recent, std::string& error)
+{
+    if (closed_.load()) { error = "closed"; return {}; }
+    std::string t = "Sample Library Dudu - problem report\n";
+    t += "worker: " + workerStatus() + "\n";
+    const auto h = health();
+    t += "sources: " + std::to_string (h.roots.size()) + " roots; quarantine " + std::to_string (h.quarantineTotal) + "; offers " + std::to_string (h.offersTotal)
+         + "; invalid exports " + std::to_string (h.invalidTotal) + "; backups " + std::to_string (h.backups) + "\n";
+    t += "advice:\n"; for (auto& a : h.advice) t += "  - " + a + "\n";
+    t += "recent messages (newest last):\n";
+    const std::size_t from = recent.size() > 200 ? recent.size() - 200 : 0;
+    for (auto i = from; i < recent.size(); ++i) t += "  " + recent[i].substr (0, 1000) + "\n";
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds> (std::chrono::system_clock::now().time_since_epoch()).count();
+    const auto rel = "reports/report-" + std::to_string ((long long) now) + ".txt";
+    const auto wr = writer_->createNew ("data", rel, std::vector<std::uint8_t> (t.begin(), t.end()));
+    if (! wr.status.ok) { error = wr.status.error + " " + wr.status.detail; return {}; }
+    return dataDir_ + "/" + rel;
 }
 
 store::DbResult AppModel::resolveOffer (std::int64_t offerId, bool accept)

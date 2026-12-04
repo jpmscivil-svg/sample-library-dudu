@@ -76,13 +76,22 @@ std::string Draft::padJson (const sd::Pad& pad, int index)
     return arr && arr->size() == 1 ? compact (arr->getReference (0)) : std::string();
 }
 
+std::string Draft::rowJson (int pad) const
+{   // {"pad": <the core's pad JSON>, "lib": {"<layer>": {pcm, fileHash, location, role}}}
+    var pv; juce::JSON::parse (j (padJson (kit_.pads[(size_t) pad], pad)), pv);
+    std::map<std::string, LibEntry> mine;
+    for (auto& [k, e] : libOfPad (pad)) mine[k.substr (k.find ('.') + 1)] = e;
+    auto* o = new juce::DynamicObject();
+    o->setProperty ("pad", pv); o->setProperty ("lib", libToVar (mine, true));
+    return compact (var (o));
+}
+
 std::string Draft::kitJson() const
 {
     sd::Kit k = kit_; for (auto& p : k.pads) p.used = false;
     auto* lib = new juce::DynamicObject();
-    lib->setProperty ("v", 1);
+    lib->setProperty ("v", 2);                               // B2-05: per-layer entries live in their pad's row (v2)
     lib->setProperty ("beyondV1", beyondV1_);
-    lib->setProperty ("layers", libToVar (lib_, true));
     k.library = var (lib);
     auto v = sd::kitToVar (k, juce::File());
     if (auto* o = v.getDynamicObject()) o->removeProperty ("pads");
@@ -131,11 +140,18 @@ bool Draft::load (store::UserData& ud, std::int64_t id, std::vector<DraftIssue>&
     std::vector<store::Row> pads;
     if (! ud.db().query ("SELECT pad, json FROM kit_draft_pads WHERE draft_id = ? ORDER BY pad", { id }, pads).ok) { error = "draft_pads"; return false; }
     juce::Array<var> arr;
+    std::map<std::string, LibEntry> rowLib;                     // B2-05: v2 rows carry their layers' entries
     for (auto& p : pads)
     {
         var pv;
         if (const auto r = juce::JSON::parse (j (str (p[1])), pv); r.failed() || ! pv.isObject())
         { issues.push_back ({ "pad " + std::to_string (num (p[0]) + 1), "pad_unreadable", "" }); continue; }
+        if (pv.hasProperty ("pad"))
+        {
+            for (auto& [l, e] : libFromVar (pv.getProperty ("lib", {}))) rowLib[std::to_string (num (p[0])) + "." + l] = e;
+            pv = pv.getProperty ("pad", {});
+            if (! pv.isObject()) { issues.push_back ({ "pad " + std::to_string (num (p[0]) + 1), "pad_unreadable", "" }); continue; }
+        }
         if ((int) pv.getProperty ("index", -1) != (int) num (p[0])) { issues.push_back ({ "pad " + std::to_string (num (p[0]) + 1), "pad_index_mismatch", "" }); continue; }
         arr.add (pv);
     }
@@ -149,7 +165,9 @@ bool Draft::load (store::UserData& ud, std::int64_t id, std::vector<DraftIssue>&
     kit_.library = var();
     beyondV1_ = (bool) lib.getProperty ("beyondV1", false);
     lib_.clear();
-    for (auto& [k, e] : libFromVar (lib.getProperty ("layers", {})))
+    auto entries = libFromVar (lib.getProperty ("layers", {}));   // v1 drafts kept them at kit level
+    for (auto& kv : rowLib) entries[kv.first] = kv.second;
+    for (auto& [k, e] : entries)
     {
         int p = 0, l = 0;
         const bool shape = splitKey (k, p, l);
@@ -205,14 +223,21 @@ std::string Draft::begin (int pad, Op& op) const
 
 std::string Draft::commitEdit (int pad, Op&& op)
 {
-    const auto& p = kit_.pads[(size_t) pad];
-    if (p.used && padJson (p, pad).size() > kMaxPadJson)
+    std::string why;
+    if (kit_.pads[(size_t) pad].used)
+    {   // B2-04: the pad is normalised through the core's own reader, so memory, the persisted row and every undo agree
+        sd::Pad norm; std::string e;
+        if (! padFromJson (padJson (kit_.pads[(size_t) pad], pad), pad, norm, e)) why = "pad_invalid: " + e;
+        else kit_.pads[(size_t) pad] = norm;
+        if (why.empty() && rowJson (pad).size() > kMaxPadJson) why = "pad_too_large: a pad is limited to " + std::to_string (kMaxPadJson / 1024) + " KiB";
+    }
+    if (! why.empty())
     {   // refuse: restore the pad exactly as it was
         std::string e;
         if (op.before.empty()) kit_.pads[(size_t) pad] = sd::Pad(); else (void) padFromJson (op.before, pad, kit_.pads[(size_t) pad], e);
         for (auto& k : libOfPad (pad)) lib_.erase (k.first);
         for (auto& k : op.libBefore) lib_.insert (k);
-        return "pad_too_large: a pad is limited to " + std::to_string (kMaxPadJson / 1024) + " KiB";
+        return why;
     }
     // the inverse patch, as it is persisted
     auto* o = new juce::DynamicObject();
@@ -335,8 +360,8 @@ std::string Draft::setPadNumber (int pad, const std::string& field, double v)
     if (pad < 0 || pad >= sd::kMaxPads || ! kit_.pads[(size_t) pad].used) return "empty pad";
     if (! std::isfinite (v)) return "not a number";
     struct R { double lo, hi; };
-    static const std::map<std::string, R> ranges { { "levelDb", { -96, 24 } }, { "pan", { -1, 1 } }, { "tuneSemis", { -48, 48 } },
-        { "chokeGroup", { 0, 16 } }, { "output", { 0, sd::kNumAux } }, { "polyLimit", { 1, 64 } }, { "note", { 0, 127 } } };
+    static const std::map<std::string, R> ranges { { "levelDb", { -96, 12 } }, { "pan", { -1, 1 } }, { "tuneSemis", { -48, 48 } },
+        { "chokeGroup", { 0, 16 } }, { "output", { 0, sd::kNumAux } }, { "polyLimit", { 1, 16 } }, { "note", { 0, 127 } } };
     const auto it = ranges.find (field);
     if (it == ranges.end()) return "unknown field";
     if (v < it->second.lo || v > it->second.hi) return field + " must be " + std::to_string ((int) it->second.lo) + ".." + std::to_string ((int) it->second.hi);
@@ -358,10 +383,15 @@ std::string Draft::setName (const std::string& name)
 bool Draft::undo (std::string* why)
 {
     if (ops_.empty()) { if (why) *why = "nothing to undo"; return false; }
-    Op op = std::move (ops_.back()); ops_.pop_back(); opBytes_ -= op.bytes;
     std::string e;
     sd::Pad restored;
-    if (! op.before.empty() && ! padFromJson (op.before, op.pad, restored, e)) { if (why) *why = e; ops_.clear(); opBytes_ = 0; return false; }
+    {
+        const auto& top = ops_.back();
+        if (! top.before.empty() && ! padFromJson (top.before, top.pad, restored, e)) { if (why) *why = e; ops_.clear(); opBytes_ = 0; return false; }
+        // B2-06: undo obeys the same limits as an edit (e.g. 'beyond v1' was switched off since)
+        if (! top.before.empty()) if (auto w = limits (top.pad, restored.layers.size()); ! w.empty()) { if (why) *why = "cannot undo: " + w; return false; }
+    }
+    Op op = std::move (ops_.back()); ops_.pop_back(); opBytes_ -= op.bytes;
     kit_.pads[(size_t) op.pad] = op.before.empty() ? sd::Pad() : restored;
     for (auto& k : libOfPad (op.pad)) lib_.erase (k.first);
     for (auto& k : op.libBefore) lib_.insert (k);
@@ -385,7 +415,7 @@ bool Draft::flush (store::UserData& ud, std::int64_t now, bool force, std::strin
     for (int p : dirtyPads_)
     {
         const auto& P = kit_.pads[(size_t) p];
-        auto r = P.used ? ud.db().run ("INSERT INTO kit_draft_pads (draft_id, pad, json) VALUES (?, ?, ?) ON CONFLICT (draft_id, pad) DO UPDATE SET json = excluded.json", { id_, (std::int64_t) p, padJson (P, p) })
+        auto r = P.used ? ud.db().run ("INSERT INTO kit_draft_pads (draft_id, pad, json) VALUES (?, ?, ?) ON CONFLICT (draft_id, pad) DO UPDATE SET json = excluded.json", { id_, (std::int64_t) p, rowJson (p) })
                         : ud.db().run ("DELETE FROM kit_draft_pads WHERE draft_id = ? AND pad = ?", { id_, (std::int64_t) p });
         if (! r.ok) { error = r.message; return false; }
     }

@@ -94,6 +94,7 @@ public:
     // serialisation helpers (public for tests)
     static std::string padJson (const sd::Pad& pad, int index);
     std::string kitJson() const;
+    std::string rowJson (int pad) const;                     // the persisted kit_draft_pads row (pad + its layers' entries)
 
 private:
     struct Op { int pad = -1; std::string before; std::map<std::string, LibEntry> libBefore; bool barrier = false; std::size_t bytes = 0; std::int64_t seq = 0; bool persisted = false; };

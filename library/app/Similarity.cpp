@@ -25,7 +25,7 @@ AppModel::DescribeReport AppModel::describeImpl (int maxItems, std::function<voi
     DescribeReport rep;
     const std::int64_t ver = similarity::kDescriptorVersion;
     std::vector<store::Row> rows;
-    if (auto q = discover_.query ("SELECT f.pcm_id, f.root_id, f.rel_path, f.fs_volume, f.fs_id_hi, f.fs_id_lo, f.size, f.mtime_ns FROM files f"
+    if (auto q = discover_.query ("SELECT f.pcm_id, f.root_id, f.rel_path, f.fs_volume, f.fs_id_hi, f.fs_id_lo, f.size, f.mtime_ns, f.ctime_ns FROM files f"
                                   " WHERE f.state = 'present' AND f.pcm_id IS NOT NULL AND f.weak_id = 0"
                                   " AND NOT EXISTS (SELECT 1 FROM audio_descriptors d WHERE d.pcm_id = f.pcm_id AND d.descriptor_version = ?)"
                                   " GROUP BY f.pcm_id ORDER BY f.pcm_id LIMIT ?", { ver, (std::int64_t) std::max (0, maxItems) }, rows); ! q.ok)
@@ -45,7 +45,7 @@ AppModel::DescribeReport AppModel::describeImpl (int maxItems, std::function<voi
         if (res.kind != worker::CallResult::Ok) { ++rep.failed; continue; }
         const auto& fs = res.result.get ("fs");
         const bool same = res.result.get ("stable").b && fs.get ("volume").i == i64 (r[3]) && fs.get ("id_hi").i == i64 (r[4]) && fs.get ("id_lo").i == i64 (r[5])
-                          && fs.get ("size").i == i64 (r[6]) && fs.get ("mtime_ns").i == i64 (r[7]);
+                          && fs.get ("size").i == i64 (r[6]) && fs.get ("mtime_ns").i == i64 (r[7]) && fs.get ("ctime_ns").i == i64 (r[8]);
         if (! same) { ++rep.skippedChanged; continue; }
         similarity::Vec v;
         if (! similarity::decode (res.result.get ("descriptor").s, v)) { ++rep.failed; continue; }   // a worker reply is untrusted too

@@ -366,7 +366,7 @@ bool Worker::post (mj::Value request, std::int64_t& id)
     return true;
 }
 
-CallResult Worker::call (mj::Value request, int totalTimeoutMs)
+CallResult Worker::call (mj::Value request, int totalTimeoutMs, const std::atomic<bool>* cancel)
 {
     std::int64_t id = 0;
     if (! post (std::move (request), id))
@@ -376,13 +376,13 @@ CallResult Worker::call (mj::Value request, int totalTimeoutMs)
         r.detail = busy_ ? "busy" : sendTimedOut_ ? "send_timeout" : "send_failed";
         return r;
     }
-    return wait (id, totalTimeoutMs);
+    return wait (id, totalTimeoutMs, false, cancel);
 }
 
 // N09 SLD-G1a-006: deadlines (stall, total, memory) are checked on EVERY iteration before any frame is handled, at
 // most a bounded batch of frames is handled per iteration, stale/unknown frames never count as progress, progress
 // counts only when it increases, the host-side queue is bounded in bytes, and the frame schema is strict.
-CallResult Worker::wait (std::int64_t id, int totalTimeoutMs, bool returnOnFirstNonProgress)
+CallResult Worker::wait (std::int64_t id, int totalTimeoutMs, bool returnOnFirstNonProgress, const std::atomic<bool>* cancel)
 {
     struct Idle { std::atomic<bool>& b; ~Idle() { b = false; } } idle { busy_ };
     CallResult res;
@@ -403,6 +403,7 @@ CallResult Worker::wait (std::int64_t id, int totalTimeoutMs, bool returnOnFirst
         if (rss > lim_.memoryBytes) return fatal (CallResult::Limit, "rss_over_limit:" + std::to_string (rss));
         if (lim_.stallMs > 0 && now - lastProgress > lim_.stallMs) return fatal (CallResult::Stalled, "no_progress_ms:" + std::to_string (now - lastProgress));
         if (totalTimeoutMs > 0 && now - start > totalTimeoutMs) return fatal (CallResult::Timeout, "total_ms:" + std::to_string (now - start));
+        if (cancel && cancel->load()) return fatal (CallResult::Timeout, "cancelled");   // the only way to stop a running job
 
         std::deque<std::string> batch; bool done = false, overflow = false; ReadStatus rst = ReadStatus::Ok;
         {

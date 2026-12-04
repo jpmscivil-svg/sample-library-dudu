@@ -151,6 +151,7 @@ mj::Value metaJson (const SourceFile::Meta& m)
     v.set ("volume", mj::Value::integer ((std::int64_t) m.volume)); v.set ("id_hi", mj::Value::integer ((std::int64_t) m.idHi));
     v.set ("id_lo", mj::Value::integer ((std::int64_t) m.idLo)); v.set ("size", mj::Value::integer ((std::int64_t) m.size));
     v.set ("mtime", mj::Value::integer (m.mtime));
+    v.set ("ctime", mj::Value::integer (m.ctime));                  // L0c B2-02: ChangeTime (same units as mtime) binds chunks
     v.set ("links", mj::Value::integer ((std::int64_t) m.links));   // L0b W4: names of the same file (hard links)
     return v;
 }
@@ -495,6 +496,7 @@ void riffChunks (const SourceFile& f, std::uint64_t from, std::uint64_t end, std
             ds64Data = (std::uint64_t) le32 (d.data() + 8) | (std::uint64_t) le32 (d.data() + 12) << 32;
         if (id == "smpl" && readChunk (f, off + 8, std::min<std::uint64_t> (size, 36 + 24 * 64), fileSize, d)) parseSmpl (d, out);
         if (id == "inst" && readChunk (f, off + 8, std::min<std::uint64_t> (size, 7), fileSize, d)) parseInstWav (d, out);
+        if (size > end - off - 8) break;                              // B2-22: a chunk past the end ends the walk (no wrap)
         off += 8 + size + (size & 1);
     }
 }
@@ -770,8 +772,10 @@ void opDescriptor (std::int64_t id, const mj::Value& req)
     mj::Value fs = metaJson (before);
 #ifdef _WIN32
     fs.set ("mtime_ns", mj::Value::integer (plat::fileTimeToUnixNs ((std::int64_t) before.mtime)));
+    fs.set ("ctime_ns", mj::Value::integer (plat::fileTimeToUnixNs ((std::int64_t) before.ctime)));
 #else
     fs.set ("mtime_ns", mj::Value::integer (before.mtime));
+    fs.set ("ctime_ns", mj::Value::integer (before.ctime));
 #endif
     r.set ("fs", fs);
     sendResult (id, r);

@@ -165,7 +165,11 @@ TEST (L0cPreview, ThePreviewIsCarvedFromTheAuditionBudgetWithExactAccountingAndD
     CHECK (notLoaded > 0); CHECK (L3.bytes <= small); CHECK (L3.loaded + L3.notLoaded >= 4);
     for (auto& row : L3.samples) for (auto& s : row) if (s) CHECK (s->frames > 0 && (std::int64_t) s->chan[0].size() == s->frames + 2 * sd::SampleData::kPad);
     kp.unload();
-    CHECK (cache.budget() == kit::kAuditionTotalBytes);
+    // the previous kit's samples count until the engine has let go of them (review B2-01): tick() releases them
+    CHECK (cache.budget() + kp.retiredBytes() == kit::kAuditionTotalBytes);
+    kp.tick();
+    sldt::note ("retired_after_tick", std::to_string (kp.retiredBytes()));
+    CHECK (cache.budget() + kp.retiredBytes() == kit::kAuditionTotalBytes);
 }
 
 TEST (L0cPreview, AllSeventeenOutputsAreSummedToTheDevicePairAndMatchTheCoreRender)

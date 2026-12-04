@@ -16,9 +16,11 @@
 #include "kit/Draft.h"
 #include "audition/Audition.h"
 #include "worker/WorkerHost.h"
+#include "util/MiniJson.h"
 #include "sd/Engine.h"
 #include <atomic>
 #include <map>
+#include <mutex>
 #include <memory>
 #include <string>
 #include <vector>
@@ -44,7 +46,10 @@ struct PreviewLoad
 
 // Decodes one sample through a worker (fingerprint + kit_decode). why: "" or a reason.
 SamplePtr decodeInWorker (worker::WorkerPool& pool, const fs::RootRegistry& reg, const std::string& absPath,
-                          const std::string& expectHash, const std::string& expectPcm, std::size_t bytesLeft, std::string& why);
+                          const std::string& expectHash, const std::string& expectPcm, std::size_t bytesLeft, std::string& why,
+                          const std::atomic<bool>* cancel = nullptr);   // cancel: checked while waiting, per call and per chunk
+// the host's binding of every kit_decode chunk to the fingerprinted file: FsInstanceId, size, LastWrite AND ChangeTime
+bool sameChunkFile (const mj::Value& chunkFs, const mj::Value& fingerprintFs);
 
 // Loads every layer of `kit`. `keep` = the samples of the kit currently playing (reused by PcmId - the delta only is
 // decoded; they count towards the budget until the swap). budget = the preview's share.
@@ -63,12 +68,18 @@ public:
     // device lifecycle (message thread): prepare only while stopped
     void setDeviceRunning (bool running) { running_.store (running); }
     bool prepare (double rate, int maxBlock, std::string& error);
-    // publishes the loaded kit (message thread): snapshot, parameters, audition cache budget = total - pinned
+    // B2-01: a load first shrinks the audition cache to what the load cannot use (beginLoad, message thread); publish()
+    // or endLoad() (cancel / failure) gives it back. load() = beginLoad + loadPreview with the current kit kept.
+    void beginLoad();
+    void endLoad();
+    PreviewLoad load (worker::WorkerPool& pool, const fs::RootRegistry& reg, const sd::Kit& kit, const std::atomic<bool>* cancel = nullptr);
+    // publishes the loaded kit (message thread): snapshot, parameters, audition cache budget = total - pinned - retired
     bool publish (const sd::Kit& kit, PreviewLoad&& load, std::string& error);
+    std::size_t retiredBytes() const;                         // the previous kit's samples the engine may still hold
     void unload();
     const std::map<std::string, SamplePtr>& current() const { return current_; }
     std::size_t pinnedBytes() const { return pinned_; }
-    // UI: lock-free; dropped (counted) when the FIFO is full
+    // any non-audio thread (UI, MIDI input): producers are serialised; dropped (counted) when the FIFO is full
     void noteOn (int note, int velocity) noexcept;
     void noteOff (int note) noexcept { noteOn (note, 0); }
     // audio thread: ADDS the preview (all 17 outputs summed) to out[0..1]; never allocates/locks/waits
@@ -82,7 +93,8 @@ private:
     audition::Cache& cache_;
     std::unique_ptr<sd::Engine> engine_;
     std::unique_ptr<sd::OwnedParams> params_;
-    std::map<std::string, SamplePtr> current_;
+    void applyCacheBudget();
+    std::map<std::string, SamplePtr> current_, retired_;
     std::size_t pinned_ = 0;
     std::atomic<bool> running_ { false }, prepared_ { false }, haveKit_ { false };
     double rate_ = 48000; int maxBlock_ = 0;
@@ -93,6 +105,7 @@ private:
     static constexpr int kFifo = 1024, kMaxEventsPerBlock = 32;   // UI notes: a bounded amount of engine work per block
     std::array<std::uint32_t, kFifo> fifo_ {};
     std::atomic<std::uint32_t> w_ { 0 }, r_ { 0 };
+    std::mutex producerMu_;                                   // producers only (non-real-time threads)
     juce::MidiBuffer midi_;
     std::atomic<std::uint64_t> dropped_ { 0 }, deferred_ { 0 }, blocks_ { 0 };
     double clockMs_ = 0;

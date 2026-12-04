@@ -17,28 +17,45 @@ std::string normRole (std::string s)
 } // namespace
 
 // ================================================================================================= materialise
-MaterialiseReport materialise (Draft& d, const organise::KitPlan& plan, const std::vector<organise::GroupItem>& items, const std::string& rootId,
-                               worker::WorkerPool& pool, const fs::RootRegistry& reg, int firstPad)
+LayerIds identifyPlan (const organise::KitPlan& plan, const std::vector<organise::GroupItem>& items, const std::string& rootId,
+                       worker::WorkerPool& pool, const fs::RootRegistry& reg, const std::atomic<bool>* cancel)
+{
+    LayerIds ids;
+    for (const auto& pp : plan.pads)
+    {
+        std::vector<SampleIdentity> row;
+        for (const auto& pl : pp.layers)
+        {
+            if (cancel && cancel->load()) { ids.cancelled = true; return ids; }
+            row.push_back (identify (pool, reg, absPathIn (reg, rootId, items[(size_t) pl.item].rel), true));   // C2: re-identified now
+        }
+        ids.perPad.push_back (std::move (row));
+    }
+    return ids;
+}
+
+MaterialiseReport applyPlan (Draft& d, const organise::KitPlan& plan, const std::vector<organise::GroupItem>& items, const std::string& rootId,
+                             const fs::RootRegistry& reg, const LayerIds& ids, int firstPad)
 {
     MaterialiseReport rep;
     int padIndex = firstPad;
-    for (const auto& pp : plan.pads)
+    for (std::size_t pi = 0; pi < plan.pads.size() && pi < ids.perPad.size(); ++pi)
     {
+        const auto& pp = plan.pads[pi];
         if (padIndex >= sd::kMaxPads) { rep.issues.push_back ({ pp.name, "not_placed", "no free pad" }); continue; }
         sd::Pad pad; pad.used = true; pad.name = j (pp.name);
         pad.layerMode = pp.mode == organise::PlanPad::RoundRobin ? sd::LayerMode::RoundRobin : sd::LayerMode::Velocity;
         if (pp.note >= 0) pad.notes = { { pp.note, 0 } };
         else if (36 + padIndex <= 127) pad.notes = { { 36 + padIndex, 0 } };
         std::map<int, LibEntry> lib;
-        for (const auto& pl : pp.layers)
+        for (std::size_t li = 0; li < pp.layers.size() && li < ids.perPad[pi].size(); ++li)
         {
+            const auto& pl = pp.layers[li]; const auto& id = ids.perPad[pi][li];
             const auto& it = items[(size_t) pl.item];
-            const auto abs = absPathIn (reg, rootId, it.rel);
-            const auto id = identify (pool, reg, abs, true);                  // C2: the worker re-identifies at assignment
             if (! id.ok) { rep.issues.push_back ({ it.rel, "not_placed", id.error }); continue; }
             if (id.pcmId != it.pcmId || id.contentHash != it.contentHash) { rep.issues.push_back ({ it.rel, "changed", "not the audio the plan was made from - re-scan" }); continue; }
             sd::Layer l;
-            l.sample.absPath = j (abs); l.sample.fileHash = j (id.contentHash); l.sample.pcmDigest = j (id.pcmId);
+            l.sample.absPath = j (absPathIn (reg, rootId, it.rel)); l.sample.fileHash = j (id.contentHash); l.sample.pcmDigest = j (id.pcmId);
             l.sample.frames = it.frames; l.sample.rate = it.rate; l.sample.channels = it.channels;
             l.velLo = pl.velLo; l.velHi = pl.velHi; l.tuneSemis = pl.tuneSemis;
             lib[(int) pad.layers.size()] = { id.pcmId, id.contentHash, rootId + ":" + it.rel, pp.role };
@@ -49,6 +66,12 @@ MaterialiseReport materialise (Draft& d, const organise::KitPlan& plan, const st
         ++rep.pads; rep.layers += (int) pad.layers.size(); ++padIndex;
     }
     return rep;
+}
+
+MaterialiseReport materialise (Draft& d, const organise::KitPlan& plan, const std::vector<organise::GroupItem>& items, const std::string& rootId,
+                               worker::WorkerPool& pool, const fs::RootRegistry& reg, int firstPad)
+{
+    return applyPlan (d, plan, items, rootId, reg, identifyPlan (plan, items, rootId, pool, reg), firstPad);
 }
 
 // ================================================================================================= profiles
@@ -83,7 +106,7 @@ sd::Kit applyProfile (const sd::Kit& kit, const Profile& p, const std::map<int, 
                       ProfileReport& report, std::string& dudumapJson)
 {
     sd::Kit k = kit;
-    sd::MidiMap m; m.name = j (p.name);
+    sd::MidiMap m, apply; m.name = j (p.name); apply.name = m.name;
     std::map<std::string, int> taken;
     for (int pad = 0; pad < sd::kMaxPads; ++pad)
     {
@@ -104,10 +127,27 @@ sd::Kit applyProfile (const sd::Kit& kit, const Profile& p, const std::map<int, 
         if (auto t = taken.find (role); t != taken.end())
         { report.conflicts.push_back ({ where, "conflict", "'" + role + "' is already bound to pad " + std::to_string (t->second + 1) + ": unchanged (choose one)" }); continue; }
         taken[role] = pad;
-        m.has[(size_t) pad] = true; m.notes[(size_t) pad] = b->second;
-        if (b->second.empty()) report.unassigned.push_back ({ where, "unassigned", "'" + role + "' has no note in " + p.name });
+        m.has[(size_t) pad] = true; m.notes[(size_t) pad] = b->second;   // the .dudumap says exactly what the map says
+        if (b->second.empty())
+        {   // B2-08: a role without a note leaves the KIT's pad as it is (never silenced); the map file still records it
+            report.unassigned.push_back ({ where, "unassigned", "'" + role + "' has no note in " + p.name + ": the pad keeps its note" });
+            continue;
+        }
+        apply.has[(size_t) pad] = true; apply.notes[(size_t) pad] = b->second;
     }
-    sd::applyMidiMap (k, m);                                             // the core's own application: notes only
+    sd::applyMidiMap (k, apply);                                         // the core's own application: notes only
+    // B2-07: a re-noted pad that now shares a note (and channel) with any other pad is a conflict for the owner
+    std::map<std::pair<int, int>, std::vector<int>> byNote;
+    for (int pad = 0; pad < sd::kMaxPads; ++pad)
+        if (k.pads[(size_t) pad].used) for (auto& n : k.pads[(size_t) pad].notes) byNote[{ n.note, n.channel }].push_back (pad);
+    for (auto& [nc, pads] : byNote)
+    {
+        if (pads.size() < 2) continue;
+        bool touched = false; for (int pad : pads) touched |= apply.has[(size_t) pad];
+        if (! touched) continue;                                          // an existing shared note the profile did not cause
+        std::string list; for (int pad : pads) list += (list.empty() ? "" : ", ") + std::to_string (pad + 1);
+        report.conflicts.push_back ({ "note " + std::to_string (nc.first), "note_conflict", "pads " + list + " now play on the same note (choose)" });
+    }
     dudumapJson = u (sd::midiMapToJson (m));
     return k;
 }

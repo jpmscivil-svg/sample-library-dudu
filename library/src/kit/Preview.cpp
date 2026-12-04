@@ -10,11 +10,6 @@ namespace sld::kit
 namespace
 {
 std::size_t expectedBytes (std::int64_t frames, int channels) { return (std::size_t) (frames + 2 * sd::SampleData::kPad) * (std::size_t) channels * sizeof (float); }
-bool sameFile (const mj::Value& a, const mj::Value& b)
-{
-    for (const char* k : { "volume", "id_hi", "id_lo", "size", "mtime" }) if (a.get (k).type != mj::Type::Int || a.get (k).i != b.get (k).i) return false;
-    return true;
-}
 void paramsFromKit (const sd::Kit& k, sd::OwnedParams& p)   // as the pinned plugin's Processor::kitToParams
 {
     p.masterDb.store ((float) k.masterDb);
@@ -29,17 +24,30 @@ void paramsFromKit (const sd::Kit& k, sd::OwnedParams& p)   // as the pinned plu
 } // namespace
 
 // ================================================================================================= decoding
+bool sameChunkFile (const mj::Value& a, const mj::Value& b)
+{   // B2-02: ChangeTime too - an in-place rewrite that keeps size and LastWrite still moves it
+    for (const char* k : { "volume", "id_hi", "id_lo", "size", "mtime", "ctime" }) if (a.get (k).type != mj::Type::Int || a.get (k).i != b.get (k).i) return false;
+    return true;
+}
+
 SamplePtr decodeInWorker (worker::WorkerPool& pool, const fs::RootRegistry& reg, const std::string& absPath,
-                          const std::string& expectHash, const std::string& expectPcm, std::size_t bytesLeft, std::string& why)
+                          const std::string& expectHash, const std::string& expectPcm, std::size_t bytesLeft, std::string& why,
+                          const std::atomic<bool>* cancel)
 {
     mj::Value src = mj::Value::object(); std::string err;
     if (! worker::sourceRef (reg, absPath, src, err)) { why = err == "outside_library_roots" ? "offline" : err; return nullptr; }
-    auto lease = pool.lease ("scan", err, 30000);
+    worker::WorkerPool::Lease lease;
+    for (int waited = 0; ! lease && waited < 30000; waited += 200)       // B2-09: cancellable while waiting for a worker
+    {
+        if (cancel && cancel->load()) { why = "cancelled"; return nullptr; }
+        lease = pool.lease ("scan", err, 200);
+    }
     if (! lease) { why = err.empty() ? "no_worker" : err; return nullptr; }
     auto call = [&] (mj::Value req, worker::CallResult& r) -> bool
     {
         for (auto& kv : src.o) req.set (kv.first, kv.second);
-        r = lease.get()->call (req, 120000);
+        r = lease.get()->call (req, 120000, cancel);                      // B2-09: a cancel stops the running job
+        if (cancel && cancel->load()) { if (r.fatal()) lease.retire(); why = "cancelled"; return false; }
         if (r.fatal()) { lease.retire(); why = std::string ("worker_") + worker::kindName (r.kind); return false; }
         if (r.kind != worker::CallResult::Ok) { why = r.detail; return false; }
         return true;
@@ -70,7 +78,7 @@ SamplePtr decodeInWorker (worker::WorkerPool& pool, const fs::RootRegistry& reg,
         if (! call (req, kd)) return nullptr;
         const auto& K = kd.result;
         const auto n = K.get ("frames").i;
-        if (! sameFile (K.get ("fs"), R.get ("fs")) || ! K.get ("stable").b || K.get ("channels").i != nch || K.get ("total_frames").i != frames
+        if (! sameChunkFile (K.get ("fs"), R.get ("fs")) || ! K.get ("stable").b || K.get ("channels").i != nch || K.get ("total_frames").i != frames
             || K.get ("start").i != start || n != std::min (kChunk, frames - start)) { why = "changed"; return nullptr; }
         if (K.get ("nonfinite").i != 0) { why = "not_playable:nonfinite"; return nullptr; }
         if (! b64::decode (K.get ("pcm").s, bytes) || bytes.size() != (size_t) n * (size_t) nch * 4) { why = "worker_protocol"; return nullptr; }
@@ -108,7 +116,8 @@ PreviewLoad loadPreview (worker::WorkerPool& pool, const fs::RootRegistry& reg, 
             }
             std::string why;
             const auto left = budget > keepBytes + newBytes ? budget - keepBytes - newBytes : 0;
-            auto sp = decodeInWorker (pool, reg, s.absPath.toStdString(), s.fileHash.toStdString(), digest, left, why);
+            auto sp = decodeInWorker (pool, reg, s.absPath.toStdString(), s.fileHash.toStdString(), digest, left, why, cancel);
+            if (why == "cancelled") { L.cancelled = true; return L; }
             if (! sp)
             {
                 L.issues.push_back ({ where, why == "preview_budget" ? "not_loaded" : why, why == "preview_budget" ? "not loaded (preview budget)" : "" });
@@ -163,17 +172,46 @@ bool KitPreview::prepare (double rate, int maxBlock, std::string& error)
     return true;
 }
 
+void KitPreview::beginLoad()
+{   // B2-01: while a kit loads, kept + new samples may reach the preview's whole share: the cache gives it up first
+    cache_.setBudget (kAuditionTotalBytes - budget() - retiredBytes());
+}
+
+void KitPreview::endLoad() { applyCacheBudget(); }   // a cancelled / failed load: the cache gets its share back
+
+PreviewLoad KitPreview::load (worker::WorkerPool& pool, const fs::RootRegistry& reg, const sd::Kit& kit, const std::atomic<bool>* cancel)
+{
+    beginLoad();
+    auto L = loadPreview (pool, reg, kit, current_, budget() - std::min (budget(), retiredBytes()), cancel);
+    if (L.cancelled) endLoad();
+    return L;
+}
+
+std::size_t KitPreview::retiredBytes() const
+{
+    std::size_t b = 0; for (auto& [d, s] : retired_) if (s) b += s->bytes();
+    return b;
+}
+
+void KitPreview::applyCacheBudget()
+{
+    const auto held = pinned_ + retiredBytes();
+    cache_.setBudget (held < kAuditionTotalBytes ? kAuditionTotalBytes - held : 0);
+}
+
 bool KitPreview::publish (const sd::Kit& kit, PreviewLoad&& load, std::string& error)
 {
-    if (load.cancelled) { error = "cancelled"; return false; }
-    if (load.bytes > budget()) { error = "preview_budget"; return false; }
+    if (load.cancelled) { error = "cancelled"; endLoad(); return false; }
+    if (load.bytes > budget()) { error = "preview_budget"; endLoad(); return false; }
     paramsFromKit (kit, *params_);
     auto snap = sd::buildSnapshot (kit, load.samples);
     if (! snap) { error = "snapshot"; return false; }
     engine_->publish (std::move (snap));
+    // B2-01: samples of the previous kit stay counted until the engine has let go of them (tick())
+    for (auto& [d, sp] : current_) if (! load.byDigest.count (d)) retired_[d] = sp;
     current_ = std::move (load.byDigest);
     pinned_ = load.bytes;
-    cache_.setBudget (kAuditionTotalBytes - pinned_);           // audition cache + kit preview <= 256 MB
+    applyCacheBudget();                                          // audition cache + kit preview (+ retired) <= 256 MB
     haveKit_.store (true);
     return true;
 }
@@ -182,13 +220,16 @@ void KitPreview::unload()
 {
     sd::Kit empty; for (auto& p : empty.pads) p.used = false;
     engine_->publish (sd::buildSnapshot (empty, std::vector<std::vector<SamplePtr>> ((size_t) sd::kMaxPads)));
+    for (auto& [d, sp] : current_) retired_[d] = sp;
     current_.clear(); pinned_ = 0; haveKit_.store (false);
-    cache_.setBudget (kAuditionTotalBytes);
+    applyCacheBudget();
 }
 
 void KitPreview::noteOn (int note, int velocity) noexcept
 {
     if (note < 0 || note > 127 || velocity < 0 || velocity > 127) return;
+    // several producers (UI, MIDI input, groove clock) are serialised here - never the audio thread, which only reads
+    std::lock_guard<std::mutex> g (producerMu_);
     const auto w = w_.load (std::memory_order_relaxed), r = r_.load (std::memory_order_acquire);
     if (w - r >= (std::uint32_t) kFifo) { dropped_.fetch_add (1, std::memory_order_relaxed); return; }
     fifo_[w % kFifo] = (std::uint32_t) note | ((std::uint32_t) velocity << 8);
@@ -228,7 +269,13 @@ void KitPreview::renderAdd (float* const* out, int numChannels, int n) noexcept
     }
 }
 
-void KitPreview::tick() { engine_->collectGarbage(); }
+void KitPreview::tick()
+{
+    engine_->collectGarbage();
+    // a retired sample is free once only this list still holds it (the engine's snapshots have released it)
+    for (auto it = retired_.begin(); it != retired_.end(); ) it = it->second.use_count() <= 1 && ! current_.count (it->first) ? retired_.erase (it) : std::next (it);
+    applyCacheBudget();
+}
 
 KitPreview::Stats KitPreview::stats() const
 {

@@ -27,6 +27,15 @@ const std::map<std::string, int>& factBits()
         { "grid_below_container", store::kFactGridBelowContainer } };
     return facts;
 }
+// B2-18: an error inside the edit transaction rolls ALL of it back - no item counts as done, and every item that had no
+// outcome yet is reported "not_done" (nothing is skipped silently)
+AppModel::EditReport failAll (AppModel::EditReport& rep, const std::vector<AppModel::DiscoverRow>& rows, const std::string& msg)
+{
+    std::set<std::int64_t> had; for (auto& k : rep.skipped) had.insert (k.id);
+    for (auto& r : rows) if (! had.count (r.id)) rep.skipped.push_back ({ r.id, r.pcmId, "not_done" });
+    rep.ok = 0; rep.error = msg;
+    return rep;
+}
 std::string placeholders (std::size_t n) { std::string s; for (std::size_t i = 0; i < n; ++i) s += i ? ",?" : "?"; return s; }
 const char* kInSet = "(SELECT value FROM json_each(?))";
 } // namespace
@@ -255,14 +264,14 @@ AppModel::EditReport AppModel::locationEdit (const std::vector<DiscoverRow>& row
                               || ud_.db().scalarInt ("SELECT protected FROM item_user WHERE pcm_id = ?", { it.now.pcmId }).value_or (0)))
         { rep.skipped.push_back ({ rows[k].id, rows[k].pcmId, "protected" }); continue; }
         if (! done.insert (loc).second) { ++rep.ok; continue; }
-        if (auto x = fn (loc); ! x.ok) { rep.error = x.message; return rep; }   // Tx rolls back
+        if (auto x = fn (loc); ! x.ok) return failAll (rep, rows, x.message);   // Tx rolls back
         mj::Value idv = mj::Value::object();
         idv.set ("pcm_id", mj::Value::string (it.now.pcmId));
         idv.set ("volume", mj::Value::integer (it.vol)); idv.set ("id_hi", mj::Value::integer (it.hi)); idv.set ("id_lo", mj::Value::integer (it.lo));
         idv.set ("size", mj::Value::integer (it.size)); idv.set ("mtime_ns", mj::Value::integer (it.mt)); idv.set ("ctime_ns", mj::Value::integer (it.ct));
         if (auto x = ud_.db().run ("INSERT INTO edit_identity (location, kind, identity_json, at) VALUES (?, ?, ?, ?) ON CONFLICT (location, kind)"
                                    " DO UPDATE SET identity_json = excluded.identity_json, at = excluded.at", { loc, kind, mj::write (idv), nowMs() }); ! x.ok)
-        { rep.error = x.message; return rep; }
+        return failAll (rep, rows, x.message);
         ++rep.ok;
     }
     if (auto c = tx.commit(); ! c.ok) { rep.error = c.message; rep.ok = 0; }
@@ -297,7 +306,7 @@ AppModel::EditReport AppModel::setItemField (const std::vector<DiscoverRow>& row
         }
         if (! done.insert (now.pcmId).second) { ++rep.ok; continue; }    // two copies of the same audio: one row
         const auto q = std::string ("INSERT INTO item_user (pcm_id, ") + col + ", updated_at) VALUES (?, ?, ?) ON CONFLICT (pcm_id) DO UPDATE SET " + col + " = excluded." + col + ", updated_at = excluded.updated_at";
-        if (auto x = ud_.db().run (q, { now.pcmId, v, nowMs() }); ! x.ok) { rep.error = x.message; return rep; }   // Tx rolls back
+        if (auto x = ud_.db().run (q, { now.pcmId, v, nowMs() }); ! x.ok) return failAll (rep, rows, x.message);   // Tx rolls back
         ++rep.ok;
     }
     if (auto c = tx.commit(); ! c.ok) { rep.error = c.message; rep.ok = 0; }
@@ -330,7 +339,7 @@ AppModel::EditReport AppModel::tagItems (const std::vector<DiscoverRow>& rows, c
         { rep.skipped.push_back ({ r.id, r.pcmId, "protected" }); continue; }
         auto x = add ? ud_.db().run ("INSERT OR IGNORE INTO item_tags (tag_id, scope, key) VALUES (?, 'pcm', ?)", { *tagId, now.pcmId })
                      : ud_.db().run ("DELETE FROM item_tags WHERE tag_id = ? AND scope = 'pcm' AND key = ?", { *tagId, now.pcmId });
-        if (! x.ok) { rep.error = x.message; return rep; }
+        if (! x.ok) return failAll (rep, rows, x.message);
         ++rep.ok;
     }
     if (auto c = tx.commit(); ! c.ok) { rep.error = c.message; rep.ok = 0; }
@@ -366,7 +375,7 @@ AppModel::EditReport AppModel::collectItems (const std::vector<DiscoverRow>& row
         if (auto why = resolveRow (r, now); ! why.empty()) { rep.skipped.push_back ({ r.id, r.pcmId, why }); continue; }
         auto x = add ? ud_.db().run ("INSERT OR IGNORE INTO collection_items (collection_id, scope, key, added_at) VALUES (?, 'pcm', ?, ?)", { *cid, now.pcmId, nowMs() })
                      : ud_.db().run ("DELETE FROM collection_items WHERE collection_id = ? AND scope = 'pcm' AND key = ?", { *cid, now.pcmId });
-        if (! x.ok) { rep.error = x.message; return rep; }
+        if (! x.ok) return failAll (rep, rows, x.message);
         ++rep.ok;
     }
     if (auto c = tx.commit(); ! c.ok) { rep.error = c.message; rep.ok = 0; }
@@ -388,7 +397,7 @@ AppModel::EditReport AppModel::setLabel (const std::vector<DiscoverRow>& rows, c
         { rep.skipped.push_back ({ r.id, r.pcmId, "protected" }); continue; }
         if (auto x = ud_.db().run ("INSERT INTO label_override (pcm_id, family, role, articulation, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (pcm_id) DO UPDATE SET "
                                    "family = excluded.family, role = excluded.role, articulation = excluded.articulation, at = excluded.at",
-                                   { now.pcmId, family, role, articulation.empty() ? store::Value() : store::Value (articulation), nowMs() }); ! x.ok) { rep.error = x.message; return rep; }
+                                   { now.pcmId, family, role, articulation.empty() ? store::Value() : store::Value (articulation), nowMs() }); ! x.ok) return failAll (rep, rows, x.message);
         ++rep.ok;
     }
     if (auto c = tx.commit(); ! c.ok) { rep.error = c.message; rep.ok = 0; }
@@ -405,7 +414,7 @@ AppModel::EditReport AppModel::clearLabel (const std::vector<DiscoverRow>& rows)
     {
         ResolvedRow now;
         if (auto why = resolveRow (r, now); ! why.empty()) { rep.skipped.push_back ({ r.id, r.pcmId, why }); continue; }
-        if (auto x = ud_.db().run ("DELETE FROM label_override WHERE pcm_id = ?", { now.pcmId }); ! x.ok) { rep.error = x.message; return rep; }
+        if (auto x = ud_.db().run ("DELETE FROM label_override WHERE pcm_id = ?", { now.pcmId }); ! x.ok) return failAll (rep, rows, x.message);
         ++rep.ok;
     }
     if (auto c = tx.commit(); ! c.ok) { rep.error = c.message; rep.ok = 0; }

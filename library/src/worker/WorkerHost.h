@@ -46,10 +46,11 @@ public:
     ~Worker();
 
     // Sends one request and waits for its result. totalTimeoutMs = 0 means no total limit (only the stall watchdog).
-    CallResult call (mj::Value request, int totalTimeoutMs = 0);
+    // cancel (optional): when it becomes true the worker is killed and the call returns Timeout with detail "cancelled"
+    CallResult call (mj::Value request, int totalTimeoutMs = 0, const std::atomic<bool>* cancel = nullptr);
     // Sends a request without waiting (tests use this to provoke a concurrent writer while the worker holds a file).
     bool post (mj::Value request, std::int64_t& idOut);
-    CallResult wait (std::int64_t id, int totalTimeoutMs = 0, bool returnOnFirstNonProgress = false);
+    CallResult wait (std::int64_t id, int totalTimeoutMs = 0, bool returnOnFirstNonProgress = false, const std::atomic<bool>* cancel = nullptr);
 
     bool alive();
     bool busy() const { return busy_; }

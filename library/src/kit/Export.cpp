@@ -32,6 +32,14 @@ std::string absPathIn (const fs::RootRegistry& reg, const std::string& rootId, c
 {
     const auto r = reg.find (rootId);
     if (! r) return {};
+    // B2-21: a relative location only - no absolute path, no drive, no ".." component (a restored backup is untrusted)
+    if (rel.empty() || rel[0] == '/' || rel[0] == '\\' || rel.find (':') != std::string::npos) return {};
+    for (std::size_t a = 0; a <= rel.size(); )
+    {
+        auto b = rel.find_first_of ("/\\", a); if (b == std::string::npos) b = rel.size();
+        if (rel.compare (a, b - a, "..") == 0) return {};
+        a = b + 1;
+    }
     fsys::path p (std::u8string (r->path.begin(), r->path.end()));
     p /= fsys::path (std::u8string (rel.begin(), rel.end()));
     const auto u = p.lexically_normal().make_preferred().u8string();

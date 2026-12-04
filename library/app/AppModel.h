@@ -104,11 +104,17 @@ public:
         std::int64_t duplicateAudio = 0, duplicateFiles = 0;
         std::map<std::string, std::int64_t> facts;            // flag name -> present files carrying it
         std::int64_t factsToUpgrade = 0;
-        std::int64_t lastBackup = 0, lastAutoBackup = 0, backups = 0;   // file times (file-clock ticks: compare only), count
+        std::int64_t lastBackup = 0, lastAutoBackup = 0, backups = 0; bool newestBackupInvalid = false;   // file times (file-clock ticks: compare only), count
         std::vector<std::string> advice;                      // plain next steps, in order
         std::string error;
     };
     HealthReport health();
+    // ---- L0d D4 settings and error reports. Owner settings are user data (keys "ui.*", values <= 1 KiB). An error report is
+    // a plain-text file the owner may send: versions, worker status, health advice and the shell's recent messages; it
+    // is written only into the data root (reports/), never sent anywhere (no network code exists).
+    std::string setting (const std::string& key, const std::string& fallback);
+    bool setSetting (const std::string& key, const std::string& value, std::string& error);
+    std::string writeErrorReport (const std::vector<std::string>& recentMessages, std::string& error);   // returns the data-root path
     // resolves a re-attach offer (accept = restore the departed item's data at its location, never over other content)
     store::DbResult resolveOffer (std::int64_t offerId, bool accept);
     std::vector<BackupInfo> listBackups();
