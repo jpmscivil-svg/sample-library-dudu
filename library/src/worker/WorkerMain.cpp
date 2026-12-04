@@ -158,6 +158,40 @@ bool sameMeta (const SourceFile::Meta& a, const SourceFile::Meta& b)
     return a.ok && b.ok && a.volume == b.volume && a.idHi == b.idHi && a.idLo == b.idLo && a.size == b.size && a.mtime == b.mtime && a.ctime == b.ctime;
 }
 
+// L0c C2 (design D2 4.2): the edit-time identity check of LOCATION-scoped edits. One request per directory: each name is
+// opened beneath the root exactly as for reading (handles, no link, deny-write) and only its METADATA is returned -
+// FsInstanceId, size, LastWrite, ChangeTime. No content is read; nothing is re-hashed in the edit path.
+void opMetaCheck (std::int64_t id, const mj::Value& req)
+{
+    const auto& rels = req.get ("rels");
+    if (rels.type != mj::Type::Array || rels.a.size() > 1000) { sendError (id, "bad_request"); return; }
+    mj::Value items = mj::Value::array();
+    for (auto& rel : rels.a)
+    {
+        mj::Value one = mj::Value::object();
+        one.set ("rel", rel);
+        mj::Value sub = mj::Value::object();
+        sub.set ("root", req.get ("root")); sub.set ("root_id", req.get ("root_id")); sub.set ("rel", rel);
+        SourceFile f;
+        if (! f.open (sub)) { one.set ("error", mj::Value::string (f.error)); items.a.push_back (std::move (one)); continue; }
+        const auto m = f.meta();
+        if (! m.ok) { one.set ("error", mj::Value::string ("stat_failed")); items.a.push_back (std::move (one)); continue; }
+        mj::Value fs = metaJson (m);
+#ifdef _WIN32
+        fs.set ("mtime_ns", mj::Value::integer (plat::fileTimeToUnixNs ((std::int64_t) m.mtime)));
+        fs.set ("ctime_ns", mj::Value::integer (plat::fileTimeToUnixNs ((std::int64_t) m.ctime)));
+#else
+        fs.set ("mtime_ns", mj::Value::integer (m.mtime));
+        fs.set ("ctime_ns", mj::Value::integer (m.ctime));
+#endif
+        one.set ("fs", fs);
+        items.a.push_back (std::move (one));
+    }
+    mj::Value res = mj::Value::object();
+    res.set ("items", items);
+    sendResult (id, res);
+}
+
 void opHash (std::int64_t id, const mj::Value& req)
 {
     SourceFile f;
@@ -701,6 +735,7 @@ int loop()
         if (op == "selfcheck") opSelfcheck (id);
         else if (op == "hash" && gRole == "scan") opHash (id, req);
         else if (op == "preflight" && gRole == "scan") opPreflight (id, req);
+        else if (op == "meta_check" && gRole == "scan") opMetaCheck (id, req);   // metadata only (no decoder needed)
 #ifdef SLD_WORKER_JUCE
         else if (op == "fingerprint" && gRole == "scan") opFingerprint (id, req);
         else if (op == "facts" && gRole == "scan") opFacts (id, req);

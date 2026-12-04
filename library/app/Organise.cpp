@@ -1,6 +1,7 @@
 // L0c C3 Organise (design D2 4.2/4.3; review B1-05/-10/-18/-19): ratings, favourites, tags, collections, archive,
 // protect, label overrides, smart collections and saved searches - all user-data rows; nothing touches a file.
 #include "AppModel.h"
+#include "worker/Dispatcher.h"
 #include "organise/Roles.h"
 #include "organise/Rule.h"
 #include "util/MiniJson.h"
@@ -160,13 +161,128 @@ std::string AppModel::resolveRow (const DiscoverRow& shown, ResolvedRow& now)
 }
 
 
-AppModel::EditReport AppModel::setItemField (const std::vector<DiscoverRow>& rows, ItemField field, int value)
+// ------------------------------------------------------------------------------------------------- location scope (C2)
+std::function<void()> AppModel::testAfterLocationCheck;
+std::string AppModel::locIdentity (const DiscoverRow& shown, LocIdent& out)
+{
+    std::vector<store::Row> rows;
+    if (! discover_.query ("SELECT id, pcm_id, root_id, rel_path, state, dir_rel, fs_volume, fs_id_hi, fs_id_lo, size, mtime_ns, ctime_ns, weak_id FROM files WHERE id = ?",
+                           { shown.id }, rows).ok || rows.empty()) return "not_current";
+    auto& r = rows[0];
+    auto i = [] (const store::Value& v) { return std::holds_alternative<std::int64_t> (v) ? std::get<std::int64_t> (v) : (std::int64_t) 0; };
+    out.now.id = shown.id; out.now.pcmId = str (r[1]); out.now.rootId = str (r[2]); out.now.rel = str (r[3]); out.now.state = str (r[4]);
+    out.dir = str (r[5]); out.vol = i (r[6]); out.hi = i (r[7]); out.lo = i (r[8]); out.size = i (r[9]); out.mt = i (r[10]); out.ct = i (r[11]); out.weak = i (r[12]) != 0;
+    if (out.now.state != "present" || out.now.pcmId.empty()) return "not_current";
+    if (out.now.pcmId != shown.pcmId) return "changed";
+    return {};
+}
+
+void AppModel::checkLocations (std::vector<LocIdent>& items)
+{
+    std::set<std::string> removed;
+    { std::vector<store::Row> rr; if (ud_.db().query ("SELECT id FROM roots WHERE removed_at IS NOT NULL", {}, rr).ok) for (auto& x : rr) removed.insert (str (x[0])); }
+    std::map<std::pair<std::string, std::string>, std::vector<LocIdent*>> byDir;
+    for (auto& it : items)
+    {
+        if (! it.why.empty()) continue;
+        if (it.weak) { it.why = "weak_identity"; continue; }
+        byDir[{ it.now.rootId, it.dir }].push_back (&it);
+    }
+    for (auto& [key, group] : byDir)
+    {
+        const auto root = reg_.find (key.first);
+        if (! root || removed.count (key.first)) { for (auto* g : group) g->why = "offline"; continue; }
+        for (std::size_t from = 0; from < group.size(); from += 1000)              // one request per directory (<= 1000 names)
+        {
+            const auto to = std::min (group.size(), from + 1000);
+            mj::Value req = mj::Value::object(); std::string err;
+            if (! worker::sourceRef (reg_, root->path + "/" + group[from]->now.rel, req, err))
+            { for (auto k = from; k < to; ++k) group[k]->why = err == "outside_library_roots" ? "offline" : "check_failed"; continue; }
+            req.set ("op", mj::Value::string ("meta_check"));
+            mj::Value rels = mj::Value::array();
+            for (auto k = from; k < to; ++k) rels.a.push_back (mj::Value::string (group[k]->now.rel));
+            req.set ("rels", rels);
+            auto lease = pool_->lease ("scan", err, 30000);
+            if (! lease) { for (auto k = from; k < to; ++k) group[k]->why = "check_failed"; continue; }
+            const auto r = lease.get()->call (req, 60000);
+            if (r.fatal()) lease.retire();
+            const auto& got = r.result.get ("items");
+            if (r.kind != worker::CallResult::Ok || got.type != mj::Type::Array || got.a.size() != to - from)
+            { for (auto k = from; k < to; ++k) group[k]->why = "check_failed"; continue; }
+            for (auto k = from; k < to; ++k)
+            {
+                auto& g = *group[k]; const auto& one = got.a[k - from];
+                if (one.get ("rel").s != g.now.rel) { g.why = "check_failed"; continue; }
+                if (const auto& e = one.get ("error"); e.type == mj::Type::String)
+                {   // gone / replaced by a link or folder -> changed; open for writing -> busy; the folder itself gone -> offline
+                    g.why = e.s == "busy" ? "busy" : (e.s == "missing" || e.s == "link" || e.s == "not_regular" || e.s == "not_a_directory") ? "changed"
+                          : (e.s == "root_unavailable" || e.s == "root_swapped") ? "offline" : "check_failed";
+                    continue;
+                }
+                const auto& f = one.get ("fs");
+                const bool same = f.get ("volume").i == g.vol && f.get ("id_hi").i == g.hi && f.get ("id_lo").i == g.lo && f.get ("size").i == g.size
+                                  && f.get ("mtime_ns").i == g.mt && f.get ("ctime_ns").i == g.ct;
+                if (! same) g.why = "changed";
+            }
+        }
+    }
+}
+
+AppModel::EditReport AppModel::locationEdit (const std::vector<DiscoverRow>& rows, const std::string& kind, bool protectBlocks,
+                                              const std::function<store::DbResult (const std::string&)>& fn)
+{
+    EditReport rep;
+    std::vector<LocIdent> items (rows.size());
+    for (std::size_t k = 0; k < rows.size(); ++k) items[k].why = locIdentity (rows[k], items[k]);
+    checkLocations (items);                                                 // file I/O happens BEFORE the transaction
+    if (testAfterLocationCheck) testAfterLocationCheck();
+    store::Db::Tx tx (ud_.db());
+    if (! tx.active()) { rep.error = tx.beginResult().message; return rep; }
+    std::set<std::string> done;
+    for (std::size_t k = 0; k < rows.size(); ++k)
+    {
+        auto& it = items[k];
+        if (it.why.empty())
+        {   // stale generation / TOCTOU: the index row must still carry exactly the identity that was just checked
+            LocIdent again;
+            if (auto w = locIdentity (rows[k], again); ! w.empty()) it.why = w;
+            else if (again.now.rootId != it.now.rootId || again.now.rel != it.now.rel || again.vol != it.vol || again.hi != it.hi || again.lo != it.lo
+                     || again.size != it.size || again.mt != it.mt || again.ct != it.ct || again.weak) it.why = "changed";
+        }
+        if (! it.why.empty()) { rep.skipped.push_back ({ rows[k].id, rows[k].pcmId, it.why }); continue; }
+        const auto loc = it.now.rootId + ":" + it.now.rel;
+        if (protectBlocks && (ud_.db().scalarInt ("SELECT protected FROM location_user WHERE location = ?", { loc }).value_or (0)
+                              || ud_.db().scalarInt ("SELECT protected FROM item_user WHERE pcm_id = ?", { it.now.pcmId }).value_or (0)))
+        { rep.skipped.push_back ({ rows[k].id, rows[k].pcmId, "protected" }); continue; }
+        if (! done.insert (loc).second) { ++rep.ok; continue; }
+        if (auto x = fn (loc); ! x.ok) { rep.error = x.message; return rep; }   // Tx rolls back
+        mj::Value idv = mj::Value::object();
+        idv.set ("pcm_id", mj::Value::string (it.now.pcmId));
+        idv.set ("volume", mj::Value::integer (it.vol)); idv.set ("id_hi", mj::Value::integer (it.hi)); idv.set ("id_lo", mj::Value::integer (it.lo));
+        idv.set ("size", mj::Value::integer (it.size)); idv.set ("mtime_ns", mj::Value::integer (it.mt)); idv.set ("ctime_ns", mj::Value::integer (it.ct));
+        if (auto x = ud_.db().run ("INSERT INTO edit_identity (location, kind, identity_json, at) VALUES (?, ?, ?, ?) ON CONFLICT (location, kind)"
+                                   " DO UPDATE SET identity_json = excluded.identity_json, at = excluded.at", { loc, kind, mj::write (idv), nowMs() }); ! x.ok)
+        { rep.error = x.message; return rep; }
+        ++rep.ok;
+    }
+    if (auto c = tx.commit(); ! c.ok) { rep.error = c.message; rep.ok = 0; }
+    return rep;
+}
+
+AppModel::EditReport AppModel::setItemField (const std::vector<DiscoverRow>& rows, ItemField field, int value, Scope scope)
 {
     EditReport rep;
     if (closed_.load()) { rep.error = "closed"; return rep; }
     if (field == ItemField::Rating && (value < 0 || value > 5)) { rep.error = "rating must be 0..5"; return rep; }
     const char* col = field == ItemField::Rating ? "rating" : field == ItemField::Favourite ? "favourite" : field == ItemField::Archived ? "soft_archived" : "protected";
     const std::int64_t v = field == ItemField::Rating ? value : (value ? 1 : 0);
+    if (scope == Scope::Location)
+    {
+        if (field != ItemField::Favourite && field != ItemField::Protected) { rep.error = "rating, archive and labels belong to the audio, not to one file"; return rep; }
+        const auto q = std::string ("INSERT INTO location_user (location, ") + col + ", updated_at) VALUES (?, ?, ?) ON CONFLICT (location) DO UPDATE SET " + col + " = excluded." + col + ", updated_at = excluded.updated_at";
+        return locationEdit (rows, field == ItemField::Favourite ? "fav" : "prot", field == ItemField::Favourite && rows.size() > 1 && v,
+                             [&] (const std::string& loc) { return ud_.db().run (q, { loc, v, nowMs() }); });
+    }
     store::Db::Tx tx (ud_.db());
     if (! tx.active()) { rep.error = tx.beginResult().message; return rep; }
     std::set<std::string> done;
@@ -188,7 +304,7 @@ AppModel::EditReport AppModel::setItemField (const std::vector<DiscoverRow>& row
     return rep;
 }
 
-AppModel::EditReport AppModel::tagItems (const std::vector<DiscoverRow>& rows, const std::string& tag, bool add)
+AppModel::EditReport AppModel::tagItems (const std::vector<DiscoverRow>& rows, const std::string& tag, bool add, Scope scope)
 {
     EditReport rep;
     if (closed_.load()) { rep.error = "closed"; return rep; }
@@ -198,6 +314,14 @@ AppModel::EditReport AppModel::tagItems (const std::vector<DiscoverRow>& rows, c
     if (add) if (auto r = ud_.db().run ("INSERT OR IGNORE INTO tags (name) VALUES (?)", { tag }); ! r.ok) { rep.error = r.message; return rep; }
     const auto tagId = ud_.db().scalarInt ("SELECT id FROM tags WHERE name = ?", { tag });
     if (! tagId) { if (! add) { rep.ok = (int) rows.size(); (void) tx.commit(); return rep; } rep.error = "tag"; return rep; }
+    if (scope == Scope::Location)
+    {
+        if (auto c = tx.commit(); ! c.ok) { rep.error = c.message; return rep; }    // the tag name itself; items below
+        const auto id = *tagId;
+        return locationEdit (rows, "tag:" + std::to_string (id), rows.size() > 1, [&] (const std::string& loc)
+        { return add ? ud_.db().run ("INSERT OR IGNORE INTO item_tags (tag_id, scope, key) VALUES (?, 'location', ?)", { id, loc })
+                     : ud_.db().run ("DELETE FROM item_tags WHERE tag_id = ? AND scope = 'location' AND key = ?", { id, loc }); });
+    }
     for (auto& r : rows)
     {
         ResolvedRow now;
@@ -213,7 +337,7 @@ AppModel::EditReport AppModel::tagItems (const std::vector<DiscoverRow>& rows, c
     return rep;
 }
 
-AppModel::EditReport AppModel::collectItems (const std::vector<DiscoverRow>& rows, const std::string& collection, bool add)
+AppModel::EditReport AppModel::collectItems (const std::vector<DiscoverRow>& rows, const std::string& collection, bool add, Scope scope)
 {
     EditReport rep;
     if (closed_.load()) { rep.error = "closed"; return rep; }
@@ -228,6 +352,14 @@ AppModel::EditReport AppModel::collectItems (const std::vector<DiscoverRow>& row
     if (add) if (auto r = ud_.db().run ("INSERT OR IGNORE INTO collections (name, created_at) VALUES (?, ?)", { collection, nowMs() }); ! r.ok) { rep.error = r.message; return rep; }
     const auto cid = ud_.db().scalarInt ("SELECT id FROM collections WHERE name = ?", { collection });
     if (! cid) { if (! add) { rep.ok = (int) rows.size(); (void) tx.commit(); return rep; } rep.error = "collection"; return rep; }
+    if (scope == Scope::Location)
+    {
+        if (auto c = tx.commit(); ! c.ok) { rep.error = c.message; return rep; }
+        const auto id = *cid;
+        return locationEdit (rows, "collection:" + std::to_string (id), false, [&] (const std::string& loc)
+        { return add ? ud_.db().run ("INSERT OR IGNORE INTO collection_items (collection_id, scope, key, added_at) VALUES (?, 'location', ?, ?)", { id, loc, nowMs() })
+                     : ud_.db().run ("DELETE FROM collection_items WHERE collection_id = ? AND scope = 'location' AND key = ?", { id, loc }); });
+    }
     for (auto& r : rows)
     {
         ResolvedRow now;

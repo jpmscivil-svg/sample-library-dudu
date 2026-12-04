@@ -122,9 +122,17 @@ public:
     struct EditOutcome { std::int64_t id = 0; std::string pcmId, result; };
     struct EditReport { int ok = 0; std::vector<EditOutcome> skipped; std::string error; };
     enum class ItemField { Rating, Favourite, Archived, Protected };
-    EditReport setItemField (const std::vector<DiscoverRow>& rows, ItemField field, int value);
-    EditReport tagItems (const std::vector<DiscoverRow>& rows, const std::string& tag, bool add);
-    EditReport collectItems (const std::vector<DiscoverRow>& rows, const std::string& collection, bool add);
+    // Scope::Location ("this file here", C2 / design D2 4.2): the file is re-checked first - one worker request per
+    // directory compares its FsInstanceId, size, LastWrite and ChangeTime (handle metadata only, no re-hash) with the
+    // index; then, in the user-data transaction, the index row is re-read and must still carry the identity that was
+    // checked. Extra outcomes: "changed" (re-scan), "offline", "busy" (open for writing elsewhere), "weak_identity"
+    // (this file system gives no stable id - location edits are refused there), "check_failed" (no worker answer).
+    // Location scope exists for favourite, protected, tags and collections (rating/archive/labels are audio facts).
+    enum class Scope { Audio, Location };
+    static std::function<void()> testAfterLocationCheck;   // tests only: runs between the file check and the transaction
+    EditReport setItemField (const std::vector<DiscoverRow>& rows, ItemField field, int value, Scope scope = Scope::Audio);
+    EditReport tagItems (const std::vector<DiscoverRow>& rows, const std::string& tag, bool add, Scope scope = Scope::Audio);
+    EditReport collectItems (const std::vector<DiscoverRow>& rows, const std::string& collection, bool add, Scope scope = Scope::Audio);
     EditReport setLabel (const std::vector<DiscoverRow>& rows, const std::string& family, const std::string& role, const std::string& articulation);
     EditReport clearLabel (const std::vector<DiscoverRow>& rows);
     struct ItemLabel { std::string family, role, articulation, evidence; bool overridden = false; };
@@ -184,6 +192,12 @@ private:
     std::string discoverWhere (const DiscoverFilter& f, std::vector<store::Value>& args, std::string* error = nullptr);
     struct ResolvedRow { std::int64_t id = 0; std::string pcmId, rootId, rel, state; };
     std::string resolveRow (const DiscoverRow& shown, ResolvedRow& now);   // "" = still the row that was shown
+    struct LocIdent { ResolvedRow now; std::string dir; std::int64_t vol = 0, hi = 0, lo = 0, size = 0, mt = 0, ct = 0; bool weak = false; std::string why; };
+    std::string locIdentity (const DiscoverRow& shown, LocIdent& out);    // resolveRow + the index's identity values
+    void checkLocations (std::vector<LocIdent>& items);                    // sets why per item ("" = passed)
+    // runs fn(key) per passed item inside one user-data transaction, after re-reading the index identity (TOCTOU)
+    EditReport locationEdit (const std::vector<DiscoverRow>& rows, const std::string& kind, bool protectBlocks,
+                             const std::function<store::DbResult (const std::string& location)>& fn);
     bool userSet (const std::string& sql, const store::Row& args, std::string& jsonOut, std::string& error);
     std::string organiseWhere (const DiscoverFilter& f, std::vector<store::Value>& args, std::string& error);   // rule + archive terms
     store::Db::Checkpoint lastCheckpoint_;
