@@ -377,8 +377,11 @@ TEST (N22, RealSize260MiBStoreWithACommittedEditStarts)
     long long hwm = 0; if (auto p = l.find ("hwm_mb="); p != std::string::npos) hwm = std::atoll (l.c_str() + p + 7);
     CHECK (hwm > 0 && hwm <= 800);
 #else
-    app::AppModel m; std::string e;
-    CHECK (m.open (s8 (base / "Data"), SLD_TEST_WORKER_EXE, e));
+    {   // closed before diagnose (an open AppModel holds the library: diagnose then says "open in a running app")
+        app::AppModel m; std::string e;
+        CHECK (m.open (s8 (base / "Data"), SLD_TEST_WORKER_EXE, e));
+        sldt::note ("app_open", e.empty() ? "ok" : e);
+    }
 #endif
     const auto d = app::diagnose (s8 (base / "Data"));
     std::string adv; for (auto& a : d.advice) adv += a + " || ";
