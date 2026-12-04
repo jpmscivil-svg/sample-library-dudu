@@ -65,8 +65,8 @@ public:
     // Test hooks: called between reading the main file and the -wal; allocation gate (return false = allocation fails)
     static std::function<void()> testBetweenSnapshotReads;
     static std::function<bool (std::uint64_t)> testAllocationGate;
-    static bool testForceStreamedSnapshot;
-    static std::uint64_t testDiagnoseBudget;   // N22 tests: diagnose's in-memory snapshot budget (0 = kBootstrapBudget)   // N20 R25-05 tests: the streamed snapshot even when the image would fit
+    static bool testForceStreamedSnapshot;     // N20 R25-05 tests: the streamed snapshot even when the image would fit
+    static std::uint64_t testDiagnoseBudget;   // N22 tests: diagnose's in-memory snapshot budget (0 = kBootstrapBudget)
     // N11 SLD-G1a-018: TRUNCATE checkpoint with its real outcome (sqlite3_wal_checkpoint_v2), not only a return code.
     struct Checkpoint { int rc = 0; int busy = 0; int logFrames = -1; int checkpointed = -1; bool complete() const { return rc == 0 && busy == 0 && logFrames == checkpointed; } };
     Checkpoint checkpoint();

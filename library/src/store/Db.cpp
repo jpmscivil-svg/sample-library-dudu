@@ -480,15 +480,21 @@ DbResult Db::openSnapshot (const fs::RootRegistry& reg, const std::string& rootI
                 if (const std::uint32_t truncate = be32 (page + 4); truncate != 0)
                 {
                     for (auto& [k, v] : pending) { if (committed.insert_or_assign (k, v).second && k > mainPages) ++committedBeyondMain; }
-                    // a checksummed commit cannot declare pages the files do not hold (N13 SLD-G1a-020: refused before
-                    // anything is allocated for them)
-                    const std::uint64_t backed = mainPages + committedBeyondMain + (lockBytePage > mainPages && lockBytePage <= truncate ? 1 : 0);
-                    if (truncate > kMaxSqlitePages || truncate > backed)
-                        return refuse (SQLITE_TOOBIG, "wal_exceeds_bootstrap_budget: commit declares " + std::to_string (truncate) + " pages; the files hold at most "
-                                                          + std::to_string (backed));
+                    if (truncate > kMaxSqlitePages) return refuse (SQLITE_TOOBIG, "wal_exceeds_bootstrap_budget: commit declares " + std::to_string (truncate) + " pages");
                     pending.clear(); dbPages = truncate; ++commits; lastCommitEnd = off + frameSize;
                 }
                 if ((committed.size() + pending.size()) * 64 > budget / 4) return refuse (SQLITE_TOOBIG, "wal_exceeds_bootstrap_budget: frame index");
+            }
+            // N22 (R28-01): the size the snapshot will USE - the last commit's - cannot exceed what the files hold (an
+            // earlier, superseded commit of a store that was shrunk afterwards may legitimately be larger than the main
+            // file now). A checksummed commit declaring pages the files do not hold is refused before anything is
+            // allocated for them (N13 SLD-G1a-020); the token "wal_exceeds_bootstrap_budget" is kept for that refusal.
+            if (commits > 0)
+            {
+                const std::uint64_t backed = mainPages + committedBeyondMain + (lockBytePage > mainPages && lockBytePage <= dbPages ? 1 : 0);
+                if (dbPages > backed)
+                    return refuse (SQLITE_TOOBIG, "wal_exceeds_bootstrap_budget: commit declares " + std::to_string (dbPages) + " pages; the files hold at most "
+                                                      + std::to_string (backed) + " (an impossible declaration, not a budget limit)");
             }
             // N15 SLD-G1a-022: the WAL must end EXACTLY with a verified commit frame. Anything after it - a frame
             // whose salt, commit field or checksum does not verify, an old-generation frame, a partial frame, or
@@ -589,7 +595,8 @@ DbResult Db::openSnapshot (const fs::RootRegistry& reg, const std::string& rootI
         if (auto r = fingerprint (reg, rootId, relPath, byPath); ! r.ok || ! (byPath == before)) return refuse (SQLITE_BUSY, "store_changed_during_snapshot");
         return {};
     };
-    const bool fits = ! testForceStreamedSnapshot && imageSize <= budget && imageSize + committed.size() * 64 + pageSize <= budget;
+    const std::uint64_t checkBitmap = dbPages / 8 + 2 * (std::uint64_t) pageSize;   // N22 R28-02: quick_check's page bitmap
+    const bool fits = ! testForceStreamedSnapshot && imageSize <= budget && imageSize + committed.size() * 64 + pageSize + checkBitmap <= budget;
     if (fits)
     {
     auto* img = (std::uint8_t*) budgetedAlloc (imageSize);
@@ -612,14 +619,15 @@ DbResult Db::openSnapshot (const fs::RootRegistry& reg, const std::string& rootI
     {   // streamed: the frame index + a bounded page cache (4 MiB) + one page must fit the budget
         // memory: the frame index + one page + SQLite's page cache - 4 MiB, or a quarter of a smaller budget (N22)
         const std::uint64_t streamCache = std::min<std::uint64_t> (4ull << 20, budget / 4);
-        if (committed.size() * 64 + pageSize + streamCache > budget || streamCache < 64 * pageSize) return refuse (SQLITE_TOOBIG, "store_exceeds_bootstrap_budget");
+        if (committed.size() * 64 + pageSize + streamCache + checkBitmap > budget || streamCache < 64 * pageSize) return refuse (SQLITE_TOOBIG, "store_exceeds_bootstrap_budget");
         if (void* probe = budgetedAlloc (pageSize)) sqlite3_free (probe); else return refuse (SQLITE_NOMEM, "bootstrap_out_of_memory");
         if (! snapVfsReady()) return refuse (SQLITE_CANTOPEN, "snapshot_vfs_unavailable");
         snapSrc->mainSize = before.mainSize; snapSrc->dbBytes = imageSize; snapSrc->pageSize = (std::uint32_t) pageSize;
         snapSrc->walPresent = before.walPresent;
         snapSrc->mVol = before.mainVol; snapSrc->mIdx = before.mainIdx; snapSrc->mSize = before.mainSize; snapSrc->mMtime = before.mainMtime;
         snapSrc->wVol = before.walVol; snapSrc->wIdx = before.walIdx; snapSrc->wSize = before.walSize; snapSrc->wMtime = before.walMtime;
-        for (auto& [pgno, at] : committed) if (pgno <= dbPages) snapSrc->committed.emplace (pgno, at);
+        for (auto it = committed.begin(); it != committed.end();) { if (it->first > dbPages) it = committed.erase (it); else ++it; }
+        snapSrc->committed = std::move (committed);            // (R28 nit: no second copy of the frame index)
         const std::string name = kSnapPrefix + std::to_string (++snapSeq);
         { std::lock_guard<std::mutex> g (snapMu); snapRegistry[name] = snapSrc.get(); }
         snap_ = snapSrc; snapName_ = name;                     // released in close(), after the connection
