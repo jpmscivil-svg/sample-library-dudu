@@ -449,16 +449,18 @@ DbResult Db::openSnapshot (const fs::RootRegistry& reg, const std::string& rootI
             // complete: nothing in this WAL was ever committed
             if (before.walSize < 32 && intent.valid && intent.walEnd == 0 && ! intent.headerPresent) { info = "wal: an interrupted first commit (no header) is ignored (commit-intent record)"; }
             else if (before.walSize < 32) return refuse (SQLITE_CORRUPT, "wal_unverifiable: shorter than its header");
-            else if (intent.valid && intent.walEnd == 0 && ! intent.headerPresent && [&] {
+            else if (intent.valid && intent.walEnd == 0 && ! intent.headerPresent && before.walSize <= 32 + 24 + (std::uint64_t) pageSize && [&] {
                          // N22 R29-02: the same first commit with its header never durable (NTFS: a new end of file can be
-                         // durable while its data reads back as zeros). Nothing in a WAL whose header does not verify can
-                         // have been committed - SQLite ignores such a WAL too - and the record proves the WAL was empty
-                         // when this write started (a record moves on only after the WAL, header included, was synced)
+                         // durable while its data reads back as zeros) - only the opener's shape (one frame into a durably
+                         // empty WAL; every other first commit syncs its header before any frame). Ignored only when SQLite
+                         // ignores it too (R30-02: bad magic, a page size SQLite cannot use, or a checksum mismatch); the
+                         // record proves the WAL was empty when this write started (it moves on only after a WAL sync)
                          std::uint8_t h[32];
                          if (! wal.readAt (0, h, sizeof h)) return false;
                          std::uint32_t x0 = 0, x1 = 0; walChecksum ((be32 (h) & 1) != 0, h, 24, x0, x1);
-                         return ! ((be32 (h) & 0xFFFFFFFEu) == 0x377f0682u && be32 (h + 4) == 3007000u && be32 (h + 8) == pageSize
-                                   && x0 == be32 (h + 24) && x1 == be32 (h + 28));
+                         const std::uint32_t ps = be32 (h + 8);
+                         const bool psValid = ps >= 512 && ps <= 65536 && (ps & (ps - 1)) == 0;
+                         return (be32 (h) & 0xFFFFFFFEu) != 0x377f0682u || ! psValid || x0 != be32 (h + 24) || x1 != be32 (h + 28);
                      }())
             { info = "wal: an interrupted first commit (its header never became durable) is ignored (commit-intent record)"; }
             else {
@@ -1437,8 +1439,14 @@ DbResult Db::openGeneration (std::unique_lock<std::recursive_mutex>& own)
     rc = sqlite3_wal_checkpoint_v2 (db_, "main", SQLITE_CHECKPOINT_TRUNCATE, &l, &c);
     if (! level ("PRAGMA synchronous=FULL")) keep->disable ("synchronous_not_restored");
     std::uint64_t size = 0; bool header = false; std::uint32_t s1 = 0, s2 = 0;
-    if (rc != SQLITE_OK) return {};                                           // e.g. busy: nothing changed; the batch's commit syncs a header itself
-    if (! keep->readWal (size, header, s1, s2) || size != 0) { keep->resync(); return {}; }   // (not expected) tracked as after any checkpoint
+    if (rc == SQLITE_BUSY || rc == SQLITE_LOCKED) return {};                 // (not expected: EXCLUSIVE) nothing changed
+    if (rc != SQLITE_OK || ! keep->readWal (size, header, s1, s2) || size != 0)
+    {   // N22 R30-01: SQLite restarted the WAL in memory (salt1 + 1) BEFORE its truncation failed; a retry would restart it
+        // again (+2, +3 ...), which no record can describe. No retry: the next write restarts over the old bytes as before
+        // N22 (778910a) - its header synced inside its commit by SQLite (salt1 + 1: rules b/c), on this error path only
+        keep->genOpen = false;
+        return {};
+    }
     keep->walEnd = 0; keep->headerPresent = false; keep->salt1 = keep->salt2 = 0; keep->lastFileSize = 0;
     // 4.
     if (! syncUnlocked (SQLITE_FCNTL_JOURNAL_POINTER, "wal_sync_failed (disk full or I/O error)")) return { false, SQLITE_IOERR, intentRefusal() };
