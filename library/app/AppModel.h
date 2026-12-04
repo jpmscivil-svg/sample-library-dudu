@@ -60,6 +60,10 @@ public:
     fs::Status setAssets (const std::string& path);    // must be outside the app folder and the data root
     fs::Status addExport (const std::string& path);
     std::vector<RootRow> roots();
+    // L0c C3: stop using a source (metadata only - index rows dropped, user data kept, the folder stays protected and
+    // untouched; state "removed" in roots()); restoreSource undoes it (the next indexing reads it again)
+    fs::Status removeSource (const std::string& rootId);
+    fs::Status restoreSource (const std::string& rootId);
     // L0c C9 (D2 4.5): a manual backup is written (streamed, never replacing anything) and then VERIFIED - read back and
     // checked by the restore's own validation in a private in-memory store. A written backup that fails verification is
     // kept and reported (error starts with "backup_written_but_invalid"); it is never counted as a good backup.

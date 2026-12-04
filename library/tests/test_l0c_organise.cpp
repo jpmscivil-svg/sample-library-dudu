@@ -6,6 +6,7 @@
 #include "organise/Rule.h"
 #include "store/Stores.h"
 #include <filesystem>
+#include <fstream>
 #include <string>
 
 namespace fsys = std::filesystem;
@@ -191,4 +192,25 @@ TEST (L0cOrganise, ALabelOverrideIsStickyAcrossAnIndexRebuild)
     const auto L = m.labelOf (rows[0]);
     CHECK (L.overridden && L.family == "fx" && L.role == "Impact");
     CHECK (m.close());
+}
+
+// remove a source: metadata only - not indexed, not in Discover, index rows dropped, user data kept, folder untouched
+TEST (L0cOrganise, RemovingASourceIsMetadataOnlyAndRestorable)
+{
+    World w ("l0c-org4");
+    auto kick = *w.row ("Drums/Kick/Kick 01.wav");
+    CHECK (w.m.setItemField ({ kick }, app::AppModel::ItemField::Rating, 3).ok == 1);
+    std::error_code ec; fsys::create_directories (w.base / "Samples" / "Drums", ec);
+    { std::ofstream (w.base / "Samples" / "Drums" / "keep.txt") << "owner file"; }
+    CHECK (w.m.removeSource (w.src).ok);
+    std::string state; for (auto& r : w.m.roots()) if (r.id == w.src) state = r.state;
+    CHECK (state == "removed");
+    CHECK (w.m.discoverCount ({}) == 0);
+    CHECK (w.m.scanSource (w.src).error == "removed");
+    CHECK (w.m.userData().db().scalarInt ("SELECT rating FROM item_user WHERE pcm_id = 'p1'").value_or (-1) == 3);   // kept
+    CHECK (fsys::exists (w.base / "Samples" / "Drums" / "keep.txt"));
+    CHECK (w.m.restoreSource (w.src).ok);
+    for (auto& r : w.m.roots()) if (r.id == w.src) state = r.state;
+    CHECK (state == "ok");
+    CHECK (w.m.close());
 }

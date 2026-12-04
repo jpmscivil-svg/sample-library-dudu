@@ -8,6 +8,7 @@
 #include <chrono>
 #include <ctime>
 #include <map>
+#include <set>
 #include <filesystem>
 #include <fstream>
 
@@ -403,9 +404,33 @@ fs::Status AppModel::setAssets (const std::string& path)
 std::vector<RootRow> AppModel::roots()
 {
     std::vector<RootRow> out;
-    for (auto& r : reg_.roots()) out.push_back ({ r.id, r.path, kindName (r.kind), "ok" });
+    std::set<std::string> removed;
+    if (! closed_.load()) { std::vector<store::Row> rr; if (ud_.db().query ("SELECT id FROM roots WHERE removed_at IS NOT NULL", {}, rr).ok) for (auto& x : rr) removed.insert (std::get<std::string> (x[0])); }
+    for (auto& r : reg_.roots()) out.push_back ({ r.id, r.path, kindName (r.kind), removed.count (r.id) ? "removed" : "ok" });
     for (auto& f : failed_) out.push_back (f);
     return out;
+}
+
+fs::Status AppModel::removeSource (const std::string& rootId)
+{
+    // L0c C3 (design D2 4.3): the owner stops using a source. METADATA ONLY: it is no longer indexed or listed in Discover
+    // and its index rows (a cache) are dropped; its user data is KEPT (re-attachable by restoring the source). The root
+    // stays registered and PROTECTED (nothing of the library is ever written inside it). No file is touched.
+    if (closed_.load()) return fs::Status::fail ("closed");
+    if (scanRunning_.load()) return fs::Status::fail ("busy", "indexing is running");
+    const auto r = reg_.find (rootId);
+    if (! r || r->kind != fs::RootKind::Source) return fs::Status::fail ("not_a_source");
+    if (auto u = ud_.db().run ("UPDATE roots SET removed_at = ? WHERE id = ? AND kind = 'source'", { (std::int64_t) std::time (nullptr), rootId }); ! u.ok) return fs::Status::fail ("user_data", u.message);
+    if (auto d = idx_.db().run ("DELETE FROM files WHERE root_id = ?", { rootId }); ! d.ok) return fs::Status::fail ("index", d.message);
+    (void) idx_.rebuildDuplicates();
+    return {};
+}
+
+fs::Status AppModel::restoreSource (const std::string& rootId)
+{
+    if (closed_.load()) return fs::Status::fail ("closed");
+    if (auto u = ud_.db().run ("UPDATE roots SET removed_at = NULL WHERE id = ? AND kind = 'source'", { rootId }); ! u.ok) return fs::Status::fail ("user_data", u.message);
+    return {};                                                         // the next indexing reads it again
 }
 
 std::string AppModel::backup (std::string& error)
@@ -580,6 +605,8 @@ bool AppModel::startScan (const std::vector<std::string>& rootIds, std::function
 scan::ScanReport AppModel::scanSource (const std::string& rootId, std::function<void (const scan::Progress&)> onProgress)
 {
     if (closed_.load() && ! scanRunning_.load()) { scan::ScanReport c; c.cancelled = true; return c; }
+    if (ud_.db().scalarInt ("SELECT count(*) FROM roots WHERE id = ? AND removed_at IS NOT NULL", { rootId }).value_or (0))
+    { scan::ScanReport c; c.error = "removed"; return c; }                 // L0c C3: a removed source is not indexed
 
     scan::WorkerIdentifier id (*pool_);
     scan::Scanner sc (idx_, reg_, id);
@@ -641,7 +668,9 @@ std::string AppModel::discoverWhere (const DiscoverFilter& f, std::vector<store:
     // N20 R1-21: only sources that are online now (rows of offline roots are kept, but not offered as playable)
     {
         std::string in;
-        for (auto& r : reg_.roots()) if (r.kind == fs::RootKind::Source) { in += in.empty() ? "?" : ", ?"; args.push_back (r.id); }
+        std::set<std::string> removed;
+        { std::vector<store::Row> rr; if (ud_.db().query ("SELECT id FROM roots WHERE removed_at IS NOT NULL", {}, rr).ok) for (auto& x : rr) removed.insert (std::get<std::string> (x[0])); }
+        for (auto& r : reg_.roots()) if (r.kind == fs::RootKind::Source && ! removed.count (r.id)) { in += in.empty() ? "?" : ", ?"; args.push_back (r.id); }
         w += in.empty() ? " AND 0" : " AND f.root_id IN (" + in + ")";
     }
     std::string word;
