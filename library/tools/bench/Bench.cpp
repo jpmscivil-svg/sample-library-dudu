@@ -182,6 +182,49 @@ int main (int argc, char** argv)
         put ("LP7_index_bytes_per_file", num (db / std::max (1.0, total)));
         std::uint64_t side = 0; for (auto& n : { "index.sqlite-wal", "index.sqlite-shm" }) { const auto s = fsys::file_size (base / "Data" / n, ec); if (! ec) side += s; }
         put ("LP7_wal_shm_bytes", std::to_string (side));
+        // ---- L0c/L0d (D5), after the L-P7/L-P8 figures so they keep their L0b meaning: Organise two-phase queries at scale (B1-10: 50k tagged), similarity on real descriptors (L-P3,
+        // L-P7 vectors), the facts upgrade and descriptor rates
+        {
+            app::AppModel::DiscoverFilter allRows;
+            const auto n = m.discoverCount (allRows);
+            std::vector<app::AppModel::DiscoverRow> batch; int tagged = 0;
+            t = Clock::now();
+            for (std::int64_t off = 0; off < n && tagged < 50000; off += 2000)
+            {
+                batch = m.discoverPage (allRows, off, 2000);
+                std::vector<app::AppModel::DiscoverRow> half; for (size_t i = 0; i < batch.size(); i += 2) half.push_back (batch[i]);
+                tagged += m.tagItems (half, "bench", true).ok;
+            }
+            put ("organise_tagged", std::to_string (tagged)); put ("organise_tag_s", num (msSince (t) / 1000));
+            std::vector<double> rq;
+            const char* rules[] = { R"({"f":"tag","op":"has","v":"bench"})", R"({"all":[{"f":"tag","op":"has","v":"bench"},{"f":"format","op":"=","v":"wav"}]})",
+                                    R"({"not":{"f":"tag","op":"has","v":"bench"}})", R"({"f":"family","op":"in","v":["drums","keys"]})" };
+            for (int i = 0; i < 120; ++i)
+            {
+                app::AppModel::DiscoverFilter f; f.rule = rules[i % 4];
+                const auto t0 = Clock::now(); std::string re;
+                (void) m.discoverCount (f, &re); (void) m.discoverPage (f, (i * 37) % 1000, 100, &re);
+                rq.push_back (msSince (t0));
+            }
+            put ("LP2_rule_query_50k_tagged_ms", pct (rq));
+            t = Clock::now();
+            const auto d = m.describe (1000000);
+            put ("describe_analysed", std::to_string (d.described)); put ("describe_s", num (msSince (t) / 1000));
+            put ("describe_per_s", num ((double) d.described / std::max (0.001, msSince (t) / 1000)));
+            put ("LP7_vector_bytes_per_audio", num ((double) m.index().db().scalarInt ("SELECT sum (length (json)) FROM audio_descriptors").value_or (0)
+                                                    / std::max<std::int64_t> (1, m.index().db().scalarInt ("SELECT count(*) FROM audio_descriptors").value_or (1))));
+            std::vector<double> sq; const auto pageS = m.discoverPage (allRows, 0, 300);
+            for (int i = 0; i < 150 && ! pageS.empty(); ++i)
+            {
+                app::AppModel::SimilarQuery q; q.k = 50; q.sameFamily = i % 3 == 1;
+                const auto t0 = Clock::now(); std::string se; (void) m.similarTo (pageS[(size_t) i % pageS.size()], q, &se);
+                if (i > 0) sq.push_back (msSince (t0));                                   // the first query builds the in-memory index
+            }
+            put ("LP3_similar_ms", pct (sq));
+            m.index().db().run ("UPDATE container_facts SET facts_version = 1 WHERE rowid % 10 = 0", {});
+            t = Clock::now(); const auto u = m.upgradeFacts (1000000);
+            put ("facts_upgrade_rows", std::to_string (u.upgraded)); put ("facts_upgrade_per_s", num ((double) u.upgraded / std::max (0.001, msSince (t) / 1000)));
+        }
         // L-P12 shutdown: the session is destroyed at the end of this scope
         t = Clock::now();
     }

@@ -102,7 +102,7 @@ TEST (L0cFacts, SamplerMetadataAndRmsAreReadFromTheContainerOnly)
     CHECK (sp.get ("loops").a.size() == 1 && sp.get ("loops").a[0].get ("start").i == 1000 && sp.get ("loops").a[0].get ("end").i == 20000);
     CHECK (sp.get ("key_range").a.size() == 2 && sp.get ("key_range").a[0].i == 55 && sp.get ("key_range").a[1].i == 65);
     CHECK (sp.get ("vel_range").a.size() == 2 && sp.get ("vel_range").a[1].i == 64);
-    const double rms = p.get ("rms").a.empty() ? 0 : p.get ("rms").a[0].d;
+    const double rms = p.get ("rms_u").a.empty() ? 0 : (double) p.get ("rms_u").a[0].i / 1e6;   // integer millionths (L-P7)
     sldt::note ("sine_rms", std::to_string (rms));
     CHECK (std::abs (rms - 0.5 / std::sqrt (2.0)) < 0.002);
     const auto a = factsOf (S.m, "Keys/Organ.aif").get ("sampler");
@@ -111,10 +111,10 @@ TEST (L0cFacts, SamplerMetadataAndRmsAreReadFromTheContainerOnly)
     const auto f = factsOf (S.m, "Keys/Bell.flac").get ("sampler");
     sldt::note ("flac_sampler", mj::write (f));
     CHECK (f.get ("root_note").i == 81);
-    CHECK (factsOf (S.m, "Keys/plain.wav").get ("sampler").s == "unknown");
+    CHECK (factsOf (S.m, "Keys/plain.wav").get ("sampler").type == mj::Type::Null);   // absent = unknown (L-P7)
     const auto h = factsOf (S.m, "Keys/hostile.wav");
     sldt::note ("hostile", mj::write (h.get ("sampler")));
-    CHECK (h.get ("sampler").s == "unknown");                                   // the 4 GB smpl lies beyond the 1,024-chunk cap / not read
+    CHECK (h.get ("sampler").type == mj::Type::Null);                           // the 4 GB smpl lies beyond the 1,024-chunk cap / not read
     CHECK (S.m.close());
 }
 
@@ -126,7 +126,7 @@ TEST (L0cFacts, OlderFactsAreUpgradedOnlyForTheIndexedFileAndNeverOverANewerVers
     CHECK (S.openAndScan());
     auto& db = S.m.index().db();
     // as an L0b index left them: version 1, no RMS, no sampler metadata
-    CHECK (db.run ("UPDATE container_facts SET facts_version = 1, json = json_remove (json, '$.rms', '$.sampler', '$.facts_version')", {}).ok);
+    CHECK (db.run ("UPDATE container_facts SET facts_version = 1, json = json_remove (json, '$.rms_u', '$.sampler')", {}).ok);
     // one row already carries a NEWER version: never overwritten
     CHECK (db.run ("UPDATE container_facts SET facts_version = 3 WHERE content_hash = (SELECT content_hash FROM files WHERE rel_path = 'Hits/h4.wav')", {}).ok);
     // one file changed after indexing: its facts are not re-analysed under the old content hash
@@ -141,7 +141,7 @@ TEST (L0cFacts, OlderFactsAreUpgradedOnlyForTheIndexedFileAndNeverOverANewerVers
     CHECK (u1.upgraded + u2.upgraded == 3); CHECK (u2.skippedChanged + u1.skippedChanged == 1); CHECK (u2.remaining == 1);   // h3 waits for the next scan
     CHECK (progress == u2.upgraded);
     std::int64_t v = 0;
-    CHECK (factsOf (S.m, "Hits/h0.wav", &v).get ("rms").a.size() == 1); CHECK (v == 2);
+    CHECK (factsOf (S.m, "Hits/h0.wav", &v).get ("rms_u").a.size() == 1); CHECK (v == 2);
     CHECK (factsOf (S.m, "Hits/h0.wav").get ("fs").type == mj::Type::Null);   // the file identity is not stored as a fact
     factsOf (S.m, "Hits/h4.wav", &v); CHECK (v == 3);
     factsOf (S.m, "Hits/h3.wav", &v); CHECK (v == 1);

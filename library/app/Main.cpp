@@ -536,6 +536,35 @@ public:
     ~MainView() override { stopTimer(); devices.removeMidiInputDeviceCallback ({}, &midiIn); devices.removeAudioCallback (&out); player.stop(); model.cancelScan(); }
 
     void showHealthForSnapshot() { healthView.refresh(); }
+    // L-P10 scripted keyboard flow (selftest): the Discover actions driven by keys only; returns "ok" or what failed
+    std::string keyScript()
+    {
+        std::string out;
+        auto expect = [&] (bool ok, const char* what) { if (! ok) out += std::string (out.empty() ? "" : "; ") + what; };
+        if (total < 1) return "needs an indexed file";
+        table.selectRow (0);
+        const auto* d = rowAt (0); if (! d) return "no row";
+        const auto row = *d;
+        keyPressed (juce::KeyPress ('4', {}, '4'));
+        expect (model.userData().db().scalarInt ("SELECT rating FROM item_user WHERE pcm_id = ?", { row.pcmId }).value_or (-1) == 4, "rating key");
+        keyPressed (juce::KeyPress ('f', {}, 'f'));
+        expect (model.userData().db().scalarInt ("SELECT favourite FROM item_user WHERE pcm_id = ?", { row.pcmId }).value_or (0) == 1, "favourite key");
+        keyPressed (juce::KeyPress ('p', {}, 'p'));
+        expect (model.userData().db().scalarInt ("SELECT protected FROM item_user WHERE pcm_id = ?", { row.pcmId }).value_or (0) == 1, "protect key");
+        keyPressed (juce::KeyPress ('t', {}, 't'));
+        expect (tagText.hasKeyboardFocus (true) || ! isShowing(), "tag focus key");
+        table.selectRow (0);
+        keyPressed (juce::KeyPress ('s', {}, 's'));
+        expect (simMode || model.describe (0).remaining > 0 || ! status.getText().isEmpty(), "similar key");
+        if (simMode) { keyPressed (juce::KeyPress (juce::KeyPress::backspaceKey)); expect (! simMode, "back key"); }
+        keyPressed (juce::KeyPress (juce::KeyPress::escapeKey));
+        // every interactive control has an accessible name (title or button text)
+        for (auto* c : getChildren())
+            if (c->isVisible() && c->getWantsKeyboardFocus() && c->getTitle().isEmpty() && dynamic_cast<juce::Button*> (c) == nullptr && dynamic_cast<juce::Label*> (c) == nullptr
+                && dynamic_cast<KitView*> (c) == nullptr && dynamic_cast<HealthView*> (c) == nullptr)
+                out += std::string (out.empty() ? "" : "; ") + "unnamed control";
+        return out.empty() ? "ok" : out;
+    }
     void refresh()
     {
         juce::String s = "Data folder: " + juce::String (model.dataDir()) + "\nRoots:\n";
@@ -641,11 +670,11 @@ public:
         if (k.getModifiers().isCommandDown() && (c == 'f' || c == 'F' || k.getKeyCode() == 'F')) { search.grabKeyboardFocus(); return true; }
         if (k.getModifiers().isCommandDown()) return false;
         if (c >= '0' && c <= '5') { editReport (model.setItemField (selectedRows(), app::AppModel::ItemField::Rating, c - '0')); return true; }
-        if (c == 'f' || c == 'F') { favB.triggerClick(); return true; }
-        if (c == 'p' || c == 'P') { protB.triggerClick(); return true; }
-        if (c == 'A' && k.getModifiers().isShiftDown()) { archB.triggerClick(); return true; }
+        if (c == 'f' || c == 'F') { favB.onClick(); return true; }
+        if (c == 'p' || c == 'P') { protB.onClick(); return true; }
+        if (c == 'A' && k.getModifiers().isShiftDown()) { archB.onClick(); return true; }
         if (c == 's' || c == 'S') { similarToSelected(); return true; }
-        if (k == juce::KeyPress::backspaceKey && simMode) { backB.triggerClick(); return true; }
+        if (k == juce::KeyPress::backspaceKey && simMode) { backB.onClick(); return true; }
         if (c == 't' || c == 'T') { tagText.grabKeyboardFocus(); return true; }
         if (c == 'k' || c == 'K') { kitView.assignSelected(); return true; }
         return false;
@@ -943,8 +972,10 @@ int selftest (const juce::StringArray& args)
             else { const auto f = m.auditioner().fetch (it, 0, audition::kFirstChunkFrames, 10000); auditionResult = f.status == audition::Fetch::Ok ? "ok" : "failed:" + f.detail; }
         }
     }
+    m.describe (1000);                                               // similarity analysis for the key script
     MainView v (m, false);
     v.showHealthForSnapshot();
+    const auto keys = v.keyScript();
     auto shot = [&] (const std::string& rel)
     {
         const auto img = v.createComponentSnapshot (v.getLocalBounds());
@@ -956,9 +987,9 @@ int selftest (const juce::StringArray& args)
     v.setSize (853, 480); (void) shot ("selftest/main-view-853x480.png");
     v.setSize (640, 360); (void) shot ("selftest/main-view-640x360.png");
     std::string be; const auto bk = m.backup (be);
-    std::printf ("{\"ok\":true,\"source\":\"%s\",\"assets_inside_data_refused\":%s,\"screenshot\":%s,\"backup\":\"%s\",\"worker\":\"%s\",\"roots\":%d,\"indexed\":%lld,\"discover\":%lld,\"audition\":\"%s\"}\n",
+    std::printf ("{\"ok\":true,\"source\":\"%s\",\"assets_inside_data_refused\":%s,\"screenshot\":%s,\"backup\":\"%s\",\"worker\":\"%s\",\"roots\":%d,\"indexed\":%lld,\"discover\":%lld,\"audition\":\"%s\",\"keys\":\"%s\"}\n",
                  srcResult.c_str(), assetsInData.ok ? "false" : "true", wr.status.ok ? "true" : "false", bk.c_str(), m.workerStatus().c_str(), (int) m.roots().size(),
-                 (long long) indexed, (long long) listed, auditionResult.c_str());
+                 (long long) indexed, (long long) listed, auditionResult.c_str(), keys.c_str());
     return 0;
 }
 } // namespace

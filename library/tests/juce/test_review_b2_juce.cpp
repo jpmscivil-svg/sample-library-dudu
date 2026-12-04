@@ -194,7 +194,7 @@ TEST (ReviewB2, B2_03_FactsUpgradeAcceptsAnInPlaceRewriteWithRestoredMtime)
     for (auto& r : m.roots()) if (r.kind == "source") rootId = r.id;
     CHECK (m.scanSource (rootId).completed);
     auto& db = m.index().db();
-    CHECK (db.run ("UPDATE container_facts SET facts_version = 1, json = json_remove (json, '$.sampler', '$.rms', '$.facts_version')", {}).ok);
+    CHECK (db.run ("UPDATE container_facts SET facts_version = 1, json = json_remove (json, '$.sampler', '$.rms_u')", {}).ok);
     CHECK (rewriteInPlaceKeepingMtime (base / "Src" / "Keys" / "k.wav", v61));
     const auto u = m.upgradeFacts (100);
     sldt::note ("upgrade", std::to_string (u.upgraded) + " upgraded, " + std::to_string (u.skippedChanged) + " changed");

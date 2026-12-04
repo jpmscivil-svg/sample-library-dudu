@@ -14,11 +14,12 @@
 using namespace sld::similarity;
 namespace
 {
+constexpr double kPiT = 3.14159265358979323846;   // MSVC has no M_PI by default
 constexpr double kR = 48000;
 std::vector<float> kick (double f0, double decay, double gain)
 {
     std::vector<float> x ((size_t) (kR * 0.6)); double ph = 0;
-    for (size_t i = 0; i < x.size(); ++i) { const double t = i / kR; const double f = f0 * (1 + 2.5 * std::exp (-t / 0.02)); ph += 2 * M_PI * f / kR; x[i] = (float) (gain * std::sin (ph) * std::exp (-t / decay)); }
+    for (size_t i = 0; i < x.size(); ++i) { const double t = i / kR; const double f = f0 * (1 + 2.5 * std::exp (-t / 0.02)); ph += 2 * kPiT * f / kR; x[i] = (float) (gain * std::sin (ph) * std::exp (-t / decay)); }
     return x;
 }
 std::vector<float> hat (unsigned seed, double decay, double gain)
@@ -31,7 +32,7 @@ std::vector<float> hat (unsigned seed, double decay, double gain)
 std::vector<float> pad (double f, double gain)
 {
     std::vector<float> x ((size_t) (kR * 2.0));
-    for (size_t i = 0; i < x.size(); ++i) { const double t = i / kR; const double a = std::min (1.0, t / 0.4); x[i] = (float) (gain * a * (std::sin (2 * M_PI * f * t) + 0.5 * std::sin (2 * M_PI * 1.5 * f * t) + 0.3 * std::sin (2 * M_PI * 2.01 * f * t)) / 1.8); }
+    for (size_t i = 0; i < x.size(); ++i) { const double t = i / kR; const double a = std::min (1.0, t / 0.4); x[i] = (float) (gain * a * (std::sin (2 * kPiT * f * t) + 0.5 * std::sin (2 * kPiT * 1.5 * f * t) + 0.3 * std::sin (2 * kPiT * 2.01 * f * t)) / 1.8); }
     return x;
 }
 Vec d (const std::vector<float>& x) { return computeDescriptor (x.data(), (std::int64_t) x.size(), kR); }

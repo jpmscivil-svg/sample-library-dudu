@@ -133,6 +133,7 @@ jobs:
           xvfb-run -a "$P" --selftest "$RUNNER_TEMP/shell/data" "$RUNNER_TEMP/shell/src" | tee out/shell-selftest-linux.json
           grep -q '"ok":true' out/shell-selftest-linux.json && grep -q '"screenshot":true' out/shell-selftest-linux.json
           grep -q '"indexed":1' out/shell-selftest-linux.json && grep -q '"discover":1' out/shell-selftest-linux.json && grep -q '"audition":"ok"' out/shell-selftest-linux.json
+          grep -q '"keys":"ok"' out/shell-selftest-linux.json          # L0d L-P10: scripted keyboard flow + accessible names
           # L0b WP6: CC0 public corpus (pinned commit, SHA-256-verified) through index, Discover, audition; sources untouched
           python3 library/tools/fetch_public_corpus.py library/tests/corpora/public-vcsl.json "$RUNNER_TEMP/public" | tee out/public-corpus-fetch-linux.txt
           SLD_PUBLIC_CORPUS_DIR="$RUNNER_TEMP/public" $J --filter PublicCorpus --results out/public-corpus-linux.jsonl | tee out/public-corpus-linux.txt
@@ -143,6 +144,8 @@ jobs:
           python3 library/tools/check_budgets.py out/budgets-linux.json | tee out/budgets-linux.txt
           rm -rf "$RUNNER_TEMP/bench"
           cp "$RUNNER_TEMP/shell/data/selftest/main-view.png" out/shell-main-view-linux.png
+          cp "$RUNNER_TEMP/shell/data/selftest/main-view-853x480.png" out/shell-main-view-853x480-linux.png
+          cp "$RUNNER_TEMP/shell/data/selftest/main-view-640x360.png" out/shell-main-view-640x360-linux.png
       - name: File-write and socket monitor (product bootstrap + full session, strace -ff) + negative control
         run: |
           set -e
@@ -247,6 +250,7 @@ jobs:
           Start-Process $P -ArgumentList '--selftest',"$sd\data","$sd\src" -Wait -NoNewWindow -RedirectStandardOutput out\shell-selftest-windows.json
           Get-Content out\shell-selftest-windows.json
           if (-not (Select-String -Path out\shell-selftest-windows.json -Pattern '"screenshot":true' -Quiet)) { throw "shell self-test failed" }
+          if (-not (Select-String -Path out\shell-selftest-windows.json -Pattern '"keys":"ok"' -Quiet)) { throw "shell keyboard flow failed" }
           if (-not (Select-String -Path out\shell-selftest-windows.json -Pattern '"audition":"ok"' -Quiet)) { throw "shell self-test: index/Discover/audition chain failed" }
           # L0b WP6: CC0 public corpus on NTFS (pinned commit, SHA-256-verified); sources untouched
           $pc = Join-Path $env:RUNNER_TEMP "public"

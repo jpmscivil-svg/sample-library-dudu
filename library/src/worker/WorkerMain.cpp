@@ -604,10 +604,11 @@ bool factsOn (std::int64_t id, const SourceFile& f, const SourceFile::Meta& befo
     { ft.a.push_back (mj::Value::integer ((std::int64_t) r.flatTopRuns[c])); fs.a.push_back (mj::Value::boolean (r.atFullScale[c])); pk.a.push_back (mj::Value::real (r.peak[c])); }
     o.set ("flat_top_runs", ft); o.set ("at_full_scale", fs); o.set ("peak", pk);
     o.set ("leading_silence_frames", mj::Value::integer ((std::int64_t) r.leadingSilenceFrames));
-    mj::Value rm = mj::Value::array(); for (double x : r.rms) rm.a.push_back (mj::Value::real (x));
-    o.set ("rms", rm);                                                          // facts v2
-    o.set ("sampler", meta::sampler (f, before.size, a.pf.format));            // facts v2
-    o.set ("facts_version", mj::Value::integer (2));
+    // facts v2 (L-P7: compact) - RMS per channel as integer millionths of full scale; sampler metadata only when the
+    // container has some (absent = unknown); the version is the row's column, not repeated here
+    mj::Value rm = mj::Value::array(); for (double x : r.rms) rm.a.push_back (mj::Value::integer ((std::int64_t) std::llround (x * 1e6)));
+    o.set ("rms_u", rm);
+    if (auto sm = meta::sampler (f, before.size, a.pf.format); sm.type == mj::Type::Object) o.set ("sampler", sm);
     o.set ("stable", mj::Value::boolean (sameMeta (before, after)));
     return true;
 }

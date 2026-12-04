@@ -12,12 +12,13 @@ using namespace sld;
 
 namespace
 {
+constexpr double kPiT = 3.14159265358979323846;   // MSVC has no M_PI by default
 std::string s8 (const fsys::path& p) { const auto u = p.u8string(); return std::string (u.begin(), u.end()); }
 juce::File jf (const fsys::path& p) { return juce::File (juce::String (p.u8string().c_str())); }
 std::vector<float> kick (double f0, double decay, double gain, double rate)
 {
     std::vector<float> x ((size_t) (rate * 0.6)); double ph = 0;
-    for (size_t i = 0; i < x.size(); ++i) { const double t = i / rate; ph += 2 * M_PI * f0 * (1 + 2.5 * std::exp (-t / 0.02)) / rate; x[i] = (float) (gain * std::sin (ph) * std::exp (-t / decay)); }
+    for (size_t i = 0; i < x.size(); ++i) { const double t = i / rate; ph += 2 * kPiT * f0 * (1 + 2.5 * std::exp (-t / 0.02)) / rate; x[i] = (float) (gain * std::sin (ph) * std::exp (-t / decay)); }
     return x;
 }
 } // namespace

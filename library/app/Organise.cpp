@@ -429,8 +429,10 @@ AppModel::ItemLabel AppModel::labelOf (const DiscoverRow& row)
     if (! row.pcmId.empty() && ud_.db().query ("SELECT family, role, articulation FROM label_override WHERE pcm_id = ?", { row.pcmId }, o).ok && ! o.empty())
     { L.family = str (o[0][0]); L.role = str (o[0][1]); L.articulation = str (o[0][2]); L.evidence = "your label"; L.overridden = true; return L; }
     std::vector<store::Row> x;
-    if (discover_.query ("SELECT label_family, label_role, label_art, label_evidence, label_ver, label_path, rel_path FROM files WHERE id = ?", { row.id }, x).ok && ! x.empty()
-        && std::holds_alternative<std::int64_t> (x[0][4]) && std::get<std::int64_t> (x[0][4]) == organise::kLexiconVersion && str (x[0][5]) == str (x[0][6]))
+    // a row's rel_path never changes (a move is a new row), so the lexicon version alone says whether the label is current
+    // (L-P7: the path is not stored twice)
+    if (discover_.query ("SELECT label_family, label_role, label_art, label_evidence, label_ver FROM files WHERE id = ?", { row.id }, x).ok && ! x.empty()
+        && std::holds_alternative<std::int64_t> (x[0][4]) && std::get<std::int64_t> (x[0][4]) == organise::kLexiconVersion)
     { L.family = str (x[0][0]); L.role = str (x[0][1]); L.articulation = str (x[0][2]); L.evidence = str (x[0][3]); return L; }
     const auto p = organise::labelFromPath (row.rel);             // not labelled in the index yet: computed the same way
     L.family = p.family; L.role = p.role; L.articulation = p.articulation; L.evidence = p.evidence;
@@ -453,7 +455,7 @@ std::vector<organise::GroupItem> AppModel::groupItems (const std::vector<Discove
         {
             g.rate = f.get ("rate").type == mj::Type::Real ? f.get ("rate").d : (double) f.get ("rate").i;
             g.channels = (int) f.get ("channels").i; g.frames = f.get ("frames").i;
-            for (auto& v : f.get ("rms").a) g.rms = std::max (g.rms, v.type == mj::Type::Real ? v.d : (double) v.i);
+            for (auto& v : f.get ("rms_u").a) g.rms = std::max (g.rms, (double) v.i / 1e6);
             for (auto& v : f.get ("peak").a) g.peak = std::max (g.peak, v.type == mj::Type::Real ? v.d : (double) v.i);
             const auto& sm = f.get ("sampler");
             if (sm.type == mj::Type::Object)
@@ -473,7 +475,7 @@ int AppModel::relabel (int maxRows)
 {
     if (closed_.load()) return 0;
     std::vector<store::Row> rows;
-    if (! idx_.db().query ("SELECT id, rel_path FROM files WHERE label_ver != ? OR label_path IS NOT rel_path LIMIT ?", { (std::int64_t) organise::kLexiconVersion, (std::int64_t) maxRows }, rows).ok)
+    if (! idx_.db().query ("SELECT id, rel_path FROM files WHERE label_ver IS NOT ? LIMIT ?", { (std::int64_t) organise::kLexiconVersion, (std::int64_t) maxRows }, rows).ok)
         return 0;
     if (rows.empty()) return 0;
     store::Db::Tx tx (idx_.db());
@@ -482,8 +484,8 @@ int AppModel::relabel (int maxRows)
     {
         const auto rel = str (r[1]);
         const auto L = organise::labelFromPath (rel);
-        if (! idx_.db().run ("UPDATE files SET label_family = ?, label_role = ?, label_art = ?, label_evidence = ?, label_path = ?, label_ver = ? WHERE id = ?",
-                             { L.family, L.role, L.articulation, L.evidence, rel, (std::int64_t) organise::kLexiconVersion, r[0] }).ok) return 0;
+        if (! idx_.db().run ("UPDATE files SET label_family = ?, label_role = ?, label_art = ?, label_evidence = ?, label_path = NULL, label_ver = ? WHERE id = ?",
+                             { L.family, L.role, L.articulation, L.evidence, (std::int64_t) organise::kLexiconVersion, r[0] }).ok) return 0;
     }
     return tx.commit().ok ? (int) rows.size() : 0;
 }
