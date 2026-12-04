@@ -412,7 +412,11 @@ std::string runOut (const std::string& args)
 {
     const std::string cmd = "\"" + sldt::selfExe + "\" --child " + args + " 2>/dev/null";
     std::string out;
+#ifdef _WIN32 // build portability only (N22 CI): MSVC names them _popen/_pclose; the test using this is Linux-only
+    if (std::FILE* p = ::_popen (cmd.c_str(), "r")) { char b[512]; while (std::fgets (b, sizeof b, p)) out += b; ::_pclose (p); }
+#else
     if (std::FILE* p = ::popen (cmd.c_str(), "r")) { char b[512]; while (std::fgets (b, sizeof b, p)) out += b; ::pclose (p); }
+#endif
     while (! out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
     return out;
 }
