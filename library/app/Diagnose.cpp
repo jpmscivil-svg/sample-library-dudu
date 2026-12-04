@@ -82,23 +82,25 @@ mj::Value store (fs::RootRegistry& reg, const fsys::path& dir, const std::string
     if (h != "sqlite_wal") { s.set ("state", str (h == "empty" ? "zero_bytes" : h)); ok = false; return s; }
     if (jr > 0) { s.set ("state", str ("rollback_journal_present")); ok = false; return s; }
     store::Db db; std::string walInfo;
-    const auto r = db.openSnapshot (reg, "data", name, &walInfo);
-    s.set ("wal_info", str (walInfo));
+    auto r = db.openSnapshot (reg, "data", name, &walInfo);
     // N20: a store held by a running session (Windows: the session's handles refuse the snapshot read) is IN USE, not
     // unreadable - seen on Windows CI as "unreadable / store_in_use" (TMUT.F)
-    if (! r.ok && r.message == "store_in_use") { s.set ("state", str ("in_use")); ok = false; return s; }
-    // N20 bounded saves (design v2 4.4): the index is not protected by a commit-intent record (it is a rebuildable cache
-    // that SQLite's own recovery repairs at the next start: an interrupted write is dropped there) - reported, not a fault
-    // N20 R21-04: only a tail of UNCOMMITTED frames (no later frame claims a commit) is an interrupted write; a tail in
-    // which a frame claims a commit may hide lost committed index events - reported as unreadable (fail closed)
+    if (! r.ok && r.message == "store_in_use") { s.set ("wal_info", str (walInfo)); s.set ("state", str ("in_use")); ok = false; return s; }
+    // N20 bounded saves (design v2 4.4): the index has no commit-intent record (a rebuildable cache that SQLite's own
+    // recovery repairs at the next start: an unfinished write is dropped there). N20 R21-04/R23-01/R24: only a tail of
+    // UNCOMMITTED frames counts as an unfinished write; then (R24-04) the committed part is read exactly as SQLite's
+    // recovery will, and checked like any other store - "interrupted_write" only if that check passes (fail closed)
+    bool tailIgnored = false; std::string tailDetail;
     if (! r.ok && name == "index.sqlite" && r.message.rfind ("wal_unverifiable", 0) == 0 && r.message.find ("[tail: uncommitted frames only]") != std::string::npos)
     {
-        s.set ("state", str ("interrupted_write")); s.set ("detail", str (r.message));
-        advice.push_back ("Note: the index ends with an unfinished write (most likely a save interrupted by a crash or power cut). The app's start-up drops it; the next indexing pass checks the sources again. The index is a rebuildable cache - your tags, favourites, ratings and collections are kept in the user data, which is checked separately.");
-        return s;
+        tailDetail = r.message;
+        db.close();
+        r = db.openSnapshot (reg, "data", name, &walInfo, store::Db::kBootstrapBudget, nullptr, true);
+        tailIgnored = r.ok;
     }
+    s.set ("wal_info", str (walInfo));
     if (! r.ok) { s.set ("state", str ("unreadable")); s.set ("detail", str (r.message)); ok = false; return s; }
-    if (walInfo.find ("interrupted") != std::string::npos)
+    if (! tailIgnored && walInfo.find ("interrupted") != std::string::npos)
         advice.push_back ("Note: a save of " + name + " was interrupted; it was never completed and is ignored (every completed save is intact).");
     std::vector<store::Row> rows;
     db.query ("PRAGMA quick_check", {}, rows);
@@ -160,7 +162,13 @@ mj::Value store (fs::RootRegistry& reg, const fsys::path& dir, const std::string
         }
     }
     else s.set ("indexed_files", mj::Value::integer (db.scalarInt ("SELECT count(*) FROM files WHERE state = 'present'").value_or (-1)));
-    s.set ("state", str (qc == "ok" ? "ok" : "integrity_problem"));
+    s.set ("state", str (qc == "ok" ? (tailIgnored ? "interrupted_write" : "ok") : "integrity_problem"));
+    if (tailIgnored)
+    {
+        s.set ("detail", str (tailDetail));
+        if (qc == "ok")
+            advice.push_back ("Note: the index ends with an unfinished write (most likely a save interrupted by a crash or power cut). The app's start-up drops it; the next indexing pass checks the sources again. Everything the index had committed before it was checked and is consistent. The index is a rebuildable cache - your tags, favourites, ratings and collections are kept in the user data, which is checked separately.");
+    }
     return s;
 }
 } // namespace

@@ -59,7 +59,8 @@ public:
     // separately (AppModel: <= 4 MiB of text, read only after that check) and copied a few times. N17 (ADV-8).
     static constexpr std::uint64_t kBootstrapBudget = 256ull << 20;   // within the owner-approved 800 MB UI budget
     DbResult openSnapshot (const fs::RootRegistry& reg, const std::string& rootId, const std::string& relPath, std::string* walInfo = nullptr,
-                           std::uint64_t budgetBytes = kBootstrapBudget, Fingerprint* fingerprintOut = nullptr);
+                           std::uint64_t budgetBytes = kBootstrapBudget, Fingerprint* fingerprintOut = nullptr,
+                           bool uncommittedTailIgnored = false);   // N20 R24-04: diagnose of the INDEX only (see Diagnose.cpp)
     static DbResult fingerprint (const fs::RootRegistry& reg, const std::string& rootId, const std::string& relPath, Fingerprint& out);
     // Test hooks: called between reading the main file and the -wal; allocation gate (return false = allocation fails)
     static std::function<void()> testBetweenSnapshotReads;

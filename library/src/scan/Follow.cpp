@@ -444,6 +444,13 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Db& ix, FollowRepo
             out.note = "the progress record of an earlier index was dropped (the index was rebuilt)";
             continue;
         }
+        // N20 R23-03 / R24 nit 1: a cancel counts only when something is still pending (a finished apply is never
+        // "paused") - decided cheaply, before the next batch is planned
+        if (ctl.cancelled && ctl.cancelled())
+        {
+            if (s.cursor || ix.scalarInt ("SELECT 1 FROM index_events WHERE id > ? LIMIT 1", { s.last })) out.cancelled = true;
+            return {};
+        }
         if (total < 0)
         {
             const auto from = s.cursor ? std::max (s.last, s.pos) : s.last;
@@ -459,8 +466,6 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Db& ix, FollowRepo
             if (auto r = planBatch (ix, instS, s, budget, mp, bp); ! r.ok) return r;
         }
         if (bp.steps.empty()) return {};
-        // N20 R23-03: a cancel counts only when a next batch would actually run (a finished apply is never "paused")
-        if (ctl.cancelled && ctl.cancelled()) { out.cancelled = true; return {}; }
         // 2. one user-data transaction
         FollowReport part;
         store::Db::Tx tx (u);

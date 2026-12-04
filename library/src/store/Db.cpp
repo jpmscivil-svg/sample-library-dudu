@@ -265,7 +265,7 @@ DbResult Db::fingerprint (const fs::RootRegistry& reg, const std::string& rootId
 }
 
 DbResult Db::openSnapshot (const fs::RootRegistry& reg, const std::string& rootId, const std::string& relPath, std::string* walInfo,
-                           std::uint64_t budget, Fingerprint* fpOut)
+                           std::uint64_t budget, Fingerprint* fpOut, bool uncommittedTailIgnored)
 {
     std::lock_guard<std::recursive_mutex> own (own_);
     close();
@@ -391,24 +391,50 @@ DbResult Db::openSnapshot (const fs::RootRegistry& reg, const std::string& rootI
                 //   - all-zero salts and checksums (frames appended after an in-place rewrite, before COMMIT fixes them);
                 //   - the previous generation (salt1 - 1: frames a restarting write has not yet overwritten or truncated);
                 // a partial frame may end the file (the write the kill cut short). Anything else may be a damaged commit.
+                // N20 R24-01/02: tightened - a zero-salt frame needs a page number and a frame of this generation after the
+                // last commit before it; previous-generation frames only behind at most one commit of this generation; a
+                // full frame of this generation that claims a commit but does not verify only when previous-generation
+                // frames (and nothing else) follow it (SQLite's commit frame header written, its page not yet: the kill
+                // cut a restarting commit).
                 bool claimsCommit = false;
                 {
                     std::uint8_t fh[24];
                     const std::uint64_t lastComplete = before.walSize >= frameSize ? off + ((before.walSize - off) / frameSize - 1) * frameSize : 0;
+                    bool currentSeen = off > lastCommitEnd;                    // verified non-commit frames after the last commit
                     for (std::uint64_t at = off; at + frameSize <= before.walSize; at += frameSize)
                     {
                         if (! wal.readAt (at, fh, 24)) { claimsCommit = true; break; }
-                        const std::uint32_t fs1 = be32 (fh + 8), fs2 = be32 (fh + 12), commitField = be32 (fh + 4);
+                        const std::uint32_t fs1 = be32 (fh + 8), fs2 = be32 (fh + 12), commitField = be32 (fh + 4), pg = be32 (fh);
                         bool zero = true; for (int i = 8; i < 24; ++i) zero &= fh[i] == 0;
-                        const bool current = fs1 == salt1 && fs2 == salt2 && commitField == 0 && at != lastComplete;
-                        const bool previous = fs1 == salt1 - 1u;
-                        if (! (zero || current || previous)) { claimsCommit = true; break; }
+                        const bool thisGen = fs1 == salt1 && fs2 == salt2;
+                        bool ok = false;
+                        if (zero) ok = pg != 0 && currentSeen;
+                        else if (thisGen && commitField == 0) ok = at != lastComplete;
+                        else if (thisGen && commitField != 0)
+                        {   // only if one or more previous-generation frames, and nothing else, follow it
+                            bool prevOnly = at != lastComplete;
+                            for (std::uint64_t n = at + frameSize; prevOnly && n + frameSize <= before.walSize; n += frameSize)
+                            { std::uint8_t nh[24]; if (! wal.readAt (n, nh, 24) || be32 (nh + 8) != salt1 - 1u) prevOnly = false; }
+                            ok = prevOnly;
+                        }
+                        else if (fs1 == salt1 - 1u) ok = commits <= 1;
+                        if (! ok) { claimsCommit = true; break; }
+                        if (thisGen) currentSeen = true;
                     }
                 }
+                if (! claimsCommit && uncommittedTailIgnored)
+                {   // diagnose of the index: read the committed part as SQLite's recovery would (the tail is dropped)
+                    interrupted = true;
+                    info = "wal: " + std::to_string (frames) + " verified frames, " + std::to_string (commits) + " commits applied, then "
+                         + std::to_string (before.walSize - lastCommitEnd) + " bytes of an unfinished write (uncommitted frames only) that are ignored";
+                }
+                else
                 return refuse (SQLITE_CORRUPT, "wal_unverifiable: " + std::to_string (before.walSize - lastCommitEnd)
                                                + " bytes after the last verified commit cannot be proven obsolete (saved roots may be incomplete)"
-                                               + (claimsCommit ? std::string (" [tail: a complete frame does not verify - committed data may be lost]") : std::string (" [tail: uncommitted frames only]")));
+                                               + (relPath.find ("userdata") != std::string::npos ? std::string()
+                                                  : claimsCommit ? std::string (" [tail: a complete frame does not verify - committed data may be lost]") : std::string (" [tail: uncommitted frames only]")));
             }
+            if (! (uncommittedTailIgnored && interrupted && lastCommitEnd != before.walSize && info.find ("unfinished write") != std::string::npos))
             info = "wal: " + std::to_string (frames) + " verified frames, " + std::to_string (commits) + " commits applied, "
                  + (interrupted ? "then an interrupted commit (" + std::to_string (before.walSize - lastCommitEnd) + " bytes) that is ignored (commit-intent record)"
                                 : std::string ("ends with a verified commit"));

@@ -766,7 +766,8 @@ TEST (N20B, R20ScaleRenameIsAppliedInTheBackgroundWithinBudgets)
                             << " discover_idle[" << stats (disc[Idle]) << "] discover_scan[" << stats (disc[Scan]) << "] discover_apply[" << stats (disc[Apply]) << "]"
                             << " lockwait_apply[" << stats (lockWait[Apply]) << "]"
                             << " edit_apply_p95_ms=" << p95of (edit[Apply]) << " edit_apply_max_ms=" << (edit[Apply].empty() ? 0.0 : *std::max_element (edit[Apply].begin(), edit[Apply].end()))
-                            << " edit_outside_apply_max_ms=" << std::max (edit[Idle].empty() ? 0.0 : *std::max_element (edit[Idle].begin(), edit[Idle].end()), edit[Scan].empty() ? 0.0 : *std::max_element (edit[Scan].begin(), edit[Scan].end()))
+                            << " edit_idle_max_ms=" << (edit[Idle].empty() ? 0.0 : *std::max_element (edit[Idle].begin(), edit[Idle].end()))
+                            << " lockwait_apply_p95_ms=" << p95of (lockWait[Apply]) << " lockwait_apply_max_ms=" << (lockWait[Apply].empty() ? 0.0 : *std::max_element (lockWait[Apply].begin(), lockWait[Apply].end()))
                             << " discover_apply_p95_ms=" << p95of (disc[Apply])
                             << " userdata_wal_max_mb=" << (maxWal >> 20) << " scan_completed=" << rep.completed << " error=" << (st.error.empty() ? "none" : st.error) << "\n";
         ::_exit (0);
@@ -781,7 +782,10 @@ TEST (N20B, R20ScaleRenameIsAppliedInTheBackgroundWithinBudgets)
     if (auto p = l.find ("aggregate_peak_mb="); p != std::string::npos) agg = std::atoll (l.c_str() + p + 18);
     if (auto p = l.find ("edit_apply_p95_ms="); p != std::string::npos) p95 = std::atof (l.c_str() + p + 18);
     if (auto p = l.find ("edit_apply_max_ms="); p != std::string::npos) mx = std::atof (l.c_str() + p + 18);
-    double outside = 0; if (auto p = l.find ("edit_outside_apply_max_ms="); p != std::string::npos) outside = std::atof (l.c_str() + p + 26);
+    double idleMax = 0, lwP95 = -1, lwMax = -1;
+    if (auto p = l.find ("edit_idle_max_ms="); p != std::string::npos) idleMax = std::atof (l.c_str() + p + 17);
+    if (auto p = l.find ("lockwait_apply_p95_ms="); p != std::string::npos) lwP95 = std::atof (l.c_str() + p + 22);
+    if (auto p = l.find ("lockwait_apply_max_ms="); p != std::string::npos) lwMax = std::atof (l.c_str() + p + 22);
     if (auto p = l.find ("moved_rows="); p != std::string::npos) moved = std::atoll (l.c_str() + p + 11);
     if (auto p = l.find ("moved_tags="); p != std::string::npos) tagsMoved = std::atoll (l.c_str() + p + 11);
     if (auto p = l.find ("left="); p != std::string::npos) left = std::atoll (l.c_str() + p + 5);
@@ -793,10 +797,13 @@ TEST (N20B, R20ScaleRenameIsAppliedInTheBackgroundWithinBudgets)
     // the message thread stays responsive: an owner edit waits at most about one batch (~50 ms of work + its commit)
     // while the apply runs (the Discover reads use their own connection; their times are reported, CPU-shared on CI)
     CHECK (p95 > 0 && p95 <= 100);
-    // the worst single wait: 300 ms - or, where the machine's storage itself stalls an edit longer when NO apply runs
-    // (shared CI runners: an idle edit took up to 126 ms, one during the scan 397 ms), no more than one ~100 ms batch
-    // beyond that stall (N20: criterion stated when first run on CI, disclosed)
-    CHECK (mx <= std::max (300.0, outside + 100.0));
+    // the worst single wait: 300 ms - or, where this machine's storage stalls an edit even with NOTHING running (the idle
+    // baseline of the same run; shared CI runners), no more than one ~100 ms batch beyond that stall. N20 R24-03: the
+    // baseline is the idle phase only (never the product's own scan load), and the wait the apply itself causes - the
+    // UI's wait for the user-data connection - is asserted on its own.
+    CHECK (mx <= std::max (300.0, idleMax + 100.0));
+    CHECK (lwP95 >= 0 && lwP95 <= 100);
+    CHECK (lwMax >= 0 && lwMax <= std::max (300.0, idleMax + 100.0));
     CHECK (moved == N && tagsMoved == (long long) N * K && left == 0 && cursor == 0);
     fsys::remove_all (base, ec);
 #else
