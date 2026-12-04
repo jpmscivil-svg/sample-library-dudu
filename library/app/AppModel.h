@@ -186,6 +186,7 @@ public:
     // Location scope exists for favourite, protected, tags and collections (rating/archive/labels are audio facts).
     enum class Scope { Audio, Location };
     static std::function<void()> testAfterLocationCheck;   // tests only: runs between the file check and the transaction
+    static std::function<void (const char*)> testRemovalPhase;   // tests only: phases of a source removal (timing on CI)
     EditReport setItemField (const std::vector<DiscoverRow>& rows, ItemField field, int value, Scope scope = Scope::Audio);
     EditReport tagItems (const std::vector<DiscoverRow>& rows, const std::string& tag, bool add, Scope scope = Scope::Audio);
     EditReport collectItems (const std::vector<DiscoverRow>& rows, const std::string& collection, bool add, Scope scope = Scope::Audio);

@@ -6,6 +6,11 @@
 #include "JuceUtil.h"
 #include "kit/Draft.h"
 #include "kit/Export.h"
+#include "AppModel.h"
+#include <atomic>
+#include <chrono>
+#include <mutex>
+#include <thread>
 #include <filesystem>
 #include <fstream>
 
@@ -230,4 +235,33 @@ TEST (L0cKit, SelfContainedExportsCarryNoOwnerLocations)
     const auto ref2 = ex.referencedKit (k, "exp1", "ref-keep.dudukit", true);
     std::ifstream in3 (ref2.mainAbs); std::string t3 ((std::istreambuf_iterator<char> (in3)), std::istreambuf_iterator<char>());
     CHECK (t3.find ("\"location\"") != std::string::npos);
+}
+
+// Diagnostic (B5_04 on Windows CI): where a large source removal spends its time before close() can stop it
+TEST (L0cRemovalTiming, PhasesOfALargeRemovalAndAClose)
+{
+    const auto base = std::filesystem::path (sldt::tempDir ("rm-phases"));
+    sldj::writeAudio (juce::File (juce::String ((base / "Src" / "a.wav").u8string().c_str())), { sldj::noise (2000, 3) }, 48000, 16);
+    app::AppModel m; std::string err;
+    CHECK (m.open ((base / "Data").string(), SLD_PRODUCT_EXE, err));
+    CHECK (m.addSource ((base / "Src").string()).ok);
+    std::string root; for (auto& x : m.roots()) if (x.kind == "source") root = x.id;
+    CHECK (m.scanSource (root).completed);
+    auto t0 = std::chrono::steady_clock::now();
+    auto ms = [&] { return std::to_string ((long long) std::chrono::duration_cast<std::chrono::milliseconds> (std::chrono::steady_clock::now() - t0).count()); };
+    CHECK (m.index().db().run ("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 600000)"
+                               " INSERT INTO files (root_id, rel_path, generation, state) SELECT ?, 'syn/' || x || '.wav', 1, 'present' FROM c", { root }).ok);
+    sldt::note ("insert_ms", ms());
+    std::mutex mu; std::string log;
+    app::AppModel::testRemovalPhase = [&] (const char* p) { std::lock_guard<std::mutex> g (mu); log += std::string (p) + "@" + ms() + " "; };
+    t0 = std::chrono::steady_clock::now();
+    std::atomic<bool> done { false };
+    CHECK (m.startRemoveSource (root, [&] (const fs::Status&) { done.store (true); }));
+    std::this_thread::sleep_for (std::chrono::milliseconds (300));
+    const auto tc = ms();
+    const bool closed = m.close (5000);
+    { std::lock_guard<std::mutex> g (mu); log += "close_called@" + tc + " close_returned@" + ms() + (closed ? " (true)" : " (false)"); }
+    app::AppModel::testRemovalPhase = nullptr;
+    sldt::note ("phases", log);
+    CHECK (closed);
 }

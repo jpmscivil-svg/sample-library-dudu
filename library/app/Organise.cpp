@@ -199,6 +199,7 @@ std::string AppModel::resolveRow (const DiscoverRow& shown, ResolvedRow& now)
 
 // ------------------------------------------------------------------------------------------------- location scope (C2)
 std::function<void()> AppModel::testAfterLocationCheck;
+std::function<void (const char*)> AppModel::testRemovalPhase;
 std::string AppModel::locIdentity (const DiscoverRow& shown, LocIdent& out)
 {
     std::vector<store::Row> rows;

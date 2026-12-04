@@ -523,10 +523,20 @@ fs::Status AppModel::removeSourceImpl (const std::string& rootId)
     { std::lock_guard<std::mutex> g (simMu_); simDirty_ = true; }   // the root's audio leave the similarity index at once
     // B6-01: its quarantine entries and its share of the duplicate groups go FIRST, so even an interrupted removal leaves
     // nothing of it visible (Health, "Duplicates only")
+    auto phase = [] (const char* p) { if (testRemovalPhase) testRemovalPhase (p); };
+    phase ("marked");
     if (auto st = deleteRootQuarantine (rootId); ! st.ok) return st;
-    dropRootFromDuplicates (rootId);                              // bounded by the root's own audio (not a full rebuild)
+    phase ("quarantine");
+    dropRootFromDuplicates (rootId);                              // bounded by the existing duplicate groups (not a full rebuild)
+    phase ("duplicates");
+    // B5_04 on Windows: no WAL checkpoint inside a batch's commit (it cannot be interrupted by close); the index's usual
+    // automatic checkpoint is restored when the batches end, so the next commit checkpoints as before
+    (void) idx_.db().exec ("PRAGMA wal_autocheckpoint = 0");
     bool interrupted = false;
-    if (auto st = deleteRootRows (rootId, interrupted); ! st.ok) return st;
+    const auto rowsSt = deleteRootRows (rootId, interrupted);
+    (void) idx_.db().exec ("PRAGMA wal_autocheckpoint = 1000");
+    phase (interrupted ? "rows_interrupted" : "rows");
+    if (! rowsSt.ok) return rowsSt;
     if (interrupted)
     {
         fs::Status st; st.detail = "interrupted: the source is removed; the rest of its index rows are cleared at the next indexing"; return st;
