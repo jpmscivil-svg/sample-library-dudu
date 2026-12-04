@@ -207,20 +207,29 @@ int main (int argc, char** argv)
                 rq.push_back (msSince (t0));
             }
             put ("LP2_rule_query_50k_tagged_ms", pct (rq));
+            auto& idb = m.index().db();
+            const auto pc0 = idb.scalarInt ("PRAGMA page_count").value_or (0), fl0 = idb.scalarInt ("PRAGMA freelist_count").value_or (0);
             t = Clock::now();
             const auto d = m.describe (1000000);
             put ("describe_analysed", std::to_string (d.described)); put ("describe_s", num (msSince (t) / 1000));
             put ("describe_per_s", num ((double) d.described / std::max (0.001, msSince (t) / 1000)));
-            put ("LP7_vector_bytes_per_audio", num ((double) m.index().db().scalarInt ("SELECT sum (length (json)) FROM audio_descriptors").value_or (0)
-                                                    / std::max<std::int64_t> (1, m.index().db().scalarInt ("SELECT count(*) FROM audio_descriptors").value_or (1))));
-            std::vector<double> sq; const auto pageS = m.discoverPage (allRows, 0, 300);
+            // B3-11: L-P7 is the STORED cost - pages the descriptors took (net of free pages reused), per descriptor
+            const auto nDesc = idb.scalarInt ("SELECT count(*) FROM audio_descriptors").value_or (0);
+            const auto pages = (idb.scalarInt ("PRAGMA page_count").value_or (0) - pc0) - (fl0 - idb.scalarInt ("PRAGMA freelist_count").value_or (0));
+            put ("describe_errors", d.error.empty() ? std::string ("\"none\"") : "\"error\""); put ("descriptors_stored", std::to_string (nDesc));
+            put ("LP7_vector_bytes_per_audio", num ((double) pages * (double) idb.scalarInt ("PRAGMA page_size").value_or (4096) / (double) std::max<std::int64_t> (1, nDesc)));
+            // B3-16: the cold query (the in-memory index rebuild that follows every scan) is reported and gated too, and every
+            // query must succeed with k hits
+            std::vector<double> sq; const auto pageS = m.discoverPage (allRows, 0, 300); int simErrors = 0, simShort = 0; double cold = -1;
             for (int i = 0; i < 150 && ! pageS.empty(); ++i)
             {
                 app::AppModel::SimilarQuery q; q.k = 50; q.sameFamily = i % 3 == 1;
-                const auto t0 = Clock::now(); std::string se; (void) m.similarTo (pageS[(size_t) i % pageS.size()], q, &se);
-                if (i > 0) sq.push_back (msSince (t0));                                   // the first query builds the in-memory index
+                const auto t0 = Clock::now(); std::string se; const auto hits = m.similarTo (pageS[(size_t) i % pageS.size()], q, &se);
+                if (i == 0) cold = msSince (t0); else sq.push_back (msSince (t0));
+                if (! se.empty()) ++simErrors; else if (! q.sameFamily && (int) hits.size() != q.k) ++simShort;
             }
-            put ("LP3_similar_ms", pct (sq));
+            put ("LP3_similar_ms", pct (sq)); put ("LP3_similar_cold_ms", num (cold));
+            put ("similar_errors", std::to_string (simErrors)); put ("similar_short_results", std::to_string (simShort));
             m.index().db().run ("UPDATE container_facts SET facts_version = 1 WHERE rowid % 10 = 0", {});
             t = Clock::now(); const auto u = m.upgradeFacts (1000000);
             put ("facts_upgrade_rows", std::to_string (u.upgraded)); put ("facts_upgrade_per_s", num ((double) u.upgraded / std::max (0.001, msSince (t) / 1000)));

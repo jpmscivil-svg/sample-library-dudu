@@ -1,5 +1,9 @@
 // L0c C7 Health (design D1 C7, D2 4 C7): a read-only overview of what needs the owner's attention. Nothing here writes
 // except resolveOffer (an explicit owner action through the reviewed reattach path).
+#include <cerrno>
+#include <cmath>
+#include <cstdlib>
+#include <algorithm>
 #include "AppModel.h"
 #include "scan/Follow.h"
 #include <chrono>
@@ -76,19 +80,44 @@ AppModel::HealthReport AppModel::health()
     return h;
 }
 
+namespace
+{
+// B3-08: per-key validation - a restored backup is untrusted, so a value is re-checked on every read, not only its size
+bool settingValueValid (const std::string& key, const std::string& v)
+{
+    if (v.size() > 1024) return false;
+    if (key == "ui.gain")
+    {
+        if (v.empty() || v.size() > 32) return false;
+        char* end = nullptr; errno = 0;
+        const double d = std::strtod (v.c_str(), &end);
+        return errno == 0 && end == v.c_str() + v.size() && std::isfinite (d) && d >= 0.0 && d <= 1.0;
+    }
+    if (key == "ui.studio") return v == "0" || v == "1";
+    return true;
+}
+}
+
+double AppModel::gainSetting()
+{
+    const auto v = setting ("ui.gain", "0.7");
+    const double d = std::strtod (v.c_str(), nullptr);
+    return std::isfinite (d) ? std::clamp (d, 0.0, 1.0) : 0.7;
+}
+
 std::string AppModel::setting (const std::string& key, const std::string& fallback)
 {
     if (closed_.load() || key.rfind ("ui.", 0) != 0) return fallback;
     std::vector<store::Row> r;
     if (! ud_.db().query ("SELECT value FROM settings WHERE key = ?", { key }, r).ok || r.empty()) return fallback;
     const auto v = str (r[0][0]);
-    return v.size() <= 1024 ? v : fallback;                      // restored backups are untrusted
+    return settingValueValid (key, v) ? v : fallback;            // restored backups are untrusted (B3-08: per key)
 }
 
 bool AppModel::setSetting (const std::string& key, const std::string& value, std::string& error)
 {
     if (closed_.load()) { error = "closed"; return false; }
-    if (key.rfind ("ui.", 0) != 0 || key.size() > 64 || value.size() > 1024) { error = "bad setting"; return false; }
+    if (key.rfind ("ui.", 0) != 0 || key.size() > 64 || ! settingValueValid (key, value)) { error = "bad setting"; return false; }
     if (auto r = ud_.db().run ("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", { key, value }); ! r.ok)
     { error = r.message; return false; }
     return true;

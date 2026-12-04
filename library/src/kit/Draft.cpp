@@ -166,6 +166,7 @@ bool Draft::load (store::UserData& ud, std::int64_t id, std::vector<DraftIssue>&
     beyondV1_ = (bool) lib.getProperty ("beyondV1", false);
     lib_.clear();
     auto entries = libFromVar (lib.getProperty ("layers", {}));   // v1 drafts kept them at kit level
+    const bool v1Layout = lib.getProperty ("layers", {}).isObject();
     for (auto& kv : rowLib) entries[kv.first] = kv.second;
     for (auto& [k, e] : entries)
     {
@@ -191,6 +192,12 @@ bool Draft::load (store::UserData& ud, std::int64_t id, std::vector<DraftIssue>&
             opBytes_ += op.bytes; ops_.push_back (std::move (op));
         }
     id_ = id; kitDirty_ = false; dirtyPads_.clear(); opsDirty_ = ! deletedSeqs_.empty(); flushRequested_ = false;
+    if (v1Layout)
+    {   // B3-07: a v1 draft is migrated whole on its first save - every used pad's row is rewritten with its library
+        // entries ({"pad","lib"}) before the kit row drops the kit-level "layers"; no untouched pad loses its entries
+        kitDirty_ = true;
+        for (int p = 0; p < sd::kMaxPads; ++p) if (kit_.pads[(size_t) p].used) dirtyPads_.insert (p);
+    }
     return true;
 }
 

@@ -33,7 +33,10 @@ std::string absPathIn (const fs::RootRegistry& reg, const std::string& rootId, c
     const auto r = reg.find (rootId);
     if (! r) return {};
     // B2-21: a relative location only - no absolute path, no drive, no ".." component (a restored backup is untrusted)
-    if (rel.empty() || rel[0] == '/' || rel[0] == '\\' || rel.find (':') != std::string::npos) return {};
+    if (rel.empty() || rel[0] == '/' || rel[0] == '\\') return {};
+#ifdef _WIN32
+    if (rel.find (':') != std::string::npos) return {};          // drive / alternate-stream syntax (B3-14: Windows only)
+#endif
     for (std::size_t a = 0; a <= rel.size(); )
     {
         auto b = rel.find_first_of ("/\\", a); if (b == std::string::npos) b = rel.size();
@@ -109,7 +112,7 @@ void stripLibraryLocations (sd::Kit& kit)
 }
 
 // ================================================================================================= identity
-SampleIdentity identify (worker::WorkerPool& pool, const fs::RootRegistry& reg, const std::string& path, bool withPcm)
+SampleIdentity identify (worker::WorkerPool& pool, const fs::RootRegistry& reg, const std::string& path, bool withPcm, const std::atomic<bool>* cancel)
 {
     SampleIdentity id;
     std::string err;
@@ -117,12 +120,18 @@ SampleIdentity identify (worker::WorkerPool& pool, const fs::RootRegistry& reg, 
     if (! worker::sourceRef (reg, path, src, err)) { id.error = err; return id; }
     // L0c (found by the N19 B session): an exclusive LEASE, waiting for a worker - get() refused when the two-worker cap
     // was held by the audition worker and an idle scan worker of the last indexing ("identity_worker_cap_reached")
-    auto lease = pool.lease ("scan", err, 30000);
+    worker::WorkerPool::Lease lease;
+    for (int waited = 0; ! lease && waited < 30000; waited += 200)       // B3-06: cancellable while waiting for a worker
+    {
+        if (cancel && cancel->load()) { id.error = "cancelled"; return id; }
+        lease = pool.lease ("scan", err, 200);
+    }
     if (! lease) { id.error = err.empty() ? "no_worker" : err; return id; }
     mj::Value req = mj::Value::object();
     req.set ("op", mj::Value::string (withPcm ? "fingerprint" : "hash"));
     for (auto& kv : src.o) req.set (kv.first, kv.second);
-    const auto r = lease.get()->call (req, 0);
+    const auto r = lease.get()->call (req, 0, cancel);
+    if (cancel && cancel->load()) { if (r.fatal()) lease.retire(); id.error = "cancelled"; return id; }
     if (r.fatal()) { lease.retire(); id.error = std::string ("worker_") + worker::kindName (r.kind); return id; }
     if (r.kind != worker::CallResult::Ok) { id.error = r.detail; return id; }
     id.stable = r.result.get ("stable").b;

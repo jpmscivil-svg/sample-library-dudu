@@ -274,7 +274,7 @@ AppModel::EditReport AppModel::locationEdit (const std::vector<DiscoverRow>& row
         return failAll (rep, rows, x.message);
         ++rep.ok;
     }
-    if (auto c = tx.commit(); ! c.ok) { rep.error = c.message; rep.ok = 0; }
+    if (auto c = tx.commit(); ! c.ok) return failAll (rep, rows, c.message);   // B3-18: rolled back - every item gets an outcome
     return rep;
 }
 
@@ -309,7 +309,7 @@ AppModel::EditReport AppModel::setItemField (const std::vector<DiscoverRow>& row
         if (auto x = ud_.db().run (q, { now.pcmId, v, nowMs() }); ! x.ok) return failAll (rep, rows, x.message);   // Tx rolls back
         ++rep.ok;
     }
-    if (auto c = tx.commit(); ! c.ok) { rep.error = c.message; rep.ok = 0; }
+    if (auto c = tx.commit(); ! c.ok) return failAll (rep, rows, c.message);   // B3-18: rolled back - every item gets an outcome
     return rep;
 }
 
@@ -342,7 +342,7 @@ AppModel::EditReport AppModel::tagItems (const std::vector<DiscoverRow>& rows, c
         if (! x.ok) return failAll (rep, rows, x.message);
         ++rep.ok;
     }
-    if (auto c = tx.commit(); ! c.ok) { rep.error = c.message; rep.ok = 0; }
+    if (auto c = tx.commit(); ! c.ok) return failAll (rep, rows, c.message);   // B3-18: rolled back - every item gets an outcome
     return rep;
 }
 
@@ -378,7 +378,7 @@ AppModel::EditReport AppModel::collectItems (const std::vector<DiscoverRow>& row
         if (! x.ok) return failAll (rep, rows, x.message);
         ++rep.ok;
     }
-    if (auto c = tx.commit(); ! c.ok) { rep.error = c.message; rep.ok = 0; }
+    if (auto c = tx.commit(); ! c.ok) return failAll (rep, rows, c.message);   // B3-18: rolled back - every item gets an outcome
     return rep;
 }
 
@@ -400,7 +400,8 @@ AppModel::EditReport AppModel::setLabel (const std::vector<DiscoverRow>& rows, c
                                    { now.pcmId, family, role, articulation.empty() ? store::Value() : store::Value (articulation), nowMs() }); ! x.ok) return failAll (rep, rows, x.message);
         ++rep.ok;
     }
-    if (auto c = tx.commit(); ! c.ok) { rep.error = c.message; rep.ok = 0; }
+    if (auto c = tx.commit(); ! c.ok) return failAll (rep, rows, c.message);   // B3-18: rolled back - every item gets an outcome
+    if (rep.ok) { std::lock_guard<std::mutex> g (simMu_); simDirty_ = true; }   // B3-03: the family partition follows your labels
     return rep;
 }
 
@@ -417,7 +418,8 @@ AppModel::EditReport AppModel::clearLabel (const std::vector<DiscoverRow>& rows)
         if (auto x = ud_.db().run ("DELETE FROM label_override WHERE pcm_id = ?", { now.pcmId }); ! x.ok) return failAll (rep, rows, x.message);
         ++rep.ok;
     }
-    if (auto c = tx.commit(); ! c.ok) { rep.error = c.message; rep.ok = 0; }
+    if (auto c = tx.commit(); ! c.ok) return failAll (rep, rows, c.message);   // B3-18: rolled back - every item gets an outcome
+    if (rep.ok) { std::lock_guard<std::mutex> g (simMu_); simDirty_ = true; }   // B3-03: the family partition follows your labels
     return rep;
 }
 

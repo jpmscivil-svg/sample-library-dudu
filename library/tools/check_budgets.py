@@ -35,7 +35,12 @@ gate("L-P13 idle CPU (%)", b["LP13_idle_cpu_percent"], "< 1", b["LP13_idle_cpu_p
 # L0c/L0d (D5)
 if "LP3_similar_ms" in b:
     gate("L-P3 similarity p95 (ms, real descriptors, global + family)", b["LP3_similar_ms"]["p95"], "<= 150 over >= 100", b["LP3_similar_ms"]["p95"] <= 150 and b["LP3_similar_ms"]["n"] >= 100)
-    gate("L-P7 vector bytes per audio", b["LP7_vector_bytes_per_audio"], "<= 256", b["LP7_vector_bytes_per_audio"] <= 256)
+    gate("L-P7 vector bytes per audio (stored pages per descriptor)", b["LP7_vector_bytes_per_audio"], "<= 256", b["LP7_vector_bytes_per_audio"] <= 256)
+    # B3-16: the figures above must come from real work - every file analysed, every query answered with k hits
+    gate("similarity analysis complete", (b["describe_analysed"], b["descriptors_stored"], b["describe_errors"]), "analysed == stored > 0, no error",
+         int(b["describe_analysed"]) > 0 and int(b["describe_analysed"]) == int(b["descriptors_stored"]) and b["describe_errors"] == "none")
+    gate("similarity queries answered", (b["similar_errors"], b["similar_short_results"]), "0 errors, 0 short", int(b["similar_errors"]) == 0 and int(b["similar_short_results"]) == 0)
+    gate("L-P3 cold similarity query incl. index rebuild (ms)", b["LP3_similar_cold_ms"], "<= 2000", b["LP3_similar_cold_ms"] <= 2000)
     gate("L-P2 rule query p95 with 50k tagged (ms)", b["LP2_rule_query_50k_tagged_ms"]["p95"], "<= 100", b["LP2_rule_query_50k_tagged_ms"]["p95"] <= 100 and b["LP2_rule_query_50k_tagged_ms"]["n"] >= 100)
     report("similarity analysis rate (files/s)", b.get("describe_per_s"))
     report("facts upgrade rate (rows/s)", b.get("facts_upgrade_per_s"))

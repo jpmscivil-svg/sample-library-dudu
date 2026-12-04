@@ -20,6 +20,7 @@ namespace sld::similarity
 {
 constexpr int kDescriptorVersion = 1;
 constexpr int kDims = 32;
+constexpr float kMaxAbsValue = 1.0e4f;   // every element computeDescriptor produces is a bounded log / ratio (B3-09)
 using Vec = std::array<float, kDims>;
 enum Aspect { Timbre = 0, Envelope = 1, Pitch = 2, kAspects = 3 };
 int aspectOf (int dim);                                   // dim -> aspect
@@ -31,7 +32,13 @@ std::string encode (const Vec& v);                         // base64 of 32 littl
 bool decode (const std::string& s, Vec& v);                // strict; refuses non-finite values
 
 struct Weights { float timbre = 1.0f, envelope = 1.0f, pitch = 1.0f; };
-struct Hit { std::int64_t key = 0; float distance = 0; std::array<float, kAspects> share {}; };   // share sums to 1
+// share sums to 1; at distance 0 (`identical`: a bit-identical descriptor, e.g. an inverted copy) the shares are equal
+struct Hit { std::int64_t key = 0; float distance = 0; std::array<float, kAspects> share {}; bool identical = false; };
+
+// B3-11: the stored form - 129 bytes as hex (bound with unhex(?) and read with hex(vec)): 32 little-endian floats and a
+// partial flag. fromStoredHex validates exactly as decode() does (bounded, finite, exact length).
+std::string toStoredHex (const Vec& v, bool partial);
+bool fromStoredHex (const std::string& hex, Vec& v, bool* partial = nullptr);
 
 class Index
 {
@@ -44,7 +51,7 @@ public:
     std::vector<Hit> query (const Vec& q, int k, const Weights& w, std::int64_t excludeKey = -1, int familyId = -1) const;
 private:
     std::vector<std::int64_t> keys_; std::vector<Vec> vecs_; std::vector<int> family_;
-    Vec mean_ {}, inv_ {}; bool ready_ = false;
+    std::array<double, kDims> mean_ {}, inv_ {}; bool ready_ = false;
     std::vector<Vec> z_;
 };
 } // namespace sld::similarity

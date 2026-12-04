@@ -113,6 +113,7 @@ public:
     // a plain-text file the owner may send: versions, worker status, health advice and the shell's recent messages; it
     // is written only into the data root (reports/), never sent anywhere (no network code exists).
     std::string setting (const std::string& key, const std::string& fallback);
+    double gainSetting();                                       // ui.gain, validated 0..1 (fallback 0.7)
     bool setSetting (const std::string& key, const std::string& value, std::string& error);
     std::string writeErrorReport (const std::vector<std::string>& recentMessages, std::string& error);   // returns the data-root path
     // resolves a re-attach offer (accept = restore the departed item's data at its location, never over other content)
@@ -160,10 +161,12 @@ public:
     // outside the library) is analysed by a worker too - nothing is parsed in this process.
     struct DescribeReport { int described = 0, skippedChanged = 0, failed = 0, remaining = 0; bool cancelled = false; std::string error; };
     DescribeReport describe (int maxItems, std::function<void (int done, int total)> onProgress = {});
-    struct SimilarHit { DiscoverRow row; float distance = 0; std::array<float, 3> share {}; };   // share: timbre, envelope, pitch
+    struct SimilarHit { DiscoverRow row; float distance = 0; std::array<float, 3> share {}; bool identical = false; };   // share: timbre, envelope, pitch; identical: same descriptor
     struct SimilarQuery { int k = 20; float timbre = 1, envelope = 1, pitch = 1; bool sameFamily = false; };
     std::vector<SimilarHit> similarTo (const DiscoverRow& row, const SimilarQuery& q, std::string* error = nullptr);
-    std::vector<SimilarHit> similarToFile (const std::string& absPath, const SimilarQuery& q, std::string* error = nullptr);
+    // B3-05: waits at most leaseWaitMs for a free worker ("busy" otherwise); `cancel` stops the wait and the analysis
+    std::vector<SimilarHit> similarToFile (const std::string& absPath, const SimilarQuery& q, std::string* error = nullptr,
+                                           const std::atomic<bool>* cancel = nullptr, int leaseWaitMs = 500);
 
     // ---- L0c C3 Organise (design D2 4.2/4.3) ---------------------------------------------------------------------------
     // Edits name the rows the owner SAW (id + the PcmId shown). Default scope is the audio (PcmId): an edit lands on the
@@ -248,9 +251,12 @@ private:
     FactsUpgradeReport upgradeFactsImpl (int maxItems, std::function<void (int, int)> onProgress);
     DescribeReport describeImpl (int maxItems, std::function<void (int, int)> onProgress);
     bool ensureSimilarityIndex (std::string& error);
-    std::vector<SimilarHit> similarHits (const similarity::Vec& v, std::int64_t excludePcmKey, const std::string& family, const SimilarQuery& q);
+    std::vector<SimilarHit> similarHits (const similarity::Vec& v, std::int64_t excludePcmKey, int familyId, const SimilarQuery& q);
     std::mutex simMu_; similarity::Index simIndex_; bool simDirty_ = true;
     std::vector<std::string> simPcm_; std::map<std::string, int> simFamilies_;
+    std::vector<int> simFamOf_;
+    std::vector<std::string> simUnreadable_;                    // B3-17: stored descriptors that did not decode (dropped by the next describe)
+    std::mutex cursorMu_; std::string describeCursor_, factsCursor_;   // B3-04: resumable passes (next run starts after these)                                 // B3-03: each key's EFFECTIVE family (your label first)
     std::string resolveRow (const DiscoverRow& shown, ResolvedRow& now);   // "" = still the row that was shown
     struct LocIdent { ResolvedRow now; std::string dir; std::int64_t vol = 0, hi = 0, lo = 0, size = 0, mt = 0, ct = 0; bool weak = false; std::string why; };
     std::string locIdentity (const DiscoverRow& shown, LocIdent& out);    // resolveRow + the index's identity values

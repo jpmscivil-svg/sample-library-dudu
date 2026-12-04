@@ -27,7 +27,8 @@ LayerIds identifyPlan (const organise::KitPlan& plan, const std::vector<organise
         for (const auto& pl : pp.layers)
         {
             if (cancel && cancel->load()) { ids.cancelled = true; return ids; }
-            row.push_back (identify (pool, reg, absPathIn (reg, rootId, items[(size_t) pl.item].rel), true));   // C2: re-identified now
+            row.push_back (identify (pool, reg, absPathIn (reg, rootId, items[(size_t) pl.item].rel), true, cancel));   // C2: re-identified now
+            if (cancel && cancel->load()) { ids.cancelled = true; return ids; }       // B3-06: a cancel during the call
         }
         ids.perPad.push_back (std::move (row));
     }

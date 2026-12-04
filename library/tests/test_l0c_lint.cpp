@@ -16,17 +16,19 @@ namespace fsys = std::filesystem;
 TEST (L0cLint, SourceFilesAreOpenedOnlyThroughTheReviewedPrimitives)
 {
     const auto lib = fsys::path (__FILE__).parent_path().parent_path();
-    const auto& call = sldt::fileCallPattern();            // widened after review B2-14
     // file -> { allowed sites, what they touch }
+    // counts are CALLS (B3-12), with the pattern widened by review B3-12; every new site below was reviewed
     const std::map<std::string, std::pair<int, const char*>> allowed {
-        { "app/AppModel.cpp",       { 15, "the DATA root only (existence/emptiness checks at open; backups/ listing and reading); path helpers" } },
-        { "app/Diagnose.cpp",       { 23, "the DATA root and an owner-chosen restore TARGET (never a source); data-file headers; path helpers" } },
-        { "app/Main.cpp",           {  2, "console handles (freopen_s of stdout/stderr for --diagnose/--selftest on Windows)" } },
-        { "src/kit/Export.cpp",     {  6, "own scratch/exported files (hashOwnFile/fileProducer), STAGED export files; path joining; sources via beneathProducer" } },
-        { "src/store/Db.cpp",       { 36, "the library's own SQLite files and WAL/intent sidecars in the DATA root (link/reparse checks); path helpers" } },
+        { "app/AppModel.cpp",       { 23, "the DATA root only (existence/emptiness checks at open; backups/ listing, dates and reading); path helpers; the fsys alias" } },
+        { "app/Diagnose.cpp",       { 28, "the DATA root and an owner-chosen restore TARGET (never a source); data-file headers; path helpers; the fsys alias" } },
+        { "app/Main.cpp",           {  6, "console handles (freopen_s of stdout/stderr for --diagnose/--selftest on Windows); TextEditor::setReadOnly (UI, not a file)" } },
+        { "src/kit/Draft.cpp",      {  1, "Draft::remove - a user-data row delete (SQL), not a file call" } },
+        { "src/kit/Export.cpp",     {  7, "own scratch/exported files (hashOwnFile/fileProducer), STAGED export files; path joining; sources via beneathProducer; the fsys alias" } },
+        { "src/store/Db.cpp",       { 40, "the library's own SQLite files and WAL/intent sidecars in the DATA root (link/reparse checks; WriteFile on the intent sidecar handle); path helpers" } },
         { "src/store/Stores.cpp",   {  2, "UserData/Index open (SQLite files in the DATA root)" } },
+        { "src/worker/Ipc.cpp",     {  1, "WriteFile on the worker PIPE handle (Windows), not a file" } },
         { "src/worker/WorkerHost.cpp", { 2, "/proc (Linux worker memory accounting)" } },
-        { "src/worker/WorkerMain.cpp", { 4, "test-only write probe (scratch dir) and /dev/null; sources via openReadBeneath" } } };
+        { "src/worker/WorkerMain.cpp", { 7, "test-only write probe (scratch dir) and /dev/null; WriteFile on the reply PIPE (Windows); sources via openReadBeneath" } } };
     std::map<std::string, int> found;
     for (const char* dir : { "app", "src" })
         for (auto& e : fsys::recursive_directory_iterator (lib / dir))
@@ -40,7 +42,7 @@ TEST (L0cLint, SourceFilesAreOpenedOnlyThroughTheReviewedPrimitives)
             {
                 auto s = line.find_first_not_of (" \t");
                 if (s != std::string::npos && line.compare (s, 2, "//") == 0) continue;
-                if (std::regex_search (line, call)) ++found[rel];
+                if (const int n = sldt::fileCallCount (line)) found[rel] += n;   // B3-12: calls, not lines
             }
         }
     CHECK (! found.empty());                                                  // the scan itself works

@@ -419,7 +419,10 @@ fs::Status AppModel::removeSource (const std::string& rootId)
     // and its index rows (a cache) are dropped; its user data is KEPT (re-attachable by restoring the source). The root
     // stays registered and PROTECTED (nothing of the library is ever written inside it). No file is touched.
     if (closed_.load()) return fs::Status::fail ("closed");
-    if (scanRunning_.load()) return fs::Status::fail ("busy", "indexing is running");
+    // B3-19: may run on a job thread (the shell does); it holds the indexing slot, so no scan / describe starts meanwhile,
+    // and close() waits for it like for a scan
+    { bool idle = false; if (! scanRunning_.compare_exchange_strong (idle, true)) return fs::Status::fail ("busy", "indexing is running"); }
+    struct Release { AppModel* m; ~Release() { { std::lock_guard<std::mutex> g (m->lifeMu_); m->scanRunning_.store (false); } m->lifeCv_.notify_all(); } } release { this };
     const auto r = reg_.find (rootId);
     if (! r || r->kind != fs::RootKind::Source) return fs::Status::fail ("not_a_source");
     if (applyStatus().running) return fs::Status::fail ("busy", "index changes are being applied - try again when they are done");   // B2-17
@@ -593,10 +596,10 @@ bool AppModel::close (int deadlineMs)
 bool AppModel::startScan (const std::vector<std::string>& rootIds, std::function<void (const scan::Progress&)> onProgress,
                           std::function<void (const std::string&)> onDone)
 {
-    if (closed_.load() || scanRunning_.load() || rootIds.empty()) return false;
-    if (scanThread_.joinable()) scanThread_.join();             // the previous scan has ended (scanRunning_ is false)
+    if (closed_.load() || rootIds.empty()) return false;
+    { bool idle = false; if (! scanRunning_.compare_exchange_strong (idle, true)) return false; }   // B3-19: one owner of the slot (scan or source removal)
+    if (scanThread_.joinable()) scanThread_.join();             // the previous scan has ended (it released the slot)
     beginIndexing();
-    scanRunning_.store (true);
     scanThread_ = std::thread ([this, rootIds, onProgress = std::move (onProgress), onDone = std::move (onDone)]
     {
         std::string summary;
@@ -639,11 +642,23 @@ AppModel::FactsUpgradeReport AppModel::upgradeFactsImpl (int maxItems, std::func
 {
     FactsUpgradeReport rep;
     const std::int64_t want = store::kFactsVersion;
+    // B3-04 (same shape as describe): resume after the previous run's last content hash and wrap around, so content
+    // that fails every time never blocks the rest
+    const std::string sel = "SELECT f.content_hash, f.root_id, f.rel_path, f.fs_volume, f.fs_id_hi, f.fs_id_lo, f.size, f.mtime_ns, f.ctime_ns"
+                            " FROM container_facts c JOIN files f ON f.content_hash = c.content_hash AND f.state = 'present' AND f.weak_id = 0"
+                            " WHERE c.facts_version < ?";
     std::vector<store::Row> rows;
-    if (auto q = discover_.query ("SELECT f.content_hash, f.root_id, f.rel_path, f.fs_volume, f.fs_id_hi, f.fs_id_lo, f.size, f.mtime_ns, f.ctime_ns"
-                                  " FROM container_facts c JOIN files f ON f.content_hash = c.content_hash AND f.state = 'present' AND f.weak_id = 0"
-                                  " WHERE c.facts_version < ? GROUP BY c.content_hash ORDER BY c.content_hash LIMIT ?", { want, (std::int64_t) std::max (0, maxItems) }, rows); ! q.ok)
+    std::string cursor; { std::lock_guard<std::mutex> g (cursorMu_); cursor = factsCursor_; }
+    const auto limit = (std::int64_t) std::max (0, maxItems);
+    if (auto q = discover_.query (sel + " AND c.content_hash > ? GROUP BY c.content_hash ORDER BY c.content_hash LIMIT ?", { want, cursor, limit }, rows); ! q.ok)
     { rep.error = "index: " + q.message; return rep; }
+    if ((std::int64_t) rows.size() < limit && ! cursor.empty())
+    {
+        std::vector<store::Row> more;
+        if (auto q = discover_.query (sel + " AND c.content_hash <= ? GROUP BY c.content_hash ORDER BY c.content_hash LIMIT ?", { want, cursor, limit - (std::int64_t) rows.size() }, more); ! q.ok)
+        { rep.error = "index: " + q.message; return rep; }
+        for (auto& m : more) rows.push_back (std::move (m));
+    }
     auto i64 = [] (const store::Value& v) { return std::holds_alternative<std::int64_t> (v) ? std::get<std::int64_t> (v) : (std::int64_t) 0; };
     auto str = [] (const store::Value& v) { return std::holds_alternative<std::string> (v) ? std::get<std::string> (v) : std::string(); };
     int done = 0;
@@ -651,6 +666,7 @@ AppModel::FactsUpgradeReport AppModel::upgradeFactsImpl (int maxItems, std::func
     {
         if (closed_.load() || cancelRequested_.load()) { rep.cancelled = true; break; }
         const auto hash = str (r[0]), rootId = str (r[1]), rel = str (r[2]);
+        { std::lock_guard<std::mutex> g (cursorMu_); factsCursor_ = hash; }
         const auto root = reg_.find (rootId);
         mj::Value req = mj::Value::object(); std::string err;
         if (! root || ! worker::sourceRef (reg_, root->path + "/" + rel, req, err)) { ++rep.failed; continue; }

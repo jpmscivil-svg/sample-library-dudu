@@ -7,6 +7,7 @@
 //    ASSETS root and never under the data root / caches / scratch / temp, and its ContentHash (and PcmId when recorded)
 //    is re-computed by a scan worker and compared. Any failure blocks the export.
 #pragma once
+#include <atomic>
 #include "fs/SafeWriter.h"
 #include "worker/WorkerHost.h"
 #include "sd/Presets.h"
@@ -21,7 +22,9 @@ struct Issue { std::string where, code, detail; };
 // ------------------------------------------------------------------------------------------------ identity via worker
 struct SampleIdentity { bool ok = false; std::string contentHash, pcmId, status, error; bool stable = false; };
 // Asks a scan worker of the pool for ContentHash (+ PcmId when withPcm). Never parses audio in this process.
-SampleIdentity identify (worker::WorkerPool& pool, const fs::RootRegistry& reg, const std::string& path, bool withPcm);
+// B3-06: `cancel` (optional) is observed while waiting for a worker (200 ms slices) and stops a running call (error "cancelled")
+SampleIdentity identify (worker::WorkerPool& pool, const fs::RootRegistry& reg, const std::string& path, bool withPcm,
+                         const std::atomic<bool>* cancel = nullptr);
 
 // ------------------------------------------------------------------------------------------------ assets
 struct AssetRef { std::string rel, absPath, contentHash; bool reused = false; };

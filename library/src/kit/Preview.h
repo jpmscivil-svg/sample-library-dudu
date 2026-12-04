@@ -67,6 +67,7 @@ public:
     std::size_t budget() const { return kAuditionTotalBytes - kMinAuditionCacheBytes; }   // the preview's maximum share
     // device lifecycle (message thread): prepare only while stopped
     void setDeviceRunning (bool running) { running_.store (running); }
+    bool deviceRunning() const { return running_.load(); }   // B3-02: producers skip notes nobody would hear now
     bool prepare (double rate, int maxBlock, std::string& error);
     // B2-01: a load first shrinks the audition cache to what the load cannot use (beginLoad, message thread); publish()
     // or endLoad() (cancel / failure) gives it back. load() = beginLoad + loadPreview with the current kit kept.
@@ -86,7 +87,7 @@ public:
     void renderAdd (float* const* out, int numChannels, int n) noexcept;
     // message thread timer (250 ms): frees retired snapshots
     void tick();
-    struct Stats { std::uint64_t notesDropped = 0, midiDeferred = 0, blocks = 0; int voices = 0; bool auxSummed = true; };
+    struct Stats { std::uint64_t notesDropped = 0, staleDropped = 0, midiDeferred = 0, blocks = 0; int voices = 0; bool auxSummed = true; };
     Stats stats() const;
     sd::Engine& engine() { return *engine_; }
 private:
@@ -107,7 +108,7 @@ private:
     std::atomic<std::uint32_t> w_ { 0 }, r_ { 0 };
     std::mutex producerMu_;                                   // producers only (non-real-time threads)
     juce::MidiBuffer midi_;
-    std::atomic<std::uint64_t> dropped_ { 0 }, deferred_ { 0 }, blocks_ { 0 };
+    std::atomic<std::uint64_t> dropped_ { 0 }, staleDropped_ { 0 }, deferred_ { 0 }, blocks_ { 0 };
     double clockMs_ = 0;
 };
 } // namespace sld::kit

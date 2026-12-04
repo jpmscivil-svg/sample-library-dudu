@@ -345,6 +345,14 @@ ALTER TABLE files ADD COLUMN label_path TEXT;
 ALTER TABLE files ADD COLUMN label_ver INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX files_label ON files (label_family, label_role);
 CREATE INDEX files_label_ver ON files (label_ver);
+)SQL" },
+        { 14, R"SQL(
+-- L0d review B3-11 (L-P7 <= 256 B per audio, measured in pages): one descriptor is a 129-byte BLOB (32 little-endian
+-- floats + a partial flag) in a WITHOUT ROWID table (the key is stored once). Descriptors are a cache: the previous
+-- JSON rows are dropped and recomputed by the next describe pass.
+DROP TABLE audio_descriptors;
+CREATE TABLE audio_descriptors (pcm_id TEXT NOT NULL, descriptor_version INTEGER NOT NULL, vec BLOB NOT NULL,
+  PRIMARY KEY (pcm_id, descriptor_version)) WITHOUT ROWID;
 )SQL" } };
     return steps;
 }
@@ -959,6 +967,8 @@ DbResult UserData::importJson (const std::string& json, const RestoreLimits& lim
     if (auto fk = db_.scalarInt ("SELECT count(*) FROM pragma_foreign_key_check"); ! fk || *fk != 0) return { false, 0, "foreign_key_violation" };
     // N20 R5-02: a restore replaces all user data - the owner-edit times of the previous content no longer apply
     if (auto r = db_.exec ("DELETE FROM location_edits"); ! r.ok) return r;
+    // B3-13: 'system_write' is internal and transaction-local; a backup that carries it must not silence the edit log
+    if (auto r = db_.exec ("DELETE FROM settings WHERE key = 'system_write'"); ! r.ok) return r;
     if (auto c = tx.commit(); ! c.ok) return c;
     return db_.verifyFiles();
 }

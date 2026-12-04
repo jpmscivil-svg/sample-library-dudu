@@ -166,6 +166,12 @@ bool KitPreview::prepare (double rate, int maxBlock, std::string& error)
     ptrL_.resize ((size_t) sd::kNumOutputs); ptrR_.resize ((size_t) sd::kNumOutputs);
     for (int o = 0; o < sd::kNumOutputs; ++o) { ptrL_[(size_t) o] = bufL_[(size_t) o].data(); ptrR_[(size_t) o] = bufR_[(size_t) o].data(); }
     midi_.clear(); midi_.ensureSize ((size_t) kMaxEventsPerBlock * 16);
+    {   // B3-02: notes queued while no device ran (MIDI input, groove) are stale: they never fire as a burst on start
+        std::lock_guard<std::mutex> g (producerMu_);
+        const auto w = w_.load (std::memory_order_acquire), r = r_.load (std::memory_order_relaxed);
+        if (w != r) staleDropped_.fetch_add (w - r, std::memory_order_relaxed);
+        r_.store (w, std::memory_order_release);                 // no consumer runs here (the device is stopped)
+    }
     engine_->prepare (rate, maxBlock);
     engine_->lifecycleReset();
     prepared_.store (true);
@@ -173,8 +179,11 @@ bool KitPreview::prepare (double rate, int maxBlock, std::string& error)
 }
 
 void KitPreview::beginLoad()
-{   // B2-01: while a kit loads, kept + new samples may reach the preview's whole share: the cache gives it up first
-    cache_.setBudget (kAuditionTotalBytes - budget() - retiredBytes());
+{   // B2-01: while a kit loads, kept + new samples may reach the preview's whole share: the cache gives it up first.
+    // The load's own budget already subtracts the retired samples (budget() - retired), so the preview side holds at
+    // most max (budget(), pinned + retired). B3-01: saturating - never a size_t wrap.
+    const auto held = std::max (budget(), pinned_ + retiredBytes());
+    cache_.setBudget (held < kAuditionTotalBytes ? kAuditionTotalBytes - held : 0);
 }
 
 void KitPreview::endLoad() { applyCacheBudget(); }   // a cancelled / failed load: the cache gets its share back
@@ -279,7 +288,7 @@ void KitPreview::tick()
 
 KitPreview::Stats KitPreview::stats() const
 {
-    Stats s; s.notesDropped = dropped_.load(); s.midiDeferred = deferred_.load(); s.blocks = blocks_.load(); s.voices = engine_->activeVoices();
+    Stats s; s.notesDropped = dropped_.load(); s.staleDropped = staleDropped_.load(); s.midiDeferred = deferred_.load(); s.blocks = blocks_.load(); s.voices = engine_->activeVoices();
     return s;
 }
 } // namespace sld::kit

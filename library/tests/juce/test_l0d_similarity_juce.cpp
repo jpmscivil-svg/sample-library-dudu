@@ -39,7 +39,7 @@ TEST (L0dSimilarityJuce, NeighboursComeFromWorkerDescriptorsAndAnOutsideReferenc
     const auto d = m.describe (100);
     sldt::note ("describe", std::to_string (d.described) + " analysed, " + std::to_string (d.remaining) + " left, " + std::to_string (d.failed) + " failed");
     CHECK (d.described == 18); CHECK (d.remaining == 0); CHECK (d.failed == 0);
-    CHECK (m.index().db().scalarInt ("SELECT max (length (json)) FROM audio_descriptors").value_or (999) <= 256);   // L-P7
+    CHECK (m.index().db().scalarInt ("SELECT max (length (vec)) FROM audio_descriptors").value_or (999) == 129);   // L-P7 (B3-11: a 129-byte BLOB; pages gated by the bench)
     app::AppModel::DiscoverFilter f; f.text = "k0";
     const auto rows = m.discoverPage (f, 0, 5);
     CHECK (rows.size() == 1);

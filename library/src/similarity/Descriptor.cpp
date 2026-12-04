@@ -36,7 +36,7 @@ void fft (std::vector<std::complex<double>>& a)
             }
     }
 }
-float fin (double x) { return std::isfinite (x) ? (float) x : 0.0f; }
+float fin (double x) { return std::isfinite (x) ? (float) std::clamp (x, -(double) kMaxAbsValue, (double) kMaxAbsValue) : 0.0f; }
 } // namespace
 
 int aspectOf (int dim) { return dim < 16 ? Timbre : dim < 24 ? Envelope : Pitch; }
@@ -138,26 +138,65 @@ bool decode (const std::string& s, Vec& v)
     {
         std::uint32_t u = 0; for (int k = 0; k < 4; ++k) u |= (std::uint32_t) (unsigned char) raw[(size_t) (i * 4 + k)] << (8 * k);
         float f; std::memcpy (&f, &u, 4);
-        if (! std::isfinite (f)) return false;
+        if (! std::isfinite (f) || std::abs (f) > kMaxAbsValue) return false;   // B3-09: outside what computeDescriptor produces
         v[(size_t) i] = f;
     }
     return true;
 }
 
-void Index::finalise()
+std::string toStoredHex (const Vec& v, bool partial)
 {
+    static const char* hx = "0123456789ABCDEF";
+    std::string out; out.reserve ((kDims * 4 + 1) * 2);
+    for (int i = 0; i < kDims; ++i)
+    {
+        std::uint32_t u; std::memcpy (&u, &v[(size_t) i], 4);
+        for (int k = 0; k < 4; ++k) { const auto b = (unsigned) (u >> (8 * k)) & 0xffu; out += hx[b >> 4]; out += hx[b & 15]; }
+    }
+    out += '0'; out += partial ? '1' : '0';
+    return out;
+}
+
+bool fromStoredHex (const std::string& hex, Vec& v, bool* partial)
+{
+    if (hex.size() != (size_t) (kDims * 4 + 1) * 2) return false;
+    auto nib = [] (char c) -> int { return c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10 : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1; };
+    unsigned char b[kDims * 4 + 1];
+    for (size_t i = 0; i < sizeof b; ++i)
+    {
+        const int h = nib (hex[2 * i]), l = nib (hex[2 * i + 1]);
+        if (h < 0 || l < 0) return false;
+        b[i] = (unsigned char) (h * 16 + l);
+    }
+    if (b[kDims * 4] > 1) return false;
+    Vec t;
+    for (int i = 0; i < kDims; ++i)
+    {
+        std::uint32_t u = 0; for (int k = 0; k < 4; ++k) u |= (std::uint32_t) b[i * 4 + k] << (8 * k);
+        float f; std::memcpy (&f, &u, 4);
+        if (! std::isfinite (f) || std::abs (f) > kMaxAbsValue) return false;
+        t[(size_t) i] = f;
+    }
+    v = t;
+    if (partial) *partial = b[kDims * 4] == 1;
+    return true;
+}
+
+void Index::finalise()
+{   // B3-09: statistics and z-scores in double (rows are bounded by decode, but no float overflow either way)
     const auto n = vecs_.size();
     mean_.fill (0); inv_.fill (0);
     if (n == 0) { z_.clear(); ready_ = true; return; }
-    for (auto& x : vecs_) for (int d = 0; d < kDims; ++d) mean_[(size_t) d] += x[(size_t) d] / (float) n;
     for (int d = 0; d < kDims; ++d)
     {
-        double var = 0; for (auto& x : vecs_) { const double e = x[(size_t) d] - mean_[(size_t) d]; var += e * e; }
+        double m = 0; for (auto& x : vecs_) m += (double) x[(size_t) d];
+        m /= (double) n; mean_[(size_t) d] = m;
+        double var = 0; for (auto& x : vecs_) { const double e = (double) x[(size_t) d] - m; var += e * e; }
         const double sd = std::sqrt (var / (double) n);
-        inv_[(size_t) d] = sd > 1e-6 ? (float) (1.0 / sd) : 0.0f;          // a constant dimension carries no information
+        inv_[(size_t) d] = sd > 1e-6 && std::isfinite (sd) ? 1.0 / sd : 0.0;   // a constant dimension carries no information
     }
     z_.resize (n);
-    for (std::size_t i = 0; i < n; ++i) for (int d = 0; d < kDims; ++d) z_[i][(size_t) d] = (vecs_[i][(size_t) d] - mean_[(size_t) d]) * inv_[(size_t) d];
+    for (std::size_t i = 0; i < n; ++i) for (int d = 0; d < kDims; ++d) z_[i][(size_t) d] = (float) (((double) vecs_[i][(size_t) d] - mean_[(size_t) d]) * inv_[(size_t) d]);
     ready_ = true;
 }
 
@@ -165,18 +204,22 @@ std::vector<Hit> Index::query (const Vec& q, int k, const Weights& w, std::int64
 {
     std::vector<Hit> out;
     if (! ready_ || k <= 0) return out;
-    Vec zq; for (int d = 0; d < kDims; ++d) zq[(size_t) d] = (q[(size_t) d] - mean_[(size_t) d]) * inv_[(size_t) d];
+    Vec zq; for (int d = 0; d < kDims; ++d) zq[(size_t) d] = (float) (((double) q[(size_t) d] - mean_[(size_t) d]) * inv_[(size_t) d]);
     std::array<int, kAspects> used {}; for (int d = 0; d < kDims; ++d) if (inv_[(size_t) d] > 0) ++used[(size_t) aspectOf (d)];
     const std::array<float, kAspects> wa { w.timbre, w.envelope, w.pitch };
     std::vector<Hit> all; all.reserve (z_.size());
     for (std::size_t i = 0; i < z_.size(); ++i)
     {
         if (keys_[i] == excludeKey || (familyId >= 0 && family_[i] != familyId)) continue;
-        std::array<float, kAspects> part {};
-        for (int d = 0; d < kDims; ++d) { const float e = z_[i][(size_t) d] - zq[(size_t) d]; part[(size_t) aspectOf (d)] += e * e; }
+        std::array<double, kAspects> part {};
+        for (int d = 0; d < kDims; ++d) { const double e = (double) z_[i][(size_t) d] - (double) zq[(size_t) d]; part[(size_t) aspectOf (d)] += e * e; }
         Hit h; h.key = keys_[i];
-        for (int a = 0; a < kAspects; ++a) { part[(size_t) a] = used[(size_t) a] ? wa[(size_t) a] * part[(size_t) a] / (float) used[(size_t) a] : 0.0f; h.distance += part[(size_t) a]; }
-        for (int a = 0; a < kAspects; ++a) h.share[(size_t) a] = h.distance > 0 ? part[(size_t) a] / h.distance : 0.0f;
+        double dist = 0;
+        for (int a = 0; a < kAspects; ++a) { part[(size_t) a] = used[(size_t) a] ? (double) wa[(size_t) a] * part[(size_t) a] / (double) used[(size_t) a] : 0.0; dist += part[(size_t) a]; }
+        if (! std::isfinite (dist)) continue;                                // B3-09: never an inf / NaN result
+        h.distance = (float) dist;
+        if (dist > 0) for (int a = 0; a < kAspects; ++a) h.share[(size_t) a] = (float) (part[(size_t) a] / dist);
+        else { h.identical = true; for (int a = 0; a < kAspects; ++a) h.share[(size_t) a] = 1.0f / (float) kAspects; }   // B3-10: identical descriptors
         all.push_back (h);
     }
     const auto kk = std::min<std::size_t> ((std::size_t) k, all.size());
