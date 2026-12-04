@@ -9,6 +9,7 @@
 #include <ctime>
 #include <map>
 #include <filesystem>
+#include <fstream>
 
 namespace sld::app
 {
@@ -414,7 +415,73 @@ std::string AppModel::backup (std::string& error)
     char stamp[32]; const std::time_t t = std::time (nullptr); std::strftime (stamp, sizeof stamp, "%Y%m%dT%H%M%SZ", std::gmtime (&t));
     std::string rel;
     if (auto r = ud_.writeBackup (*writer_, "data", stamp, rel); ! r.ok) { error = r.message; return {}; }
+    if (std::string d; ! verifyBackup (rel, d)) { error = "backup_written_but_invalid: " + rel + ": " + d; return {}; }
     return rel;
+}
+
+namespace
+{
+bool readDataFile (const fsys::path& p, std::string& out, std::uint64_t cap)
+{
+    std::error_code ec; const auto n = fsys::file_size (p, ec);
+    if (ec || n > cap) return false;
+    std::ifstream in (p, std::ios::binary); out.resize ((size_t) n);
+    return n == 0 || (bool) in.read (out.data(), (std::streamsize) n);
+}
+store::DbResult validateBackupText (const std::string& json)
+{
+    store::UserData probe;
+    if (auto r = probe.openInMemory(); ! r.ok) return r;
+    return probe.importJson (json, {}, true);
+}
+} // namespace
+
+bool AppModel::verifyBackup (const std::string& rel, std::string& detail)
+{
+    if (closed_.load()) { detail = "closed"; return false; }
+    if (rel.find ("..") != std::string::npos || rel.rfind ("backups/", 0) != 0) { detail = "not_a_backup_path"; return false; }
+    std::string json;
+    if (! readDataFile (fsys::u8path (dataDir_) / fsys::u8path (rel), json, store::RestoreLimits().maxBytes)) { detail = "unreadable_or_too_large"; return false; }
+    const auto r = validateBackupText (json);
+    detail = r.ok ? (r.message.empty() ? "valid" : "valid (" + r.message + ")") : r.message;
+    return r.ok;
+}
+
+std::string AppModel::autoBackup (bool force, std::string& error)
+{
+    if (closed_.load()) { error = "closed"; return {}; }
+    const auto changes = ud_.db().totalChanges();
+    if (! force && changes == lastAutoChanges_) return {};
+    std::string json;
+    if (auto r = ud_.exportJson (json); ! r.ok) { error = r.message; return {}; }
+    if (auto v = validateBackupText (json); ! v.ok) { error = "export_invalid_not_written: " + v.message; return {}; }
+    std::int64_t slot = 0;
+    { std::vector<store::Row> rows; if (ud_.db().query ("SELECT value FROM settings WHERE key = 'auto_backup_slot'", {}, rows).ok && ! rows.empty())
+          if (auto* s = std::get_if<std::string> (&rows[0][0])) slot = std::atoll (s->c_str()) % kAutoBackupSlots; }
+    const std::string rel = "backups/auto-" + std::to_string (slot) + ".json";
+    if (auto w = ud_.writeValidatedSlot (*writer_, "data", rel, json); ! w.ok) { error = w.message; return {}; }
+    if (auto u = ud_.db().run ("INSERT INTO settings (key, value) VALUES ('auto_backup_slot', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                               { std::to_string ((slot + 1) % kAutoBackupSlots) }); ! u.ok) { error = u.message; return {}; }
+    lastAutoChanges_ = ud_.db().totalChanges();
+    return rel;
+}
+
+std::vector<AppModel::BackupInfo> AppModel::listBackups()
+{
+    std::vector<BackupInfo> out;
+    if (closed_.load()) return out;
+    std::error_code ec;
+    for (auto it = fsys::directory_iterator (fsys::u8path (dataDir_) / "backups", ec); ! ec && it != fsys::directory_iterator(); it.increment (ec))
+    {
+        if (! it->is_regular_file (ec) || it->path().extension() != ".json") continue;
+        BackupInfo b; b.rel = "backups/" + [&] { const auto u = it->path().filename().u8string(); return std::string (u.begin(), u.end()); }();
+        b.bytes = (std::int64_t) it->file_size (ec);
+        b.modified = (std::int64_t) it->last_write_time (ec).time_since_epoch().count();
+        b.automatic = b.rel.rfind ("backups/auto-", 0) == 0;
+        out.push_back (b);
+    }
+    std::sort (out.begin(), out.end(), [] (const BackupInfo& a, const BackupInfo& b) { return a.modified > b.modified; });
+    return out;
 }
 
 std::string AppModel::workerStatus()

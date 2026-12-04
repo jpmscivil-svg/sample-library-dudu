@@ -140,8 +140,24 @@ int run (const fsys::path& base, const std::string& exe, bool negativeControl)
 }
 } // namespace
 
+namespace n19b
+{
+int digest (const std::string& dir, const std::string& out);
+int usnStart (const std::string& dir, const std::string& out);
+int usnEnd (const std::string& startFile, const std::string& dir, const std::string& out);
+int setup (const std::string& base);
+int run (const std::string& base, const std::string& exe);
+}
+
 int main (int argc, char** argv)
 {
+    // N19 §6 B (design D2 4.6): the controlled Windows source-protection run (see N19B.cpp)
+    const std::string mode = argc >= 2 ? argv[1] : "";
+    if (mode == "--n19b-setup" && argc >= 3) return n19b::setup (argv[2]);
+    if (mode == "--n19b-digest" && argc >= 4) return n19b::digest (argv[2], argv[3]);
+    if (mode == "--n19b-usn-start" && argc >= 4) return n19b::usnStart (argv[2], argv[3]);
+    if (mode == "--n19b-usn-end" && argc >= 5) return n19b::usnEnd (argv[2], argv[3], argv[4]);
+    if (mode == "--n19b-run" && argc >= 4) return n19b::run (argv[2], argv[3]);
     if (argc >= 3 && std::string (argv[1]) == "--setup") return setup (fsys::path (std::u8string ((const char8_t*) argv[2])));
     if (argc >= 4 && std::string (argv[1]) == "--run")
         return run (fsys::path (std::u8string ((const char8_t*) argv[2])), argv[3], argc >= 5 && std::string (argv[4]) == "--negative-control");

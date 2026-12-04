@@ -95,13 +95,15 @@ SampleIdentity identify (worker::WorkerPool& pool, const fs::RootRegistry& reg, 
     std::string err;
     mj::Value src = mj::Value::object();
     if (! worker::sourceRef (reg, path, src, err)) { id.error = err; return id; }
-    auto* w = pool.get ("scan", err);
-    if (! w) { id.error = err; return id; }
+    // L0c (found by the N19 B session): an exclusive LEASE, waiting for a worker - get() refused when the two-worker cap
+    // was held by the audition worker and an idle scan worker of the last indexing ("identity_worker_cap_reached")
+    auto lease = pool.lease ("scan", err, 30000);
+    if (! lease) { id.error = err.empty() ? "no_worker" : err; return id; }
     mj::Value req = mj::Value::object();
     req.set ("op", mj::Value::string (withPcm ? "fingerprint" : "hash"));
     for (auto& kv : src.o) req.set (kv.first, kv.second);
-    const auto r = w->call (req, 0);
-    if (r.fatal()) { pool.retire (w); id.error = std::string ("worker_") + worker::kindName (r.kind); return id; }
+    const auto r = lease.get()->call (req, 0);
+    if (r.fatal()) { lease.retire(); id.error = std::string ("worker_") + worker::kindName (r.kind); return id; }
     if (r.kind != worker::CallResult::Ok) { id.error = r.detail; return id; }
     id.stable = r.result.get ("stable").b;
     if (withPcm)

@@ -22,6 +22,9 @@ int schemaVersion (Db& db);
 const std::vector<Migration>& userDataMigrations();
 const std::vector<Migration>& indexMigrations();
 const std::vector<std::string>& userDataTables();     // every table that holds user data (backup scope)
+std::vector<std::string> userDataTablesAt (int version);   // L0c (B1-06): the backup scope of an older schema version
+bool columnInVersion (const std::string& table, const std::string& column, int version);
+std::string hashBackupTable (const mj::Value& table);    // tests: a backup table's manifest digest
 
 struct RestoreLimits
 {
@@ -50,6 +53,7 @@ public:
     static DbResult backupTable (const std::string& json, const std::string& table, std::vector<std::string>& columns, std::vector<mj::Value>& rows);
     // Writes a new backup file data/backups/userdata-<stamp>.json via SafeWriter (never overwrites).
     DbResult writeBackup (const fs::SafeWriter& w, const std::string& dataRootId, const std::string& stamp, std::string& outRel);
+    DbResult writeValidatedSlot (const fs::SafeWriter& w, const std::string& dataRootId, const std::string& rel, const std::string& json);
     // Deterministic digest of all user-data rows (used by tests to prove nothing was lost or changed).
     std::string contentDigest();
     // N20 bounded saves (design v2 4.2): at most one applier of index events per store (the UI thread's synchronous

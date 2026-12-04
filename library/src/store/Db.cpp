@@ -888,6 +888,7 @@ DbResult Db::run (const std::string& sql, const Row& params)
     std::vector<Row> ignore; return query (sql, params, ignore);
 }
 
+std::int64_t Db::totalChanges() const { std::lock_guard<std::recursive_mutex> own (own_); return db_ ? (std::int64_t) sqlite3_total_changes64 (db_) : 0; }
 std::int64_t Db::lastInsertId() const { std::lock_guard<std::recursive_mutex> own (own_); return db_ ? (std::int64_t) sqlite3_last_insert_rowid (db_) : 0; }
 
 std::optional<std::int64_t> Db::scalarInt (const std::string& sql, const Row& params)

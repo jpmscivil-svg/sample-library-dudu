@@ -60,7 +60,19 @@ public:
     fs::Status setAssets (const std::string& path);    // must be outside the app folder and the data root
     fs::Status addExport (const std::string& path);
     std::vector<RootRow> roots();
+    // L0c C9 (D2 4.5): a manual backup is written (streamed, never replacing anything) and then VERIFIED - read back and
+    // checked by the restore's own validation in a private in-memory store. A written backup that fails verification is
+    // kept and reported (error starts with "backup_written_but_invalid"); it is never counted as a good backup.
     std::string backup (std::string& error);           // returns the backup file (relative to the data root)
+    // A backup file of the data root (e.g. "backups/auto-3.json") checked exactly as a restore would check it.
+    bool verifyBackup (const std::string& rel, std::string& detail);
+    // Rolling automatic backups: 10 slots backups/auto-0..9.json, the oldest replaced. The new content is validated
+    // BEFORE it replaces a slot (an invalid export replaces nothing, so the newest valid backup always stays). Without
+    // `force`, nothing is written unless the user data changed since the last automatic backup. Returns the slot file.
+    std::string autoBackup (bool force, std::string& error);
+    static constexpr int kAutoBackupSlots = 10;
+    struct BackupInfo { std::string rel; std::int64_t bytes = 0; std::int64_t modified = 0; bool automatic = false; };
+    std::vector<BackupInfo> listBackups();
     std::string workerStatus();                         // selfcheck of a scan worker, one line
 
     // ---- L0b WP5: indexing, Discover, audition --------------------------------------------------------------------
@@ -140,6 +152,7 @@ private:
     store::Db::Checkpoint lastCheckpoint_;
     std::string bootWal_;
     std::string startNote_;
+    std::int64_t lastAutoChanges_ = -1;
     std::atomic<bool> closed_ { false }, scanRunning_ { false };
     std::thread scanThread_;
     std::mutex lifeMu_; std::condition_variable lifeCv_;

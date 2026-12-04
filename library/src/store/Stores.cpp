@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <set>
@@ -145,14 +146,63 @@ CREATE TRIGGER le_user_del7 AFTER DELETE ON location_user WHEN NOT EXISTS (SELEC
   INSERT INTO location_edits (location, kind, ref, at, deleted) VALUES (OLD.location, 'prot', 0, CAST (ROUND ((julianday ('now') - 2440587.5) * 86400000.0) AS INTEGER), 1)
     ON CONFLICT (location, kind, ref) DO UPDATE SET at = excluded.at, deleted = excluded.deleted;
 END;
+)SQL" },
+        { 8, R"SQL(
+-- L0c (design D2 4.4/4.5, C0): Kit Builder drafts, label overrides, MIDI profiles, grouping edits, removed roots.
+-- Size caps keep every backed-up value far below the restore's per-value limit (1 MiB, design review B1-01).
+ALTER TABLE roots ADD COLUMN removed_at INTEGER;           -- a removed source: unregistered, its user data kept
+CREATE TABLE kit_drafts (id INTEGER PRIMARY KEY, name TEXT NOT NULL, kit_json TEXT NOT NULL CHECK (length (kit_json) <= 262144),
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE kit_draft_pads (draft_id INTEGER NOT NULL REFERENCES kit_drafts(id) ON DELETE CASCADE,
+  pad INTEGER NOT NULL CHECK (pad BETWEEN 0 AND 127), json TEXT NOT NULL CHECK (length (json) <= 262144), PRIMARY KEY (draft_id, pad));
+-- undo history: NOT owner authority, NOT in the backup (bounded per op; pruned per draft by the app)
+CREATE TABLE kit_ops (draft_id INTEGER NOT NULL REFERENCES kit_drafts(id) ON DELETE CASCADE, seq INTEGER NOT NULL,
+  op_json TEXT NOT NULL CHECK (length (op_json) <= 65536), PRIMARY KEY (draft_id, seq));
+CREATE TABLE label_override (pcm_id TEXT PRIMARY KEY, family TEXT NOT NULL, role TEXT NOT NULL, articulation TEXT,
+  at INTEGER NOT NULL);
+CREATE TABLE profiles (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, dudumap_json TEXT NOT NULL CHECK (length (dudumap_json) <= 262144),
+  role_bindings_json TEXT NOT NULL CHECK (length (role_bindings_json) <= 262144), updated_at INTEGER NOT NULL);
+CREATE TABLE grouping_edits (group_key TEXT PRIMARY KEY, json TEXT NOT NULL CHECK (length (json) <= 262144), at INTEGER NOT NULL);
+-- the identity an edit was made against (location-scoped edits, design D2 4.2): NOT in the backup, like location_edits
+CREATE TABLE edit_identity (location TEXT NOT NULL, kind TEXT NOT NULL, identity_json TEXT NOT NULL, at INTEGER NOT NULL,
+  PRIMARY KEY (location, kind));
 )SQL" } };
     return steps;
+}
+
+// L0c (design D2 4.5, review B1-06): what each schema version's backup contains, explicitly. A backup of an older
+// version has exactly the tables and columns of THAT version; on restore the newer tables stay empty and the newer
+// columns take their defaults. Unknown tables or columns are still refused.
+namespace
+{
+struct AddedTable { const char* table; int version; };
+const AddedTable kAddedTables[] = { { "kit_drafts", 8 }, { "kit_draft_pads", 8 }, { "label_override", 8 }, { "profiles", 8 }, { "grouping_edits", 8 } };
+struct AddedColumn { const char* table; const char* column; int version; };
+const AddedColumn kAddedColumns[] = { { "roots", "removed_at", 8 } };
+} // namespace
+constexpr int kOldestRestorableVersion = 4;                 // N20 R4-03: v4..v7 share one table layout
+std::vector<std::string> userDataTablesAt (int version)
+{
+    std::vector<std::string> out;
+    for (const auto& t : userDataTables())
+    {
+        bool later = false;
+        for (const auto& a : kAddedTables) if (t == a.table && a.version > version) later = true;
+        if (! later) out.push_back (t);
+    }
+    return out;
+}
+bool columnInVersion (const std::string& table, const std::string& column, int version)
+{
+    for (const auto& a : kAddedColumns) if (table == a.table && column == a.column && a.version > version) return false;
+    return true;
 }
 
 const std::vector<std::string>& userDataTables()
 {
     static const std::vector<std::string> t { "meta", "item_user", "location_user", "collections", "collection_items", "tags", "item_tags",
-                                              "saved_searches", "roots", "settings", "history", "reattach_offers", "invalid_publications" };
+                                              "saved_searches", "roots", "settings", "history", "reattach_offers", "invalid_publications",
+                                              "kit_drafts", "kit_draft_pads", "label_override", "profiles", "grouping_edits" };   // + L0c v8
     return t;
 }
 
@@ -417,17 +467,23 @@ struct TableHasher
     std::string finish() { put ("]}"); return h.finishHex(); }
 };
 // the stored table, streamed in rowid pages
-DbResult streamTable (Db& db, const std::string& t, TableHasher& th)
+DbResult streamTable (Db& db, const std::string& t, TableHasher& th, const std::vector<std::string>* only = nullptr)
 {
     std::vector<std::string> cols;
     { std::vector<Row> none; if (auto r = db.query ("SELECT * FROM " + t + " LIMIT 0", {}, none, &cols); ! r.ok) return r; }
+    std::string sel = "*";
+    if (only)
+    {   // L0c: a backup of an older version is hashed over exactly its own columns (names from the fixed schema)
+        cols = *only; sel.clear();
+        for (size_t i = 0; i < cols.size(); ++i) sel += (i ? "," : "") + std::string ("\"") + cols[i] + "\"";
+    }
     th.begin (cols);
     std::int64_t after = std::numeric_limits<std::int64_t>::min(); bool first = true;
     for (;;)
     {
         std::vector<Row> page;
         // N20 R6-09: the first page includes the lowest possible rowid (INT64_MIN), later pages continue after the last
-        if (auto r = db.query ("SELECT rowid, * FROM " + t + (first ? " WHERE rowid >= ?" : " WHERE rowid > ?") + " ORDER BY rowid LIMIT 4096", { after }, page); ! r.ok) return r;
+        if (auto r = db.query ("SELECT rowid, " + sel + " FROM " + t + (first ? " WHERE rowid >= ?" : " WHERE rowid > ?") + " ORDER BY rowid LIMIT 4096", { after }, page); ! r.ok) return r;
         first = false;
         if (page.empty()) break;
         for (auto& row : page) th.row (row, 1);
@@ -436,6 +492,16 @@ DbResult streamTable (Db& db, const std::string& t, TableHasher& th)
     return {};
 }
 } // namespace
+
+// L0c: the digest a backup's manifest holds for one table (columns + rows), by the same hasher the restore uses
+std::string hashBackupTable (const mj::Value& table)
+{
+    TableHasher th; std::vector<std::string> cn;
+    for (auto& c : table.get ("columns").a) cn.push_back (c.s);
+    th.begin (cn);
+    for (auto& r : table.get ("rows").a) { Row row; for (auto& x : r.a) row.push_back (fromJson (x)); th.row (row); }
+    return th.finish();
+}
 
 DbResult UserData::exportJson (std::string& out)
 {
@@ -731,15 +797,16 @@ DbResult UserData::importJson (const std::string& json, const RestoreLimits& lim
     mj::Value format, store, ver, manifest;
     if (! small ("format", format) || format.s != "sld-userdata-backup") return { false, 0, "not_a_backup" };
     if (! small ("store", store) || store.s != "userdata") return { false, 0, "wrong_store" };
-    // N20 R4-03: versions from kSameTablesSince on differ only by indexes - their backups have this exact table layout
-    constexpr int kSameTablesSince = 4;
-    if (! small ("schema_version", ver) || ver.type != mj::Type::Int || ver.i > version_ || ver.i < std::min (version_, kSameTablesSince))
+    // L0c (B1-06): any version from kOldestRestorableVersion to the current one, each with its own exact table manifest
+    if (! small ("schema_version", ver) || ver.type != mj::Type::Int || ver.i > version_ || ver.i < std::min (version_, kOldestRestorableVersion))
         return { false, 0, "schema_version_mismatch" };
+    const int bver = (int) ver.i;
+    auto colsAt = [&] (const std::string& t) { std::vector<ColInfo> c; for (auto& x : tableColumns (db_, t)) if (columnInVersion (t, x.name, bver)) c.push_back (x); return c; };
     if (! small ("manifest", manifest)) manifest = mj::Value();
     const auto* tablesSpan = spanOf (keys, "tables");
     Spans tables;
     if (tablesSpan) { JScan ts (json, tablesSpan->first); if (! ts.members (tables)) return { false, 0, "backup_parse_error: " + ts.err }; }
-    const auto& names = userDataTables();
+    const auto names = userDataTablesAt (bver);
     if (! tablesSpan || manifest.type != mj::Type::Object || tables.size() != names.size() || manifest.o.size() != names.size())
         return { false, 0, "table_set_mismatch" };
     std::uint64_t totalRows = 0;
@@ -750,7 +817,7 @@ DbResult UserData::importJson (const std::string& json, const RestoreLimits& lim
     std::unique_ptr<Db::Tx> probeTx;
     if (validateOnly)
     {
-        for (const auto& t : names) { std::vector<std::string> cn; for (auto& c : tableColumns (db_, t)) cn.push_back (c.name); cc.prepare (db_, t, cn); }
+        for (const auto& t : names) { std::vector<std::string> cn; for (auto& c : colsAt (t)) cn.push_back (c.name); cc.prepare (db_, t, cn); }
         cc.noteParents (db_);
         if (auto r = db_.exec ("PRAGMA foreign_keys=OFF"); ! r.ok) return r;          // checked by ConstraintCheck instead
         probeTx = std::make_unique<Db::Tx> (db_);
@@ -766,7 +833,7 @@ DbResult UserData::importJson (const std::string& json, const RestoreLimits& lim
         const auto* csp = spanOf (parts, "columns"); const auto* rsp = spanOf (parts, "rows");
         mj::Value jc; std::string e;
         if (! csp || ! rsp || ! mj::parse (json.substr (csp->first, csp->second - csp->first), jc, e) || jc.type != mj::Type::Array) return { false, 0, "bad_table: " + t };
-        auto cols = tableColumns (db_, t);
+        auto cols = colsAt (t);
         if (cols.empty() || jc.a.size() != cols.size()) return { false, 0, "column_mismatch: " + t };
         for (size_t i = 0; i < cols.size(); ++i)
             if (jc.a[i].type != mj::Type::String || jc.a[i].s != cols[i].name) return { false, 0, "column_mismatch: " + t };
@@ -842,6 +909,9 @@ DbResult UserData::importJson (const std::string& json, const RestoreLimits& lim
     // N20 R5-02: restoring rows is not an owner edit - the location tables (restored before `settings`) are written with
     // the transaction-local 'system_write' flag, which is removed just before `settings` itself is restored
     if (auto r = db_.exec ("INSERT INTO settings (key, value) VALUES ('system_write', '1')"); ! r.ok) return r;
+    for (const auto& t : userDataTables())                     // L0c: a table newer than the backup stays empty
+        if (std::find (names.begin(), names.end(), t) == names.end())
+            if (auto n = db_.scalarInt ("SELECT count(*) FROM " + t); ! n || *n != 0) return { false, 0, "restore_target_not_empty: " + t };
     for (size_t ti = 0; ti < names.size(); ++ti)
     {
         const auto& t = names[ti];
@@ -869,7 +939,8 @@ DbResult UserData::importJson (const std::string& json, const RestoreLimits& lim
     for (const auto& t : names)
     {
         TableHasher th;                                                    // N20 R5-03: streamed in rowid pages
-        if (auto r = streamTable (db_, t, th); ! r.ok) return r;
+        std::vector<std::string> only; for (auto& c : colsAt (t)) only.push_back (c.name);
+        if (auto r = streamTable (db_, t, th, &only); ! r.ok) return r;
         if (th.finish() != manifest.get (t).s) return { false, 0, "restored_content_mismatch: " + t };
     }
     if (auto fk = db_.scalarInt ("SELECT count(*) FROM pragma_foreign_key_check"); ! fk || *fk != 0) return { false, 0, "foreign_key_violation" };
@@ -879,12 +950,34 @@ DbResult UserData::importJson (const std::string& json, const RestoreLimits& lim
     return db_.verifyFiles();
 }
 
+namespace
+{
+// L0c C9 (B1-26): the backup text is streamed into SafeWriter (no second copy of a document of up to 448 MiB)
+fs::Producer stringProducer (const std::string& text)
+{
+    auto pos = std::make_shared<size_t> (0);
+    return [&text, pos] (std::uint8_t* buf, size_t cap) -> long long
+    {
+        const size_t n = std::min (cap, text.size() - *pos);
+        std::memcpy (buf, text.data() + *pos, n); *pos += n; return (long long) n;
+    };
+}
+} // namespace
+
 DbResult UserData::writeBackup (const fs::SafeWriter& w, const std::string& dataRootId, const std::string& stamp, std::string& outRel)
 {
     std::string json;
     if (auto r = exportJson (json); ! r.ok) return r;
     outRel = "backups/userdata-" + stamp + ".json";
-    auto wr = w.createNew (dataRootId, outRel, std::vector<std::uint8_t> (json.begin(), json.end()));
+    auto wr = w.createNewStream (dataRootId, outRel, stringProducer (json));
+    if (! wr.status.ok) return { false, 0, "backup_write_failed: " + wr.status.error + " " + wr.status.detail };
+    return {};
+}
+
+DbResult UserData::writeValidatedSlot (const fs::SafeWriter& w, const std::string& dataRootId, const std::string& rel, const std::string& json)
+{
+    // L0c C9: an automatic backup replaces its slot only with content already validated (the caller validated `json`)
+    auto wr = w.replaceOwnStream (dataRootId, rel, stringProducer (json));
     if (! wr.status.ok) return { false, 0, "backup_write_failed: " + wr.status.error + " " + wr.status.detail };
     return {};
 }

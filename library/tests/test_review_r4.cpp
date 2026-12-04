@@ -314,7 +314,25 @@ TEST (ReviewR4, Version4BackupStillImportsAfterTheIndexOnlyMigration)
     CHECK (a.db().run ("INSERT INTO tags (id, name) VALUES (1, 'kept')", {}).ok);
     std::string json; CHECK (a.exportJson (json).ok);
     mj::Value v; std::string e; CHECK (mj::parse (json, v, e));
-    auto with = [&] (int ver) { mj::Value x = v; x.set ("schema_version", mj::Value::integer (ver)); return mj::write (x); };
+    // L0c (disclosed fixture change, D2 4.5): since user-data v8 the current layout is no longer the v4 one, so the v4
+    // backup is built as a v4 backup really is: the tables added after v4 (empty here) and roots.removed_at (NULL here)
+    // are removed, and the roots digest is recomputed with the store's own table hasher. The assertions are unchanged.
+    auto member = [] (mj::Value& obj, const std::string& k) -> mj::Value& { for (auto& kv : obj.o) if (kv.first == k) return kv.second; static mj::Value none; return none; };
+    auto erase = [] (mj::Value& obj, const std::string& k) { for (auto it = obj.o.begin(); it != obj.o.end(); ++it) if (it->first == k) { obj.o.erase (it); return; } };
+    auto with = [&] (int ver)
+    {
+        mj::Value x = v; x.set ("schema_version", mj::Value::integer (ver));
+        if (ver < 8)
+        {
+            auto& tables = member (x, "tables"); auto& man = member (x, "manifest");
+            for (auto* t : { "kit_drafts", "kit_draft_pads", "label_override", "profiles", "grouping_edits" }) { erase (tables, t); erase (man, t); }
+            auto& roots = member (tables, "roots"); auto& cols = member (roots, "columns").a;
+            size_t k = 0; while (k < cols.size() && cols[k].s != "removed_at") ++k;
+            if (k < cols.size()) { cols.erase (cols.begin() + (long) k); for (auto& r : member (roots, "rows").a) r.a.erase (r.a.begin() + (long) k); }
+            member (man, "roots") = mj::Value::string (store::hashBackupTable (roots));
+        }
+        return mj::write (x);
+    };
     { store::UserData b; CHECK (b.open (reg, "b", "v4.sqlite").ok); const auto r = b.importJson (with (4)); sldt::note ("v4", r.ok ? "accepted" : r.message); CHECK (r.ok);
       CHECK_EQ (b.db().scalarInt ("SELECT count(*) FROM tags WHERE name = 'kept'").value_or (-1), (std::int64_t) 1); }
     { store::UserData b; CHECK (b.open (reg, "b", "v3.sqlite").ok); CHECK (! b.importJson (with (3)).ok); }

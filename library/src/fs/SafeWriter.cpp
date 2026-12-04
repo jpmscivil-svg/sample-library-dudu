@@ -1322,6 +1322,8 @@ WriteResult SafeWriter::createNewStream (const std::string& rootId, const std::s
 { std::vector<CreatedDir> d; auto r = writeImpl (reg_, rootId, rel, p, expectSha, false, testHook, &d); recordWrite (rootId, r, d); return r; }
 WriteResult SafeWriter::replaceOwn (const std::string& rootId, const std::string& rel, const std::vector<std::uint8_t>& bytes) const
 { std::vector<CreatedDir> d; auto r = writeImpl (reg_, rootId, rel, vectorProducer (bytes), {}, true, testHook, &d); recordWrite (rootId, r, d); return r; }
+WriteResult SafeWriter::replaceOwnStream (const std::string& rootId, const std::string& rel, const Producer& p) const
+{ std::vector<CreatedDir> d; auto r = writeImpl (reg_, rootId, rel, p, {}, true, testHook, &d); recordWrite (rootId, r, d); return r; }
 
 #else
 // ================================================================ POSIX implementation (openat/O_NOFOLLOW)
@@ -2287,6 +2289,8 @@ WriteResult SafeWriter::createNewStream (const std::string& rootId, const std::s
 { std::vector<CreatedDir> d; auto r = writeImpl (reg_, rootId, rel, p, expectSha, false, testHook, &d); recordWrite (rootId, r, d); return r; }
 WriteResult SafeWriter::replaceOwn (const std::string& rootId, const std::string& rel, const std::vector<std::uint8_t>& bytes) const
 { std::vector<CreatedDir> d; auto r = writeImpl (reg_, rootId, rel, vectorProducer (bytes), {}, true, testHook, &d); recordWrite (rootId, r, d); return r; }
+WriteResult SafeWriter::replaceOwnStream (const std::string& rootId, const std::string& rel, const Producer& p) const
+{ std::vector<CreatedDir> d; auto r = writeImpl (reg_, rootId, rel, p, {}, true, testHook, &d); recordWrite (rootId, r, d); return r; }
 #endif
 
 bool identityChainProven (const std::string& path, bool parentOfNewFolder) { return identityChainProvenImpl (path, parentOfNewFolder); }

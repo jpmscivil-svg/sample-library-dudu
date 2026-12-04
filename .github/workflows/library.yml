@@ -314,6 +314,43 @@ jobs:
           python library\tools\check_negative_control.py out\write-monitor-negative\write-monitor-procmon.json | Tee-Object out\write-monitor-negative-control.txt
           if ($LASTEXITCODE -ne 0) { throw "negative control: unexpected offences" }
           exit 0
+      - name: N19 B controlled source-protection run (change journal + digests + Process Monitor)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # N19 §6 B (design D2 4.6): the PRODUCT model (AppModel) over a synthetic NTFS source tree; allowlist decision
+          # by library/tools/n19b_check.py (PASS / FAIL / INVALID); every input and the report are uploaded
+          $FR = (Get-ChildItem build -Recurse -Filter sld_fullrun.exe | Select-Object -First 1).FullName
+          $P = (Get-ChildItem build -Recurse -Filter SampleLibraryDudu.exe | Select-Object -First 1).FullName
+          $base = Join-Path $env:GITHUB_WORKSPACE "n19b\base"
+          $o = Join-Path $env:GITHUB_WORKSPACE "out\n19b"; New-Item -ItemType Directory -Force $o | Out-Null
+          & $FR --n19b-setup $base | Out-Host
+          $vol = (Get-Item $base).PSDrive.Name + ":"
+          $env_txt = @("image $env:ImageOS $env:ImageVersion", "commit $env:GITHUB_SHA", "volume $vol")
+          $env_txt += (fsutil fsinfo ntfsinfo $vol | Out-String)
+          $env_txt += (fsutil usn queryjournal $vol 2>&1 | Out-String)
+          $env_txt += (fsutil behavior query disablelastaccess | Out-String)
+          try { $env_txt += ("Defender real-time protection: " + (Get-MpComputerStatus).RealTimeProtectionEnabled) } catch { $env_txt += "Defender state unavailable" }
+          $env_txt | Out-File "$o\env.txt"
+          & $FR --n19b-digest "$base\Samples" "$o\digest-before.json"; if ($LASTEXITCODE -ne 0) { throw "digest before" }
+          & $FR --n19b-usn-start "$base\Samples" "$o\usn-start.json"; if ($LASTEXITCODE -ne 0) { Get-Content "$o\usn-start.json"; throw "usn start" }
+          $pml = "$o\n19b.pml"; $csv = "$o\n19b-procmon.csv"
+          Start-Process pm\Procmon64.exe -ArgumentList '/AcceptEula','/Quiet','/Minimized','/BackingFile',$pml
+          & pm\Procmon64.exe /AcceptEula /WaitForIdle | Out-Null
+          & $FR --n19b-run $base $P | Tee-Object "$o\session.txt" | Out-Host
+          $rc = $LASTEXITCODE
+          Start-Sleep -Seconds 3
+          & pm\Procmon64.exe /AcceptEula /Terminate | Out-Null
+          Start-Sleep -Seconds 3
+          Start-Process pm\Procmon64.exe -ArgumentList '/AcceptEula','/Quiet','/OpenLog',$pml,'/SaveAs',$csv -Wait
+          Remove-Item $pml -ErrorAction SilentlyContinue
+          & $FR --n19b-usn-end "$o\usn-start.json" "$base\Samples" "$o\usn.json"
+          & $FR --n19b-digest "$base\Samples" "$o\digest-after.json"; if ($LASTEXITCODE -ne 0) { throw "digest after" }
+          python library\tools\n19b_check.py $base $csv "$o\digest-before.json" "$o\digest-after.json" "$o\usn.json" $o "$o\env.txt" | Out-Host
+          $chk = $LASTEXITCODE
+          Compress-Archive $csv "$csv.zip"; Remove-Item $csv
+          if ($rc -ne 0) { throw "N19 B session failed ($rc)" }
+          if ($chk -ne 0) { throw "N19 B verdict not PASS ($chk)" }
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: results-windows, path: out }

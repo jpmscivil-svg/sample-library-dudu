@@ -86,6 +86,7 @@ public:
     DbResult run (const std::string& sql, const Row& params);                         // one statement with parameters
     DbResult query (const std::string& sql, const Row& params, std::vector<Row>& out, std::vector<std::string>* columns = nullptr);
     std::int64_t lastInsertId() const;
+    std::int64_t totalChanges() const;          // L0c C9: rows changed through this connection since it opened
     std::optional<std::int64_t> scalarInt (const std::string& sql, const Row& params = {});
 
     // RAII transaction (N09 SLD-G1a-004): owns ONLY a transaction it actually started. If a transaction is already

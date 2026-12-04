@@ -203,6 +203,7 @@ public:
     // Replace a library-owned file inside the DATA root only (settings, backups). Refuses targets with link count > 1
     // or that are links/reparse points. Atomic replace.
     WriteResult replaceOwn (const std::string& rootId, const std::string& relPath, const std::vector<std::uint8_t>& bytes) const;
+    WriteResult replaceOwnStream (const std::string& rootId, const std::string& relPath, const Producer& p) const;   // L0c C9: same, streamed
 
     // ---- owned directories (N09 SLD-G1a-002 / -011)
     // Creates a NEW directory (it must not exist) under a writable root, handle-relative, refusing links on the way.
