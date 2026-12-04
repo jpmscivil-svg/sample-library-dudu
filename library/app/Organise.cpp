@@ -428,6 +428,38 @@ AppModel::ItemLabel AppModel::labelOf (const DiscoverRow& row)
     return L;
 }
 
+std::vector<organise::GroupItem> AppModel::groupItems (const std::vector<DiscoverRow>& rows)
+{
+    std::vector<organise::GroupItem> out;
+    if (closed_.load()) return out;
+    for (auto& r : rows)
+    {
+        std::vector<store::Row> x;
+        if (! discover_.query ("SELECT f.rel_path, f.pcm_id, f.content_hash, c.json FROM files f LEFT JOIN container_facts c ON c.content_hash = f.content_hash"
+                               " WHERE f.id = ? AND f.state = 'present' AND f.pcm_id = ?", { r.id, r.pcmId }, x).ok || x.empty()) continue;
+        organise::GroupItem g; g.id = r.id; g.rel = str (x[0][0]); g.pcmId = str (x[0][1]); g.contentHash = str (x[0][2]);
+        const auto L = labelOf (r); g.family = L.family; g.role = L.role; g.articulation = L.articulation;
+        mj::Value f; std::string e;
+        if (! str (x[0][3]).empty() && mj::parse (str (x[0][3]), f, e))
+        {
+            g.rate = f.get ("rate").type == mj::Type::Real ? f.get ("rate").d : (double) f.get ("rate").i;
+            g.channels = (int) f.get ("channels").i; g.frames = f.get ("frames").i;
+            for (auto& v : f.get ("rms").a) g.rms = std::max (g.rms, v.type == mj::Type::Real ? v.d : (double) v.i);
+            for (auto& v : f.get ("peak").a) g.peak = std::max (g.peak, v.type == mj::Type::Real ? v.d : (double) v.i);
+            const auto& sm = f.get ("sampler");
+            if (sm.type == mj::Type::Object)
+            {
+                if (sm.get ("root_note").type == mj::Type::Int) g.rootNote = (int) sm.get ("root_note").i;
+                if (sm.get ("key_range").a.size() == 2) { g.keyLo = (int) sm.get ("key_range").a[0].i; g.keyHi = (int) sm.get ("key_range").a[1].i; }
+                if (sm.get ("vel_range").a.size() == 2) { g.velLo = (int) sm.get ("vel_range").a[0].i; g.velHi = (int) sm.get ("vel_range").a[1].i; }
+                g.loops = (int) sm.get ("loops").a.size();
+            }
+        }
+        out.push_back (std::move (g));
+    }
+    return out;
+}
+
 int AppModel::relabel (int maxRows)
 {
     if (closed_.load()) return 0;

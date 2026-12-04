@@ -13,6 +13,10 @@
 #endif
 #include "AppModel.h"
 #include "Diagnose.h"
+#include "kit/Draft.h"
+#include "kit/Export.h"
+#include "kit/Plan.h"
+#include "kit/Preview.h"
 #include "worker/WorkerMain.h"
 #include "util/Platform.h"
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -28,29 +32,302 @@ namespace
 {
 std::string u8 (const juce::String& s) { return s.toStdString(); }
 
-// L0b WP5: the audio callback is the player's render() and nothing else (L-P11).
+// L0b WP5 / L0c C5: ONE audio callback serves the audition player and the kit preview (L-P11): the player renders, the
+// preview adds its 17 outputs summed, and the only clamp is at the device output (counted, shown).
 class AuditionOut : public juce::AudioIODeviceCallback
 {
 public:
-    explicit AuditionOut (audition::Player& p) : player (p) {}
+    AuditionOut (audition::Player& p, kit::KitPreview& k) : player (p), preview (k) {}
     void audioDeviceIOCallbackWithContext (const float* const*, int, float* const* out, int numOut, int n, const juce::AudioIODeviceCallbackContext&) override
     {
         player.render (out, numOut, n);
+        preview.renderAdd (out, numOut, n);
+        clamped.fetch_add (kit::clampDeviceOutput (out, numOut, n), std::memory_order_relaxed);
     }
-    void audioDeviceAboutToStart (juce::AudioIODevice* d) override { player.prepare (d->getCurrentSampleRate(), d->getCurrentBufferSizeSamples()); }
-    void audioDeviceStopped() override {}
+    void audioDeviceAboutToStart (juce::AudioIODevice* d) override
+    {
+        player.prepare (d->getCurrentSampleRate(), d->getCurrentBufferSizeSamples());
+        std::string e; preview.setDeviceRunning (false);
+        if (preview.prepare (d->getCurrentSampleRate(), d->getCurrentBufferSizeSamples(), e)) preview.setDeviceRunning (true);
+    }
+    void audioDeviceStopped() override { preview.setDeviceRunning (false); }
+    std::atomic<std::int64_t> clamped { 0 };
 private:
     audition::Player& player;
+    kit::KitPreview& preview;
+};
+
+// ---- L0c Health panel: read-only overview; the only actions are resolving a re-attach offer and Refresh
+class HealthView : public juce::Component
+{
+public:
+    explicit HealthView (app::AppModel& m) : model (m)
+    {
+        text.setMultiLine (true); text.setReadOnly (true); text.setTitle ("Health"); text.setDescription ("What needs your attention");
+        for (auto* c : std::initializer_list<juce::Component*> { &text, &refreshB, &acceptB, &dismissB, &offerBox }) addAndMakeVisible (c);
+        refreshB.onClick = [this] { refresh(); };
+        acceptB.onClick = [this] { resolve (true); }; dismissB.onClick = [this] { resolve (false); };
+        offerBox.setTitle ("Re-attach offer");
+    }
+    void refresh()
+    {
+        const auto h = model.health();
+        juce::String s;
+        if (! h.error.empty()) s << "Health: " << h.error << "\n";
+        s << "WHAT TO DO\n"; for (auto& a : h.advice) s << "- " << juce::String::fromUTF8 (a.c_str()) << "\n";
+        if (h.advice.empty()) s << "- nothing needs your attention\n";
+        s << "\nSOURCES\n";
+        for (auto& r : h.roots) if (r.kind == "source") s << "  " << juce::String::fromUTF8 (r.path.c_str()) << "  [" << r.state << "]  " << r.present << " playable, " << r.missing << " missing, " << r.notPlayable << " not playable\n";
+        s << "\nSAME AUDIO: " << h.duplicateAudio << " sounds in " << h.duplicateFiles << " files\nMEASURED FLAGS:";
+        for (auto& [k, v] : h.facts) if (v) s << "  " << k << " " << v;
+        s << "\nQUARANTINE (" << h.quarantineTotal << ")\n";
+        for (auto& q : h.quarantine) s << "  " << juce::String::fromUTF8 (q.location.c_str()) << ": " << q.op << " " << q.reason << "\n";
+        s << "\nEXPORTS THAT FAILED VERIFICATION - NOT USABLE (" << h.invalidTotal << ")\n";
+        for (auto& p : h.invalidPublications) s << "  " << juce::String::fromUTF8 (p.absPath.c_str()) << " (" << p.reason << ")\n";
+        s << "\nBACKUPS: " << h.backups << "\n";
+        text.setText (s, false);
+        offerBox.clear (juce::dontSendNotification); offers.clear();
+        for (auto& o : h.offers) { offers.push_back (o.id); offerBox.addItem (juce::String::fromUTF8 ((o.location + " (" + o.reason + ")").c_str()), (int) offers.size()); }
+        offerBox.setTextWhenNothingSelected (h.offersTotal ? juce::String (h.offersTotal) + " re-attach offer(s)" : "no re-attach offers");
+    }
+    void resized() override
+    {
+        auto r = getLocalBounds();
+        auto top = r.removeFromTop (28); refreshB.setBounds (top.removeFromLeft (90));
+        auto o = r.removeFromBottom (28); acceptB.setBounds (o.removeFromRight (90)); dismissB.setBounds (o.removeFromRight (90)); offerBox.setBounds (o);
+        r.removeFromBottom (4); text.setBounds (r.reduced (0, 4));
+    }
+    std::function<void (const juce::String&)> onStatus;
+private:
+    void resolve (bool accept)
+    {
+        const int i = offerBox.getSelectedId() - 1;
+        if (i < 0 || i >= (int) offers.size()) return;
+        const auto r = model.resolveOffer (offers[(size_t) i], accept);
+        if (onStatus) onStatus (r.ok ? (accept ? "re-attached" : "offer dismissed") : "not done: " + juce::String (r.message));
+        refresh();
+    }
+    app::AppModel& model;
+    juce::TextEditor text;
+    juce::TextButton refreshB { "Refresh" }, acceptB { "Re-attach" }, dismissB { "Dismiss" };
+    juce::ComboBox offerBox;
+    std::vector<std::int64_t> offers;
+};
+
+// ---- L0c Kit Builder panel: a draft in user data, pads, preview through the shared callback, export
+class KitView : public juce::Component, private juce::Timer
+{
+public:
+    KitView (app::AppModel& m, kit::KitPreview& kp) : model (m), preview (kp)
+    {
+        for (auto* c : std::initializer_list<juce::Component*> { &draftBox, &newB, &undoB, &saveB, &loadB, &exportB, &pageBox, &assignB, &clearB, &popB, &planB, &beyondB, &info })
+            addAndMakeVisible (c);
+        for (int i = 0; i < 16; ++i) { auto* b = pads.add (new juce::TextButton()); addAndMakeVisible (b); b->onClick = [this, i] { padClicked (i); }; b->setTitle ("Pad"); }
+        info.setMultiLine (true); info.setReadOnly (true);
+        draftBox.onChange = [this] { open (draftIds.empty() || draftBox.getSelectedId() < 1 ? 0 : draftIds[(size_t) draftBox.getSelectedId() - 1]); };
+        newB.onClick = [this] { std::int64_t id = 0; std::string e; if (kit::Draft::create (model.userData(), "Kit " + juce::Time::getCurrentTime().formatted ("%Y-%m-%d %H.%M.%S").toStdString(), id, e)) { listDrafts(); open (id); } else say ("new kit: " + e); };
+        undoB.onClick = [this] { if (! loaded) return; std::string why; if (! draft.undo (&why)) say (why); draft.gestureEnd(); show(); };
+        saveB.onClick = [this] { flush (true); };
+        loadB.onClick = [this] { loadPreview(); };
+        exportB.onClick = [this] { exportKit(); };
+        pageBox.addItemList ({ "Pads 1-16", "Pads 17-32", "Pads 33-48", "Pads 49-64" }, 1); pageBox.setSelectedId (1, juce::dontSendNotification);
+        pageBox.onChange = [this] { show(); };
+        assignB.onClick = [this] { if (selectedRow) assign (*selectedRow); };
+        clearB.onClick = [this] { edit (draft.clearPad (selectedPad)); };
+        popB.onClick = [this] { if (loaded && draft.kit().pads[(size_t) selectedPad].used) edit (draft.removeLayer (selectedPad, (int) draft.kit().pads[(size_t) selectedPad].layers.size() - 1)); };
+        planB.onClick = [this] { if (planRows) planFromResults (planRows()); };
+        beyondB.setButtonText ("Beyond v1"); beyondB.onClick = [this] { if (loaded) edit (draft.setBeyondV1 (beyondB.getToggleState())); };
+        listDrafts();
+        show();
+        startTimer (100);
+    }
+    ~KitView() override
+    {
+        stopTimer();
+        cancel.store (true); if (loader.joinable()) loader.join();
+        if (loaded) { std::string e; draft.flush (model.userData(), juce::Time::currentTimeMillis(), true, e); }   // save on close
+    }
+    void setSelectedRow (const app::AppModel::DiscoverRow* r) { if (r) selectedRowValue = *r; selectedRow = r ? &selectedRowValue : nullptr; }
+    std::function<std::vector<app::AppModel::DiscoverRow>()> planRows;   // the current Discover results (bounded)
+    std::function<void (const juce::String&)> onStatus;
+    void resized() override
+    {
+        auto r = getLocalBounds();
+        auto a = r.removeFromTop (28); draftBox.setBounds (a.removeFromLeft (r.getWidth() - 3 * 64)); for (auto* b : { &newB, &undoB, &saveB }) b->setBounds (a.removeFromLeft (64));
+        r.removeFromTop (4);
+        auto b = r.removeFromTop (28); pageBox.setBounds (b.removeFromLeft (120)); beyondB.setBounds (b.removeFromLeft (100)); loadB.setBounds (b.removeFromLeft (90)); exportB.setBounds (b);
+        r.removeFromTop (4);
+        auto grid = r.removeFromTop (std::min (r.getWidth(), 240));
+        const int cw = grid.getWidth() / 4, ch = grid.getHeight() / 4;
+        for (int i = 0; i < 16; ++i) pads[i]->setBounds (grid.getX() + (i % 4) * cw + 2, grid.getY() + (3 - i / 4) * ch + 2, cw - 4, ch - 4);
+        r.removeFromTop (4);
+        auto c = r.removeFromTop (28); assignB.setBounds (c.removeFromLeft (150)); popB.setBounds (c.removeFromLeft (110)); clearB.setBounds (c);
+        r.removeFromTop (4); planB.setBounds (r.removeFromTop (28)); r.removeFromTop (4);
+        info.setBounds (r);
+    }
+private:
+    void say (const juce::String& s) { if (onStatus) onStatus (s); }
+    void listDrafts()
+    {
+        draftBox.clear (juce::dontSendNotification); draftIds.clear();
+        for (auto& d : kit::Draft::list (model.userData())) { draftIds.push_back (d.id); draftBox.addItem (juce::String::fromUTF8 (d.name.c_str()) + "  (" + juce::String (d.pads) + " pads)", (int) draftIds.size()); }
+        draftBox.setTextWhenNothingSelected (draftIds.empty() ? "no kit yet - New" : "choose a kit");
+    }
+    void open (std::int64_t id)
+    {
+        if (loaded) flush (true);
+        loaded = false;
+        if (id <= 0) { show(); return; }
+        std::vector<kit::DraftIssue> iss; std::string e;
+        if (! draft.load (model.userData(), id, iss, e)) { say ("cannot open the kit: " + juce::String (e)); return; }
+        loaded = true; selectedPad = 0; beyondB.setToggleState (draft.beyondV1(), juce::dontSendNotification);
+        for (size_t i = 0; i < draftIds.size(); ++i) if (draftIds[i] == id) draftBox.setSelectedId ((int) i + 1, juce::dontSendNotification);
+        say ("kit opened" + (iss.empty() ? juce::String() : ": " + juce::String ((int) iss.size()) + " note(s) - see the panel"));
+        notes = iss;
+        show();
+    }
+    void edit (const std::string& refusal)
+    {
+        if (! refusal.empty()) { say ("not changed: " + juce::String::fromUTF8 (refusal.c_str())); return; }
+        draft.gestureEnd(); show();
+    }
+    void flush (bool force)
+    {
+        if (! loaded) return;
+        std::string e;
+        if (! draft.flush (model.userData(), juce::Time::currentTimeMillis(), force, e)) say ("NOT SAVED: " + juce::String (e));
+        else if (force) say ("kit saved (" + juce::String (draft.lastCommitMicros() / 1000.0, 1) + " ms)");
+    }
+    int padIndex (int button) const { return (pageBox.getSelectedId() - 1) * 16 + button; }
+    void padClicked (int button)
+    {
+        selectedPad = padIndex (button);
+        if (loaded && draft.kit().pads[(size_t) selectedPad].used && ! draft.kit().pads[(size_t) selectedPad].notes.empty())
+            preview.noteOn (draft.kit().pads[(size_t) selectedPad].notes[0].note, 100);   // plays the loaded preview
+        show();
+    }
+    void assign (const app::AppModel::DiscoverRow& row)
+    {
+        if (! loaded) { say ("open or create a kit first"); return; }
+        // C2: the worker re-identifies the file now; it must still be the audio shown in Discover
+        kit::SampleChoice c; c.rootId = row.rootId; c.rel = row.rel; c.absPath = kit::absPathIn (model.registry(), row.rootId, row.rel);
+        const auto id = kit::identify (model.pool(), model.registry(), c.absPath, true);
+        if (! id.ok) { say ("not assigned: " + juce::String (id.error)); return; }
+        if (id.pcmId != row.pcmId) { say ("not assigned: the file changed since it was indexed - re-scan"); return; }
+        c.contentHash = id.contentHash; c.pcmId = id.pcmId; c.role = model.labelOf (row).role;
+        edit (draft.assign (selectedPad, -1, c));
+    }
+    void planFromResults (const std::vector<app::AppModel::DiscoverRow>& rows)
+    {
+        if (! loaded) { say ("open or create a kit first"); return; }
+        const auto items = model.groupItems (rows);
+        if (items.empty()) { say ("nothing to plan: Discover shows no playable files"); return; }
+        std::map<std::string, std::vector<organise::GroupItem>> byRoot;
+        for (auto& it : items) for (auto& r : rows) if (r.id == it.id) byRoot[r.rootId].push_back (it);
+        juce::String report; int padsMade = 0, start = 0;
+        for (int p = 0; p < sd::kMaxPads; ++p) if (draft.kit().pads[(size_t) p].used) start = p + 1;
+        for (auto& [root, its] : byRoot)
+        {
+            const auto plan = organise::planKit (its);
+            const auto rep = kit::materialise (draft, plan, its, root, model.pool(), model.registry(), start + padsMade);
+            padsMade += rep.pads;
+            for (auto& r : plan.report) report << r.code << ": " << juce::String::fromUTF8 (r.where.c_str()) << " - " << juce::String::fromUTF8 (r.detail.c_str()) << "\n";
+            for (auto& i : rep.issues) report << i.code << ": " << juce::String::fromUTF8 (i.where.c_str()) << " - " << juce::String::fromUTF8 (i.detail.c_str()) << "\n";
+        }
+        draft.gestureEnd();
+        planReport = report;
+        say ("kit from results: " + juce::String (padsMade) + " pad(s) made" + (report.isEmpty() ? juce::String() : " - see the report in the panel"));
+        show();
+    }
+    void loadPreview()
+    {
+        if (! loaded || loader.joinable()) return;
+        flush (true);
+        std::vector<kit::DraftIssue> bi;
+        auto k = std::make_shared<sd::Kit> (draft.build (model.registry(), bi));
+        auto keep = preview.current();
+        cancel.store (false);
+        say ("loading the kit preview...");
+        juce::Component::SafePointer<KitView> safe (this);
+        loader = std::thread ([this, safe, k, keep, bi]
+        {
+            auto L = std::make_shared<kit::PreviewLoad> (kit::loadPreview (model.pool(), model.registry(), *k, keep, preview.budget(), &cancel));
+            juce::MessageManager::callAsync ([safe, k, L, bi]
+            {
+                auto* v = safe.getComponent(); if (! v) return;
+                v->loader.join();
+                std::string e; const int notLoaded = L->notLoaded; auto issues = L->issues; for (auto& b : bi) issues.push_back (b);
+                const bool ok = v->preview.publish (*k, std::move (*L), e);
+                v->notes = issues;
+                v->say (ok ? "preview ready: " + juce::String (notLoaded) + " layer(s) not loaded (see the panel); aux outputs summed in preview" : "preview not loaded: " + juce::String (e));
+                v->show();
+            });
+        });
+    }
+    void exportKit()
+    {
+        if (! loaded) return;
+        std::string exportRoot; for (auto& r : model.roots()) if (r.kind == "export" && r.state == "ok") exportRoot = r.id;
+        if (exportRoot.empty()) { say ("add an export folder first"); return; }
+        flush (true);
+        std::vector<kit::DraftIssue> bi; const auto k = draft.build (model.registry(), bi);
+        if (! bi.empty()) { say ("not exported: " + juce::String ((int) bi.size()) + " sample(s) offline"); return; }
+        kit::Exporter ex (model.registry(), model.writer(), model.pool(), "data");
+        const auto name = kit::Draft::list (model.userData()).empty() ? std::string ("Kit") : k.name.toStdString();
+        const auto r = ex.collected (k, exportRoot, juce::File::createLegalFileName (juce::String::fromUTF8 (name.c_str())).toStdString() + " " + juce::Time::getCurrentTime().formatted ("%Y%m%d-%H%M%S").toStdString());
+        say (r.ok ? "exported (collected): " + juce::String::fromUTF8 (r.mainAbs.c_str()) : "not exported: " + juce::String (r.issues.empty() ? std::string ("failed") : r.issues[0].code + " " + r.issues[0].detail));
+    }
+    void show()
+    {
+        for (int i = 0; i < 16; ++i)
+        {
+            const int p = padIndex (i);
+            const auto& P = draft.kit().pads[(size_t) p];
+            pads[i]->setButtonText (juce::String (p + 1) + (loaded && P.used ? "\n" + P.name + " (" + juce::String ((int) P.layers.size()) + ")" : juce::String()));
+            pads[i]->setToggleState (p == selectedPad, juce::dontSendNotification);
+            pads[i]->setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xff2d5a88));
+        }
+        juce::String s;
+        if (loaded)
+        {
+            const auto& P = draft.kit().pads[(size_t) selectedPad];
+            s << "Pad " << (selectedPad + 1) << (P.used ? ": " + P.name : juce::String (": empty")) << "\n";
+            if (P.used) for (size_t l = 0; l < P.layers.size(); ++l) s << "  layer " << (int) (l + 1) << ": " << juce::File (P.layers[l].sample.absPath).getFileName() << "  vel " << P.layers[l].velLo << "-" << P.layers[l].velHi << "\n";
+            s << "Undo steps: " << draft.undoDepth() << "   Preview: " << juce::String ((double) preview.pinnedBytes() / 1048576.0, 1) << " MB of the 256 MB audition budget\n";
+            for (auto& f : draft.fidelity (model.registry())) s << "fidelity - " << juce::String::fromUTF8 (f.where.c_str()) << ": " << juce::String::fromUTF8 (f.detail.c_str()) << "\n";
+            for (auto& n : notes) s << n.code << " - " << juce::String::fromUTF8 (n.where.c_str()) << " " << juce::String::fromUTF8 (n.detail.c_str()) << "\n";
+            if (planReport.isNotEmpty()) s << "\nKIT FROM RESULTS\n" << planReport;
+        }
+        else s << "Open or create a kit. Select a file in Discover, a pad here, then 'Assign file to pad'.";
+        info.setText (s, false);
+    }
+    void timerCallback() override
+    {
+        flush (false);                                          // debounced: at most one commit per 500 ms
+        if (++ticks % 3 == 0) preview.tick();                   // retired preview snapshots freed (~250 ms)
+    }
+    app::AppModel& model; kit::KitPreview& preview;
+    kit::Draft draft; bool loaded = false; int selectedPad = 0; int ticks = 0;
+    std::vector<std::int64_t> draftIds; std::vector<kit::DraftIssue> notes; juce::String planReport;
+    app::AppModel::DiscoverRow selectedRowValue; const app::AppModel::DiscoverRow* selectedRow = nullptr;
+    juce::ComboBox draftBox, pageBox;
+    juce::TextButton newB { "New" }, undoB { "Undo" }, saveB { "Save" }, loadB { "Preview" }, exportB { "Export collected" }, assignB { "Assign file to pad" },
+                     clearB { "Clear pad" }, popB { "Remove layer" }, planB { "Kit from Discover results (grouped)" };
+    juce::ToggleButton beyondB;
+    juce::OwnedArray<juce::TextButton> pads;
+    juce::TextEditor info;
+    std::atomic<bool> cancel { false };
+    std::thread loader;
 };
 
 class MainView : public juce::Component, private juce::TableListBoxModel, private juce::Timer
 {
 public:
-    explicit MainView (app::AppModel& m, bool withAudio = true) : model (m), player (m.auditioner()), out (player)
+    explicit MainView (app::AppModel& m, bool withAudio = true) : model (m), player (m.auditioner()), preview (m.auditionCache()), out (player, preview), kitView (m, preview), healthView (m)
     {
         title.setText ("Sample Library Dudu", juce::dontSendNotification);
         title.setFont (juce::FontOptions (22.0f, juce::Font::bold));
-        version.setText ("0.0.2 - L0b: indexing, Discover, audition (synthetic and public test material only)", juce::dontSendNotification);
+        version.setText ("0.0.3 - L0c: Organise, Kit Builder, Health (synthetic and public test material only)", juce::dontSendNotification);
         for (auto* l : { &title, &version, &status, &worker, &count }) addAndMakeVisible (*l);
         for (auto* b : { &addSource, &setAssets, &addExport, &backup, &scan, &cancel }) addAndMakeVisible (*b);
         addAndMakeVisible (rootsBox);
@@ -85,7 +362,34 @@ public:
         table.setTitle ("Discover results"); table.setDescription ("Arrow keys move and audition; space stops or plays again");
         auto& h = table.getHeader();
         h.addColumn ("Name", 1, 300); h.addColumn ("Folder", 2, 300); h.addColumn ("Format", 3, 70); h.addColumn ("Size", 4, 90); h.addColumn ("Same audio", 5, 90);
-        table.setMultipleSelectionEnabled (false);
+        table.setMultipleSelectionEnabled (true);                 // L0c: edits apply to every selected row, each with its outcome
+        // ---- L0c Organise toolbar
+        ratingBox.addItemList ({ "Rate...", "0", "1", "2", "3", "4", "5" }, 1); ratingBox.setSelectedId (1, juce::dontSendNotification);
+        ratingBox.onChange = [this] { if (ratingBox.getSelectedId() > 1) { editReport (model.setItemField (selectedRows(), app::AppModel::ItemField::Rating, ratingBox.getSelectedId() - 2)); ratingBox.setSelectedId (1, juce::dontSendNotification); } };
+        favB.onClick = [this] { editReport (model.setItemField (selectedRows(), app::AppModel::ItemField::Favourite, 1, scope())); };
+        archB.onClick = [this] { editReport (model.setItemField (selectedRows(), app::AppModel::ItemField::Archived, 1)); };
+        protB.onClick = [this] { editReport (model.setItemField (selectedRows(), app::AppModel::ItemField::Protected, 1, scope())); };
+        tagB.onClick = [this] { if (tagText.getText().isNotEmpty()) editReport (model.tagItems (selectedRows(), u8 (tagText.getText()), true, scope())); };
+        collB.onClick = [this] { if (collText.getText().isNotEmpty()) editReport (model.collectItems (selectedRows(), u8 (collText.getText()), true, scope())); };
+        thisFile.setButtonText ("This file only"); thisFile.setTooltip ("Off: the edit follows the audio wherever it is. On: only this file at this place (it is re-checked first).");
+        showArch.setButtonText ("Show archived"); showArch.onClick = [this] { requery(); };
+        tagText.setTextToShowWhenEmpty ("tag", juce::Colours::grey); collText.setTextToShowWhenEmpty ("collection", juce::Colours::grey);
+        for (auto* c : std::initializer_list<juce::Component*> { &ratingBox, &favB, &archB, &protB, &tagText, &tagB, &collText, &collB, &thisFile, &showArch, &kitB, &healthB, &removeB, &restoreB, &kitView, &healthView })
+            addAndMakeVisible (c);
+        kitB.setClickingTogglesState (true); healthB.setClickingTogglesState (true); kitB.setToggleState (true, juce::dontSendNotification);
+        kitB.onClick = [this] { healthB.setToggleState (! kitB.getToggleState(), juce::dontSendNotification); panels(); };
+        healthB.onClick = [this] { kitB.setToggleState (! healthB.getToggleState(), juce::dontSendNotification); panels(); if (healthB.getToggleState()) healthView.refresh(); };
+        removeB.onClick = [this]
+        {   // the source of the selected file (metadata only and reversible: Restore source)
+            const auto* d = rowAt (table.getSelectedRow());
+            if (! d) { status.setText ("select a file of the source to remove", juce::dontSendNotification); return; }
+            report (model.removeSource (d->rootId), "source removed: its user data is kept and nothing on disk was touched (Restore source undoes it)"); refresh(); requery();
+        };
+        restoreB.onClick = [this] { for (auto& r : model.roots()) if (r.state == "removed") { report (model.restoreSource (r.id), "source restored - index it again"); break; } refresh(); };
+        kitView.onStatus = [this] (const juce::String& s) { status.setText (s, juce::dontSendNotification); };
+        healthView.onStatus = kitView.onStatus;
+        kitView.planRows = [this] { std::string e; auto rows = model.discoverPage (filter, 0, 2000, &e); return rows; };
+        panels();
         table.setWantsKeyboardFocus (true);
         player.gain.store (0.7f);
         if (withAudio)
@@ -101,11 +405,12 @@ public:
         // stays in front of every later result line
         startNote = juce::String (model.startNote());
         if (startNote.isNotEmpty()) status.setText (startNote, juce::dontSendNotification);
-        setSize (1100, 720);
+        setSize (1500, 860);
         startTimerHz (10);
     }
     ~MainView() override { stopTimer(); devices.removeAudioCallback (&out); player.stop(); model.cancelScan(); }
 
+    void showHealthForSnapshot() { healthView.refresh(); }
     void refresh()
     {
         juce::String s = "Data folder: " + juce::String (model.dataDir()) + "\nRoots:\n";
@@ -122,6 +427,7 @@ public:
         filter.format = fmts[juce::jlimit (0, 3, formatBox.getSelectedId() - 1)];
         filter.fact = facts[juce::jlimit (0, 7, factBox.getSelectedId() - 1)];
         filter.duplicatesOnly = sameAudio.getToggleState();
+        filter.showArchived = showArch.getToggleState();
         pages.clear();
         total = model.discoverCount (filter);
         count.setText (juce::String (total) + (total == 1 ? " file" : " files"), juce::dontSendNotification);
@@ -144,6 +450,18 @@ public:
         sameAudio.setBounds (f.removeFromLeft (150)); count.setBounds (f);
         status.setBounds (r.removeFromBottom (22));
         r.removeFromTop (6);
+        auto o = r.removeFromTop (28);
+        ratingBox.setBounds (o.removeFromLeft (80)); o.removeFromLeft (4);
+        for (auto* b : { &favB, &archB, &protB }) { b->setBounds (o.removeFromLeft (84)); o.removeFromLeft (4); }
+        tagText.setBounds (o.removeFromLeft (110)); tagB.setBounds (o.removeFromLeft (50)); o.removeFromLeft (4);
+        collText.setBounds (o.removeFromLeft (110)); collB.setBounds (o.removeFromLeft (50)); o.removeFromLeft (4);
+        thisFile.setBounds (o.removeFromLeft (120)); showArch.setBounds (o.removeFromLeft (130));
+        r.removeFromTop (6);
+        auto side = r.removeFromRight (420); r.removeFromRight (8);
+        auto sb = side.removeFromTop (28);
+        for (auto* b : { &kitB, &healthB, &removeB, &restoreB }) { b->setBounds (sb.removeFromLeft (104)); sb.removeFromLeft (1); }
+        side.removeFromTop (6);
+        kitView.setBounds (side); healthView.setBounds (side);
         table.setBounds (r);
     }
 
@@ -180,7 +498,7 @@ public:
         g.setColour (juce::Colours::white.withAlpha (0.9f)); g.setFont (14.0f);
         g.drawText (text, 4, 0, w - 8, h, juce::Justification::centredLeft, true);
     }
-    void selectedRowsChanged (int row) override { auditionRow (row); }
+    void selectedRowsChanged (int row) override { auditionRow (row); kitView.setSelectedRow (rowAt (row)); }
     juce::String getCellTooltip (int row, int) override { const auto* d = rowAt (row); return d ? juce::String::fromUTF8 (d->rel.c_str()) : juce::String(); }
 
 private:
@@ -281,9 +599,36 @@ private:
                              : "refused: " + juce::String (s.error) + " " + juce::String (s.detail), juce::dontSendNotification);
     }
 
+    app::AppModel::Scope scope() const { return thisFile.getToggleState() ? app::AppModel::Scope::Location : app::AppModel::Scope::Audio; }
+    std::vector<app::AppModel::DiscoverRow> selectedRows()
+    {
+        std::vector<app::AppModel::DiscoverRow> v;
+        const auto sel = table.getSelectedRows();
+        for (int i = 0; i < sel.size() && v.size() < 10000; ++i) if (const auto* d = rowAt (sel[i])) v.push_back (*d);
+        return v;
+    }
+    void editReport (const app::AppModel::EditReport& r)
+    {   // every item has an outcome: nothing is skipped silently
+        if (! r.error.empty()) { status.setText ("not changed: " + juce::String (r.error), juce::dontSendNotification); return; }
+        std::map<std::string, int> why; for (auto& k : r.skipped) ++why[k.result];
+        juce::String s = juce::String (r.ok) + " changed";
+        for (auto& [k, n] : why) s << ", " << n << " skipped (" << k << ")";
+        status.setText (s, juce::dontSendNotification);
+        requery();
+    }
+    void panels() { kitView.setVisible (kitB.getToggleState()); healthView.setVisible (healthB.getToggleState()); }
+
     app::AppModel& model;
     audition::Player player;
+    kit::KitPreview preview;
     AuditionOut out;
+    KitView kitView;
+    HealthView healthView;
+    juce::ComboBox ratingBox;
+    juce::TextButton favB { "Favourite" }, archB { "Archive" }, protB { "Protect" }, tagB { "Tag" }, collB { "Add" }, kitB { "Kit Builder" }, healthB { "Health" },
+                     removeB { "Remove source" }, restoreB { "Restore source" };
+    juce::TextEditor tagText, collText;
+    juce::ToggleButton thisFile, showArch;
     juce::AudioDeviceManager devices;
     juce::String audioNote;
     juce::Label title, version, status, worker, count;
@@ -347,6 +692,7 @@ int selftest (const juce::StringArray& args)
         }
     }
     MainView v (m, false);
+    v.showHealthForSnapshot();
     const auto img = v.createComponentSnapshot (v.getLocalBounds());
     juce::MemoryOutputStream png; juce::PNGImageFormat().writeImageToStream (img, png);
     const auto wr = m.writer().createNew ("data", "selftest/main-view.png", std::vector<std::uint8_t> ((const std::uint8_t*) png.getData(), (const std::uint8_t*) png.getData() + png.getDataSize()));

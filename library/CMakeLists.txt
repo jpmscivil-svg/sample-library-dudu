@@ -95,7 +95,7 @@ if(SLD_WITH_JUCE)
 
   # The product exe. Workers are this exe with --worker <role>; the JUCE build adds the "fingerprint" op (PcmId).
   juce_add_gui_app(SampleLibraryDudu PRODUCT_NAME "SampleLibraryDudu" COMPANY_NAME "Dudu" VERSION 0.0.2)
-  target_sources(SampleLibraryDudu PRIVATE app/Main.cpp src/worker/WorkerMain.cpp)
+  target_sources(SampleLibraryDudu PRIVATE app/Main.cpp src/worker/WorkerMain.cpp src/kit/Export.cpp src/kit/Draft.cpp src/kit/Preview.cpp src/kit/Plan.cpp)
   target_include_directories(SampleLibraryDudu PRIVATE app)
   target_compile_definitions(SampleLibraryDudu PRIVATE SLD_WORKER_JUCE=1 JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0 JUCE_APPLICATION_NAME_STRING="Sample Library Dudu"
     JUCE_APPLICATION_VERSION_STRING="0.0.2")

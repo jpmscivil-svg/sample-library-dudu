@@ -8,6 +8,7 @@
 #include "scan/Follow.h"
 #include "scan/ApplyRunner.h"
 #include "audition/Audition.h"
+#include "organise/Group.h"
 #include <atomic>
 #include <mutex>
 #include <thread>
@@ -169,6 +170,8 @@ public:
     EditReport clearLabel (const std::vector<DiscoverRow>& rows);
     struct ItemLabel { std::string family, role, articulation, evidence; bool overridden = false; };
     ItemLabel labelOf (const DiscoverRow& row);
+    // L0c C6: the grouping inputs of Discover rows (index facts v2 + effective labels); rows that are not current are left out
+    std::vector<organise::GroupItem> groupItems (const std::vector<DiscoverRow>& rows);
     // smart collections / saved searches: the rule is validated now AND on every later use
     bool saveSmartCollection (const std::string& name, const std::string& rule, std::string& error);
     bool saveSearch (const std::string& name, const std::string& rule, std::string& error);
