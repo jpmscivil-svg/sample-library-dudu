@@ -13,6 +13,7 @@
 #include <thread>
 #include <condition_variable>
 #include <functional>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -83,6 +84,30 @@ public:
     std::string autoBackup (bool force, std::string& error);
     static constexpr int kAutoBackupSlots = 10;
     struct BackupInfo { std::string rel; std::int64_t bytes = 0; std::int64_t modified = 0; bool automatic = false; };
+    // ---- L0c C7 Health (design D1 C7): READ-ONLY overview. The only actions are ones that are already safe and explicit:
+    // re-scan (startScan), backup, resolving a re-attach offer. Invalid publications are shown with their path and are
+    // never usable. Lists are bounded (kHealthListCap each; totals are exact).
+    static constexpr int kHealthListCap = 500;
+    struct HealthReport
+    {
+        struct Root { std::string id, path, kind, state; std::int64_t present = 0, missing = 0, notPlayable = 0; };
+        struct Quarantined { std::string location, op, reason, detail; std::int64_t at = 0; };
+        struct Offer { std::int64_t id = 0; std::string location, reason; std::int64_t at = 0; };
+        struct Invalid { std::string rootId, rel, absPath, reason; std::int64_t at = 0; };
+        std::vector<Root> roots;
+        std::vector<Quarantined> quarantine; std::int64_t quarantineTotal = 0;
+        std::vector<Offer> offers; std::int64_t offersTotal = 0;
+        std::vector<Invalid> invalidPublications; std::int64_t invalidTotal = 0;
+        std::int64_t duplicateAudio = 0, duplicateFiles = 0;
+        std::map<std::string, std::int64_t> facts;            // flag name -> present files carrying it
+        std::int64_t factsToUpgrade = 0;
+        std::int64_t lastBackup = 0, lastAutoBackup = 0, backups = 0;   // file times (file-clock ticks: compare only), count
+        std::vector<std::string> advice;                      // plain next steps, in order
+        std::string error;
+    };
+    HealthReport health();
+    // resolves a re-attach offer (accept = restore the departed item's data at its location, never over other content)
+    store::DbResult resolveOffer (std::int64_t offerId, bool accept);
     std::vector<BackupInfo> listBackups();
     std::string workerStatus();                         // selfcheck of a scan worker, one line
 
