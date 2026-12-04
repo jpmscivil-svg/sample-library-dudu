@@ -85,7 +85,7 @@ TEST (ReviewB5, B5_05_LeftoverRowsOfACutShortRemovalTakeSimilarityPlaces)
     app::AppModel m; std::string err;
     CHECK (m.open (s8 (base / "Data"), SLD_PRODUCT_EXE, err));
     CHECK (m.addSource (s8 (base / "A")).ok); CHECK (m.addSource (s8 (base / "B")).ok);
-    std::string ra, rb; for (auto& x : m.roots()) if (x.kind == "source") (x.path.size() >= 2 && x.path.compare (x.path.size() - 2, 2, "/A") == 0 ? ra : rb) = x.id;
+    std::string ra, rb; for (auto& x : m.roots()) if (x.kind == "source") (x.path.size() >= 2 && x.path.back() == 'A' && (x.path[x.path.size() - 2] == '/' || x.path[x.path.size() - 2] == '\\') ? ra : rb) = x.id;   // HARNESS FIX (disclosed): '\\' on Windows
     CHECK (m.scanSource (ra).completed); CHECK (m.scanSource (rb).completed);
     CHECK (m.describe (100).described >= 24);
     CHECK (m.userData().db().run ("UPDATE roots SET removed_at = 1 WHERE id = ?", { ra }).ok);   // cut short: rows left

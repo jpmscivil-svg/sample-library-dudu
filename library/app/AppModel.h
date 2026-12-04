@@ -285,6 +285,7 @@ private:
     void purgeRemovedLeftovers();
     std::string removedRootsJson (bool* ok = nullptr);
     store::DbResult rebuildDuplicatesSafe();
+    void dropRootFromDuplicates (const std::string& rootId);
     bool joinScan (int deadlineMs);
     std::vector<std::string> bootRoots_;          // complete root records seen by the bootstrap snapshot
 };

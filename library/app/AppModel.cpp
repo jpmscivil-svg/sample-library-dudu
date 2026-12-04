@@ -463,6 +463,17 @@ fs::Status AppModel::deleteRootRows (const std::string& rootId, bool& interrupte
     return {};
 }
 
+void AppModel::dropRootFromDuplicates (const std::string& rootId)
+{   // B6-01 on Windows CI (B5_04): a FULL rebuild before the batches took seconds at 600k rows and could not be stopped by
+    // close(); instead every existing group is re-checked without the removed roots, through the pcm index
+    bool ok = false; const auto removed = removedRootsJson (&ok);
+    if (! ok) return;
+    // cost: one pcm-index probe per existing duplicate group (dup_pcm is small next to the files)
+    (void) rootId;
+    (void) idx_.db().run ("DELETE FROM dup_pcm WHERE (SELECT count(*) FROM files f WHERE f.pcm_id = dup_pcm.pcm_id AND f.state = 'present'"
+                          " AND f.root_id NOT IN (SELECT value FROM json_each (?))) <= 1", { removed });
+}
+
 store::DbResult AppModel::rebuildDuplicatesSafe()
 {   // B7-01: duplicates are rebuilt only with a READ list of removed sources (after close, or if the user data cannot be
     // read, the previous groups stay - never rebuilt as if nothing were removed)
@@ -513,7 +524,7 @@ fs::Status AppModel::removeSourceImpl (const std::string& rootId)
     // B6-01: its quarantine entries and its share of the duplicate groups go FIRST, so even an interrupted removal leaves
     // nothing of it visible (Health, "Duplicates only")
     if (auto st = deleteRootQuarantine (rootId); ! st.ok) return st;
-    rebuildDuplicatesSafe();
+    dropRootFromDuplicates (rootId);                              // bounded by the root's own audio (not a full rebuild)
     bool interrupted = false;
     if (auto st = deleteRootRows (rootId, interrupted); ! st.ok) return st;
     if (interrupted)
