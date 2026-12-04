@@ -413,7 +413,10 @@ store::DbResult applyProgress (store::UserData& ud, ApplyProgress& out)
 store::DbResult applyIndexEvents (store::UserData& ud, store::Index& idx, FollowReport& out)
 {
     if (auto r = ensureIndexInstance (idx); ! r.ok) return r;
-    return applyIndexEvents (ud, idx.db(), out, ApplyControl {});
+    // the synchronous form keeps no UI waiting (tests, CLI, non-GUI start-up): larger batches, fewer commits; memory
+    // stays bounded by the batch clamp (at most 1000 events / moves per batch)
+    ApplyControl ctl; ctl.targetMs = 100;
+    return applyIndexEvents (ud, idx.db(), out, ctl);
 }
 
 store::DbResult applyIndexEvents (store::UserData& ud, store::Db& ix, FollowReport& out, const ApplyControl& ctl)
@@ -428,7 +431,6 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Db& ix, FollowRepo
     std::int64_t budget = ctl.fixedBatch > 0 ? ctl.fixedBatch : 200, total = -1;
     for (;;)
     {
-        if (ctl.cancelled && ctl.cancelled()) { out.cancelled = true; return {}; }
         ApplyState s;
         if (auto r = readState (u, instS, s); ! r.ok) return r;
         if (s.foreignCursor)
@@ -457,6 +459,8 @@ store::DbResult applyIndexEvents (store::UserData& ud, store::Db& ix, FollowRepo
             if (auto r = planBatch (ix, instS, s, budget, mp, bp); ! r.ok) return r;
         }
         if (bp.steps.empty()) return {};
+        // N20 R23-03: a cancel counts only when a next batch would actually run (a finished apply is never "paused")
+        if (ctl.cancelled && ctl.cancelled()) { out.cancelled = true; return {}; }
         // 2. one user-data transaction
         FollowReport part;
         store::Db::Tx tx (u);
@@ -546,7 +550,7 @@ store::DbResult reattach (store::UserData& ud, store::Index& idx, std::int64_t o
         {
             std::int64_t lo = 0, hi = 0, id = 0;
             if (toInt (c[1], lo) && toInt (c[2], hi) && toInt (se[1], id) && id >= lo && id <= hi)
-                return { false, 0, "offer_pending (index changes are still being applied; try again when they are done)" };
+                return { false, 0, "offer_pending (the index changes of that indexing pass are not finished yet - they continue in the background, or at the next indexing or start if paused; try again then)" };
         }
     }
     if (accept)

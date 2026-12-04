@@ -384,10 +384,27 @@ DbResult Db::openSnapshot (const fs::RootRegistry& reg, const std::string& rootI
             {   // N20 R21-04: does any frame of THIS generation after the verified prefix claim to end a commit? Then a
                 // committed transaction may be lost (damage); otherwise the tail holds uncommitted frames only (an
                 // interrupted write). Reported in the message for diagnose; the refusal is the same.
-                // N20 R22-02: "uncommitted frames only" = every complete frame after the last commit VERIFIES (salts and
-                // checksum chain: spilled or not-yet-committed frames) and at most a partial frame follows (the write
-                // the kill cut short). Anything else - a complete frame that does not verify - may be a damaged commit.
-                const bool claimsCommit = before.walSize - off >= frameSize;
+                // N20 R22-02 / R23-01: "uncommitted frames only" = after the verified prefix, every complete frame has one
+                // of the shapes SQLite itself leaves behind an UNFINISHED write, and none claims a commit:
+                //   - this generation's salts, commit field 0, checksum stale (a page re-spilled in place) - but never the
+                //     LAST complete frame (a damaged last commit frame with its commit field zeroed looks the same);
+                //   - all-zero salts and checksums (frames appended after an in-place rewrite, before COMMIT fixes them);
+                //   - the previous generation (salt1 - 1: frames a restarting write has not yet overwritten or truncated);
+                // a partial frame may end the file (the write the kill cut short). Anything else may be a damaged commit.
+                bool claimsCommit = false;
+                {
+                    std::uint8_t fh[24];
+                    const std::uint64_t lastComplete = before.walSize >= frameSize ? off + ((before.walSize - off) / frameSize - 1) * frameSize : 0;
+                    for (std::uint64_t at = off; at + frameSize <= before.walSize; at += frameSize)
+                    {
+                        if (! wal.readAt (at, fh, 24)) { claimsCommit = true; break; }
+                        const std::uint32_t fs1 = be32 (fh + 8), fs2 = be32 (fh + 12), commitField = be32 (fh + 4);
+                        bool zero = true; for (int i = 8; i < 24; ++i) zero &= fh[i] == 0;
+                        const bool current = fs1 == salt1 && fs2 == salt2 && commitField == 0 && at != lastComplete;
+                        const bool previous = fs1 == salt1 - 1u;
+                        if (! (zero || current || previous)) { claimsCommit = true; break; }
+                    }
+                }
                 return refuse (SQLITE_CORRUPT, "wal_unverifiable: " + std::to_string (before.walSize - lastCommitEnd)
                                                + " bytes after the last verified commit cannot be proven obsolete (saved roots may be incomplete)"
                                                + (claimsCommit ? std::string (" [tail: a complete frame does not verify - committed data may be lost]") : std::string (" [tail: uncommitted frames only]")));
@@ -864,7 +881,7 @@ DbResult Db::enableCommitIntent()
         std::wstring w ((size_t) n, L'\0'); MultiByteToWideChar (CP_UTF8, 0, ip.c_str(), -1, w.data(), n);
         I->h = CreateFileW (w.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
         if (I->h == INVALID_HANDLE_VALUE)   // held by another instance's session (one writer): "in use", as SQLite says it
-            return GetLastError() == ERROR_SHARING_VIOLATION ? DbResult { false, SQLITE_BUSY, "database is locked (in use by another instance)" }
+            return GetLastError() == ERROR_SHARING_VIOLATION ? DbResult { false, SQLITE_BUSY, "database is locked (its commit-intent file is in use by another process - another instance of the app?)" }
                                                              : DbResult { false, SQLITE_CANTOPEN, "commit_intent_open_failed" };
         BY_HANDLE_FILE_INFORMATION bi {};
         if (! GetFileInformationByHandle (I->h, &bi) || (bi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) || bi.nNumberOfLinks != 1)
@@ -908,16 +925,28 @@ bool Db::armIfWriting (sqlite3_stmt* st)
     {   // writes stopped (reported). Statements that cannot put a frame in the WAL by themselves still run: transaction
         // control (a COMMIT has nothing to write when every write inside was refused) and connection-setting pragmas
         if (sqlite3_stmt_readonly (st)) return true;                          // a read (e.g. a backup inside BEGIN IMMEDIATE) - R22-04
-        std::string w; for (const char* c = sqlite3_sql (st); c && *c; ++c) { if (! std::isalpha ((unsigned char) *c)) { if (w.empty()) continue; break; } w += (char) std::toupper ((unsigned char) *c); if (w.size() > 40) break; }
-        static const char* const ok[] = { "BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE" };
-        for (auto* k : ok) if (w == k) return true;
-        if (w == "PRAGMA")
+        // N20 R23-02: otherwise only the WHOLE statement may be transaction control or a connection-setting pragma - no
+        // leading comment, nothing else (a keyword inside a comment must never admit the statement behind it)
+        const char* t = sqlite3_sql (st);
+        while (t && std::isspace ((unsigned char) *t)) ++t;                // (a later statement of a string starts after "; ")
+        if (! t || ! std::isalpha ((unsigned char) *t)) return false;
+        std::vector<std::string> words; std::string w;
+        for (const char* c = t; *c; ++c)
         {
-            std::string rest; const char* c0 = sqlite3_sql (st); while (*c0 && ! std::isalpha ((unsigned char) *c0)) ++c0;
-            for (const char* c = c0 + 6; *c; ++c) if (! std::isspace ((unsigned char) *c)) rest += (char) std::tolower ((unsigned char) *c);
-            for (const char* k : { "locking_mode=", "cache_spill=", "foreign_keys=", "defer_foreign_keys=", "query_only=", "temp_store=" })
-                if (rest.rfind (k, 0) == 0) return true;
+            const unsigned char u = (unsigned char) *c;
+            if (std::isspace (u) || u == ';') { if (! w.empty()) { words.push_back (w); w.clear(); } if (u == ';') { for (const char* d = c + 1; *d; ++d) if (! std::isspace ((unsigned char) *d)) return false; break; } continue; }
+            if (! (std::isalnum (u) || u == '_' || u == '=')) return false;
+            w += (char) std::toupper (u);
         }
+        if (! w.empty()) words.push_back (w);
+        if (words.empty()) return false;
+        const auto& k = words[0];
+        auto opt = [&] (size_t i, const char* x) { return words.size() == i || (words.size() == i + 1 && words[i] == x); };
+        if (k == "BEGIN") return opt (1, "TRANSACTION") || (words.size() >= 2 && (words[1] == "DEFERRED" || words[1] == "IMMEDIATE" || words[1] == "EXCLUSIVE") && opt (2, "TRANSACTION"));
+        if (k == "COMMIT" || k == "END" || k == "ROLLBACK") return opt (1, "TRANSACTION");
+        if (k == "PRAGMA" && words.size() == 2)
+            for (const char* x : { "LOCKING_MODE=", "CACHE_SPILL=", "FOREIGN_KEYS=", "DEFER_FOREIGN_KEYS=", "QUERY_ONLY=", "TEMP_STORE=" })
+                if (words[1].rfind (x, 0) == 0 && words[1].size() > std::strlen (x)) return true;
         return false;
     }
     if (I.needTruncate)

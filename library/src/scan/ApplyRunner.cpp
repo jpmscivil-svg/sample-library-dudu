@@ -48,7 +48,7 @@ void ApplyRunner::loop()
             cv_.wait (g, [this] { return requested_ || stopping_; });
             if (stopping_) break;
             requested_ = false;
-            running_.store (true); done_.store (0); total_.store (0);
+            running_.store (true); done_.store (0); total_.store (0); phase_.store (0);
         }
         FollowReport rep; std::string err;
         if (! idx) { idx = openIndex_ (err); if (! idx && err.empty()) err = "index_unavailable"; }
