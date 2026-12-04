@@ -160,7 +160,8 @@ private:
     void afterCall (bool ok);                  // N20 v2: records the outcome of a commit whose intent was written
     bool armIfWriting (sqlite3_stmt* st);
     std::string intentRefusal() const;
-    void afterCheckpoint();
+    void afterCheckpoint (int rc = 0);
+    int ckptMode() const;                    // N22 R31-01: TRUNCATE, or PASSIVE after a failed TRUNCATE until the next commit
     void flushDeferred();
     bool syncUnsyncedCheckpoint();             // N20 R26-01/R27-02: pages a deferred checkpoint copied, synced first
     void prearmRecord();                       // the record for the next commit, written and synced without the connection

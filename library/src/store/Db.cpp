@@ -730,10 +730,12 @@ Db::Checkpoint Db::checkpointBounded (int waitMs)
     Checkpoint c;
     if (! db_) { c.rc = SQLITE_MISUSE; return c; }
     sqlite3_busy_timeout (db_, waitMs < 0 ? 0 : waitMs);
-    c.rc = sqlite3_wal_checkpoint_v2 (db_, "main", SQLITE_CHECKPOINT_TRUNCATE, &c.logFrames, &c.checkpointed);
+    const int mode = ckptMode();   // N22 R31-01: PASSIVE while a failed TRUNCATE may have restarted the WAL in memory
+    c.rc = sqlite3_wal_checkpoint_v2 (db_, "main", mode, &c.logFrames, &c.checkpointed);
     sqlite3_busy_timeout (db_, kBusyTimeoutMs);
+    const int raw = c.rc;
     if (c.rc == SQLITE_BUSY) { c.busy = 1; c.rc = SQLITE_OK; }
-    afterCheckpoint();
+    afterCheckpoint (mode == SQLITE_CHECKPOINT_TRUNCATE ? raw : SQLITE_OK);
     return c;
 }
 
@@ -743,9 +745,11 @@ Db::Checkpoint Db::checkpoint()
     if (! syncUnsyncedCheckpoint()) { Checkpoint f; f.rc = SQLITE_IOERR; return f; }   // N20 R26-01
     Checkpoint c;
     if (! db_) { c.rc = SQLITE_MISUSE; return c; }
-    c.rc = sqlite3_wal_checkpoint_v2 (db_, "main", SQLITE_CHECKPOINT_TRUNCATE, &c.logFrames, &c.checkpointed);
+    const int mode = ckptMode();   // N22 R31-01: PASSIVE while a failed TRUNCATE may have restarted the WAL in memory
+    c.rc = sqlite3_wal_checkpoint_v2 (db_, "main", mode, &c.logFrames, &c.checkpointed);
+    const int raw = c.rc;
     if (c.rc == SQLITE_BUSY) { c.busy = 1; c.rc = SQLITE_OK; }
-    afterCheckpoint();
+    afterCheckpoint (mode == SQLITE_CHECKPOINT_TRUNCATE ? raw : SQLITE_OK);
     return c;
 }
 
@@ -971,6 +975,8 @@ struct Db::Intent
     // ff5be73dee) - under the shared connection - so a deferred batch is never that commit (Db::Tx: openGeneration).
     // Conservative: set by every checkpoint this connection makes, cleared by every commit.
     bool genOpen = true;
+    bool restarted = false;   // N22 R31-01: a TRUNCATE failed with the WAL not empty - SQLite may have restarted it in
+                              // memory (salt1 + 1); until the next commit no TRUNCATE may run again (it would restart again)
     std::uint64_t commits = 0;                                                // N22 R29-01: commits seen by the wal hook
     bool syncFailed = false;   // N20 R27-02: a sync failed - for the rest of the session the WAL is never truncated or
                                // checkpointed away, and close keeps it (a retried fsync after a failure is not trusted)
@@ -1062,15 +1068,17 @@ struct Db::Intent
         std::uint64_t size = 0; bool header = false; std::uint32_t a = 0, b = 0;
         if (! readWal (size, header, a, b) || size != 0) return false;
         if (! syncWal()) return false;
-        walEnd = 0; headerPresent = false; salt1 = salt2 = 0; lastFileSize = 0; genOpen = true;
+        walEnd = 0; headerPresent = false; salt1 = salt2 = 0; lastFileSize = 0; genOpen = true; restarted = false;
         return true;
     }
     // after an explicit checkpoint: a WAL SQLite truncated is synced and tracked as empty
-    void resync()
+    void resync (int rc = SQLITE_OK)
     {
-        genOpen = true;
         std::uint64_t size = 0; bool header = false; std::uint32_t a = 0, b = 0;
         if (! readWal (size, header, a, b)) { disable ("wal_unreadable_after_checkpoint"); return; }
+        if (size != 0 && rc != SQLITE_OK && rc != SQLITE_BUSY && rc != SQLITE_LOCKED) restarted = true;
+        if (size == 0) restarted = false;
+        if (! restarted) genOpen = true;
         if (size < lastFileSize && ! syncWal()) { disable ("wal_sync_failed_after_truncation"); return; }
         lastFileSize = size;
         if (size == 0) { walEnd = 0; headerPresent = false; salt1 = salt2 = 0; }
@@ -1085,7 +1093,7 @@ struct IntentHooks
     static int onWal (void* p, sqlite3* db, const char* name, int nFrame)
     {
         auto* d = (Db*) p; auto& I = *d->intent_;
-        I.walHookSeen = true; I.inFlight = false; I.genOpen = false; ++I.commits;
+        I.walHookSeen = true; I.inFlight = false; I.genOpen = false; I.restarted = false; ++I.commits;
         I.walEnd = nFrame > 0 ? 32 + (std::uint64_t) nFrame * I.frameSize : 0;
         std::uint64_t size = 0; bool header = false; std::uint32_t a = 0, b = 0;
         if (! I.readWal (size, header, a, b)) I.disable ("wal_unreadable_after_commit");
@@ -1253,9 +1261,11 @@ std::string Db::intentRefusal() const
          + " - nothing was changed; restart the app (every completed save is intact)";
 }
 
-void Db::afterCheckpoint()
+int Db::ckptMode() const { return intent_ && intent_->restarted ? SQLITE_CHECKPOINT_PASSIVE : SQLITE_CHECKPOINT_TRUNCATE; }
+
+void Db::afterCheckpoint (int rc)
 {
-    if (intent_ && db_) intent_->resync();
+    if (intent_ && db_) intent_->resync (rc);
 }
 
 void Db::afterCall (bool ok)
@@ -1404,7 +1414,7 @@ DbResult Db::openGeneration (std::unique_lock<std::recursive_mutex>& own)
     //   7. its header and frame synced, its record cleared               - WITHOUT the connection (syncDeferred)
     // Any commit by another thread in between (it opens the generation itself, with SQLite's own header sync) ends this.
     // `own` is held on entry and on return; the caller does not hold the connection otherwise (it is released at each step).
-    auto idle = [&] { return intent_ && db_ && intent_->genOpen && intent_->disabled.empty() && ! intent_->syncFailed && ! inTransaction()
+    auto idle = [&] { return intent_ && db_ && intent_->genOpen && ! intent_->restarted && intent_->disabled.empty() && ! intent_->syncFailed && ! inTransaction()
                              && ! intent_->inFlight && ! intent_->syncPending && ! intent_->needTruncate; };
     if (! idle()) return {};
     const auto keep = intent_;
@@ -1444,7 +1454,7 @@ DbResult Db::openGeneration (std::unique_lock<std::recursive_mutex>& own)
     {   // N22 R30-01: SQLite restarted the WAL in memory (salt1 + 1) BEFORE its truncation failed; a retry would restart it
         // again (+2, +3 ...), which no record can describe. No retry: the next write restarts over the old bytes as before
         // N22 (778910a) - its header synced inside its commit by SQLite (salt1 + 1: rules b/c), on this error path only
-        keep->genOpen = false;
+        keep->genOpen = false; keep->restarted = true;
         return {};
     }
     keep->walEnd = 0; keep->headerPresent = false; keep->salt1 = keep->salt2 = 0; keep->lastFileSize = 0;
