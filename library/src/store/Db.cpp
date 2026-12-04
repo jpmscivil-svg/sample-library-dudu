@@ -613,7 +613,11 @@ DbResult Db::openSnapshot (const fs::RootRegistry& reg, const std::string& rootI
         exec ("PRAGMA temp_store=MEMORY; PRAGMA cache_size=-4096; PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;");
         // every page is read once now (the check below), and THEN the files must be unchanged - as for the image
         std::vector<Row> ok; query ("PRAGMA quick_check", {}, ok);
-        if (ok.empty() || ! std::holds_alternative<std::string> (ok[0][0]) || std::get<std::string> (ok[0][0]) != "ok") { close(); return refuse (SQLITE_CORRUPT, "snapshot_corrupt"); }
+        if (ok.empty() || ! std::holds_alternative<std::string> (ok[0][0]) || std::get<std::string> (ok[0][0]) != "ok")
+        {   // N20 R27-01: a check that failed because the files changed meanwhile is "changed", not damage
+            if (auto c = checkUnchanged(); ! c.ok || ! snapSrc->unchanged()) { close(); return refuse (SQLITE_BUSY, "store_changed_during_snapshot"); }
+            close(); return refuse (SQLITE_CORRUPT, "snapshot_corrupt");
+        }
         if (auto c = checkUnchanged(); ! c.ok) { close(); return c; }
         info += " (streamed: " + std::to_string (imageSize >> 20) + " MiB above the " + std::to_string (budget >> 20) + " MiB in-memory budget)";
     }
@@ -926,6 +930,8 @@ struct Db::Intent
     std::string mainPath;
     std::mutex recordMu;                                                      // every write of the record file
     bool ckptDue = false, ckptUnsynced = false;                               // N20 R25-01: deferred checkpoint
+    bool syncFailed = false;   // N20 R27-02: a sync failed - for the rest of the session the WAL is never truncated or
+                               // checkpointed away, and close keeps it (a retried fsync after a failure is not trusted)
     bool prearmed = false; std::uint64_t prearmWalEnd = 0, prearmSeq = 0;
     std::uint32_t salt1 = 0, salt2 = 0;
     bool headerPresent = false;
@@ -1008,6 +1014,7 @@ struct Db::Intent
     // wal_checkpoint(TRUNCATE): every committed frame into the database, the WAL to zero bytes - then synced
     bool truncateNow (sqlite3* db)
     {
+        if (syncFailed) return false;                                        // N20 R27-02
         int logFrames = -1, done = -1;
         if ((lastCkptRc = sqlite3_wal_checkpoint_v2 (db, "main", SQLITE_CHECKPOINT_TRUNCATE, &logFrames, &done)) != SQLITE_OK) return false;
         std::uint64_t size = 0; bool header = false; std::uint32_t a = 0, b = 0;
@@ -1166,7 +1173,7 @@ bool Db::armIfWriting (sqlite3_stmt* st)
     {   // pages a deferred checkpoint copied are made durable before a write could restart the WAL over their frames
         sqlite3_file* mf = nullptr;
         if (sqlite3_file_control (db_, "main", SQLITE_FCNTL_FILE_POINTER, &mf) != SQLITE_OK || ! mf || ! mf->pMethods || mf->pMethods->xSync (mf, SQLITE_SYNC_NORMAL) != SQLITE_OK)
-        { I.disable ("database_sync_failed (disk full or I/O error)"); return false; }
+        { I.syncFailed = true; I.disable ("database_sync_failed (disk full or I/O error)"); return false; }
         I.ckptUnsynced = false;
     }
     if (I.needTruncate)
@@ -1178,7 +1185,7 @@ bool Db::armIfWriting (sqlite3_stmt* st)
     {   // N20 R25-01: a deferred commit is made durable before anything else is written (the record moves on after this)
         sqlite3_file* wf = nullptr;
         if (sqlite3_file_control (db_, "main", SQLITE_FCNTL_JOURNAL_POINTER, &wf) != SQLITE_OK || ! wf || ! wf->pMethods || wf->pMethods->xSync (wf, SQLITE_SYNC_NORMAL) != SQLITE_OK)
-        { I.disable ("wal_sync_failed (disk full or I/O error)"); return false; }
+        { I.syncFailed = true; I.disable ("wal_sync_failed (disk full or I/O error)"); return false; }
         I.syncPending = false;
     }
 
@@ -1274,7 +1281,7 @@ DbResult Db::syncDeferred()
     own.lock();
     if (! intent_) return {};
     auto& I = *intent_;
-    if (! ok) { I.disable ("wal_sync_failed (disk full or I/O error)"); return { false, SQLITE_IOERR, intentRefusal() }; }
+    if (! ok) { I.syncFailed = true; I.disable ("wal_sync_failed (disk full or I/O error)"); return { false, SQLITE_IOERR, intentRefusal() }; }
     if (I.syncPending && I.pendingSeq == seq && ! I.inFlight)
     {   // durable: the record no longer needs to name this commit's start (cleared; its own sync is not needed - a lost
         // clear leaves a record naming a commit that is complete and durable, which only matters with media damage)
@@ -1300,7 +1307,7 @@ DbResult Db::syncDeferred()
     const bool dbOk = mf->pMethods->xSync (mf, SQLITE_SYNC_NORMAL) == SQLITE_OK;
     own.lock();
     if (! intent_) return {};
-    if (! dbOk) { intent_->disable ("database_sync_failed (disk full or I/O error)"); return { false, SQLITE_IOERR, intentRefusal() }; }
+    if (! dbOk) { intent_->syncFailed = true; intent_->disable ("database_sync_failed (disk full or I/O error)"); return { false, SQLITE_IOERR, intentRefusal() }; }
     intent_->ckptUnsynced = false;
     return {};
 }
@@ -1332,17 +1339,27 @@ void Db::prearm()
 
 void Db::flushDeferred()
 {
-    if (intent_ && intent_->syncPending && intent_->syncWal()) { intent_->syncPending = false; intent_->writeRecord (IntentRecord {}); }
+    if (! intent_ || ! db_) return;
+    if (intent_->syncPending && ! intent_->syncFailed)
+    {
+        if (intent_->syncWal()) { intent_->syncPending = false; intent_->writeRecord (IntentRecord {}); }
+        else intent_->syncFailed = true;
+    }
     syncUnsyncedCheckpoint();                                  // N20 R26-01: before SQLite's closing checkpoint truncates
+    // N20 R27-02: after a failed sync (or with pages still unsynced) the closing checkpoint is skipped - the WAL keeps the
+    // only durable copy; the next open checkpoints it again with full syncs
+    if (intent_->syncFailed || intent_->ckptUnsynced || intent_->syncPending)
+        sqlite3_db_config (db_, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr);
 }
 
 bool Db::syncUnsyncedCheckpoint()
 {   // N20 R26-01: database pages a deferred checkpoint copied without syncs are made durable before ANY truncation or
     // restart of the WAL (explicit checkpoints, truncateNow, close) - the WAL holds their only durable copy until then
+    if (intent_ && intent_->syncFailed) return false;                // R27-02: never after a failed sync
     if (! intent_ || ! db_ || ! intent_->ckptUnsynced) return true;
     sqlite3_file* mf = nullptr;
     if (sqlite3_file_control (db_, "main", SQLITE_FCNTL_FILE_POINTER, &mf) != SQLITE_OK || ! mf || ! mf->pMethods || mf->pMethods->xSync (mf, SQLITE_SYNC_NORMAL) != SQLITE_OK)
-    { intent_->disable ("database_sync_failed (disk full or I/O error)"); return false; }
+    { intent_->syncFailed = true; intent_->disable ("database_sync_failed (disk full or I/O error)"); return false; }
     intent_->ckptUnsynced = false;
     return true;
 }

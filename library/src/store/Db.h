@@ -129,8 +129,8 @@ public:
     };
     // makes the last deferred commit durable (fsync of the WAL WITHOUT holding the connection), then clears its record
     DbResult syncDeferred();
-    void prearm();
-    bool prearmValid() const;                  // inside a deferred Tx, before its first write: no arm under the connection                             // N20 R25-01: arm the next commit's record without the connection
+    void prearm();                             // N20 R25-01: arm the next commit's record without the connection
+    bool prearmValid() const;                  // R26-03: is the record armed ahead still valid (no arm/commit since)?
     // a READ transaction (BEGIN DEFERRED ... COMMIT) that holds the ownership lock for its whole life (one consistent
     // snapshot; no other thread's statement in between)
     class ReadTx
@@ -152,15 +152,15 @@ public:
 private:
     struct Intent;
     friend struct IntentHooks;
-    std::shared_ptr<Intent> intent_;
+    std::shared_ptr<Intent> intent_;           // shared_ptr: deleter bound where Intent is complete
     std::shared_ptr<void> snap_;               // N20 R25-05: the streamed snapshot's held files (after the connection closes)
-    std::string snapName_;           // shared_ptr: deleter bound where Intent is complete
-    void afterCall (bool ok);
+    std::string snapName_;
+    void afterCall (bool ok);                  // N20 v2: records the outcome of a commit whose intent was written
     bool armIfWriting (sqlite3_stmt* st);
     std::string intentRefusal() const;
     void afterCheckpoint();
     void flushDeferred();
-    bool syncUnsyncedCheckpoint();                  // N20 v2: records the outcome of a commit whose intent was written
+    bool syncUnsyncedCheckpoint();             // N20 R26-01/R27-02: pages a deferred checkpoint copied, synced first
     mutable std::recursive_mutex own_;
     sqlite3* db_ = nullptr;
     std::string path_;

@@ -82,7 +82,8 @@ mj::Value store (fs::RootRegistry& reg, const fsys::path& dir, const std::string
     if (h != "sqlite_wal") { s.set ("state", str (h == "empty" ? "zero_bytes" : h)); ok = false; return s; }
     if (jr > 0) { s.set ("state", str ("rollback_journal_present")); ok = false; return s; }
     store::Db db; std::string walInfo;
-    store::Db::Fingerprint fpSnap;                              // N20 R26-05: re-checked when the check is done
+    store::Db::Fingerprint fpSnap, fpBefore;                    // N20 R26-05: re-checked when the check is done
+    (void) store::Db::fingerprint (reg, "data", name, fpBefore);   // N20 R27-01: compared on any refusal
     auto r = db.openSnapshot (reg, "data", name, &walInfo, store::Db::kBootstrapBudget, &fpSnap);
     // N20: a store held by a running session (Windows: the session's handles refuse the snapshot read) is IN USE, not
     // unreadable - seen on Windows CI as "unreadable / store_in_use" (TMUT.F)
@@ -100,7 +101,14 @@ mj::Value store (fs::RootRegistry& reg, const fsys::path& dir, const std::string
         tailIgnored = r.ok;
     }
     s.set ("wal_info", str (walInfo));
-    if (! r.ok) { s.set ("state", str ("unreadable")); s.set ("detail", str (r.message)); ok = false; return s; }
+    if (! r.ok)
+    {   // N20 R27-01: a refusal while the files changed (a running session saving: store_changed_during_snapshot, a short
+        // read, a read check that failed) is "changed during the check", not damage
+        store::Db::Fingerprint now;
+        if (! store::Db::fingerprint (reg, "data", name, now).ok || ! (now == fpBefore) || r.message.rfind ("store_changed_during_snapshot", 0) == 0)
+        { s.set ("state", str ("changed_during_check")); s.set ("detail", str (r.message)); ok = false; return s; }
+        s.set ("state", str ("unreadable")); s.set ("detail", str (r.message)); ok = false; return s;
+    }
     if (! tailIgnored && walInfo.find ("interrupted") != std::string::npos)
         advice.push_back ("Note: a save of " + name + " was interrupted; it was never completed and is ignored (every completed save is intact).");
     std::vector<store::Row> rows;
@@ -271,7 +279,9 @@ Diagnosis diagnose (const std::string& dataDir, int verifyBackups)
     std::vector<store::Row> savedRows; bool savedRead = false; std::string boundsExceeded;
     rep.set ("userdata", store (reg, dir, "userdata.sqlite", okU, d.advice, &savedRows, &savedRead, &boundsExceeded));
     rep.set ("index", store (reg, dir, "index.sqlite", okI, d.advice));
-    d.inUse = rep.get ("userdata").get ("state").s == "in_use" || rep.get ("index").get ("state").s == "in_use";
+    // N20 R27-01: a store that changed while it was checked (a running session saving) is in use - never damage
+    auto busy = [&] (const char* k) { const auto& st = rep.get (k).get ("state").s; return st == "in_use" || st == "changed_during_check"; };
+    d.inUse = busy ("userdata") || busy ("index");
     if (d.inUse)
     {
         rep.set ("state", str ("in_use_by_a_running_session"));
