@@ -412,7 +412,8 @@ ScanReport Scanner::scanRoot (const std::string& rootId, const ScanOptions& opt)
                     if (auto r = db.run ("INSERT OR REPLACE INTO quarantine (fs_volume, fs_id_hi, fs_id_lo, size, mtime_ns, location, op, reason, detail, at) VALUES (?, ?, ?, ?, ?, ?, 'identify', ?, NULL, ?)",
                                          { i64 (e.id.volume), i64 (e.id.idHigh), i64 (e.id.idLow), i64 (e.size), e.mtimeNs, rootId + ":" + join (D, e.name), res[k].detail, wallMs() }); ! r.ok) return storeFail (r, "quarantine");
                 if (v.verified && ! res[k].factsJson.empty())
-                    if (auto r = db.run ("INSERT OR IGNORE INTO container_facts (content_hash, format, json, facts_version) VALUES (?, ?, ?, 1)", { res[k].contentHash, res[k].format, res[k].factsJson }); ! r.ok) return storeFail (r, "facts");
+                    if (auto r = db.run ("INSERT INTO container_facts (content_hash, format, json, facts_version) VALUES (?, ?, ?, ?) ON CONFLICT (content_hash) DO UPDATE SET format = excluded.format, json = excluded.json,"
+                                         " facts_version = excluded.facts_version WHERE excluded.facts_version > container_facts.facts_version", { res[k].contentHash, res[k].format, res[k].factsJson, (std::int64_t) store::kFactsVersion }); ! r.ok) return storeFail (r, "facts");
             }
             point ("before_batch_commit");
             // N20 R7-03: a replaced event's `at` = when the index starts SHOWING the new file (just before this commit):

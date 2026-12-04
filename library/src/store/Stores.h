@@ -72,6 +72,7 @@ struct DuplicateGroup { std::string key; std::int64_t total = 0; std::vector<std
 struct GroupPage { std::int64_t offset = 0; std::int64_t limit = 1000; std::int64_t memberLimit = 1000; };   // bounded, paginated
 
 // L0b WP7: measured flags as bits on files.facts_flags (exact facts only; never inferred)
+constexpr int kFactsVersion = 2;   // L0c: v2 adds RMS per channel and sampler metadata (smpl/inst/INST/MARK/FLAC riff)
 enum : int { kFactDigitalSilence = 1, kFactIdenticalChannels = 2, kFactInvertedCopy = 4, kFactSilentChannel = 8, kFactFlatTop = 16,
              kFactFloat = 32, kFactGridBelowContainer = 64 };
 int factsFlags (const std::string& factsJson);   // from a worker's facts JSON

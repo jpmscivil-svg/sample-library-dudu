@@ -35,6 +35,7 @@ struct Result
     std::vector<std::uint64_t> flatTopRuns;
     std::vector<bool> atFullScale;
     std::vector<double> peak;             // linear, 1.0 = full scale (negative full scale of an int container = 1.0)
+    std::vector<double> rms;              // L0c facts v2: linear RMS per channel over finite samples, same scale as peak
     std::uint64_t leadingSilenceFrames = 0;
 };
 
@@ -53,8 +54,8 @@ private:
         double max = 0, min = 0; bool any = false, anyNonZero = false;
         double runVal = 0; std::uint64_t runLen = 0;      // current run of equal values
         std::uint64_t runsAtMax = 0, runsAtMin = 0;
-        double peak = 0;
-        std::uint64_t nonFinite = 0;
+        double peak = 0, sumSq = 0;
+        std::uint64_t nonFinite = 0, finite = 0;
     };
     void sample (Chan& c, double v);
     void closeRun (Chan& c);

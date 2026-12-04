@@ -438,6 +438,122 @@ void opFingerprint (std::int64_t id, const mj::Value& req)
 }
 
 // Exact facts: the whole file, streamed in blocks from the same admitted handle. Returns false with an error code.
+// L0c C6 facts v2 (design D2 4.7, B1-11): sampler metadata from the container's chunk directory only - WAV/RF64 smpl +
+// inst, AIFF INST + MARK, FLAC APPLICATION "riff" blocks carrying smpl/inst. Bounded: <= 1024 chunks / 128 blocks and
+// <= 64 KiB per metadata chunk; nothing else is read. Anything else (or nothing found) is "unknown".
+namespace meta
+{
+std::uint32_t le32 (const unsigned char* p) { return (std::uint32_t) p[0] | (std::uint32_t) p[1] << 8 | (std::uint32_t) p[2] << 16 | (std::uint32_t) p[3] << 24; }
+std::uint32_t be32 (const unsigned char* p) { return (std::uint32_t) p[3] | (std::uint32_t) p[2] << 8 | (std::uint32_t) p[1] << 16 | (std::uint32_t) p[0] << 24; }
+std::uint16_t be16 (const unsigned char* p) { return (std::uint16_t) ((p[0] << 8) | p[1]); }
+mj::Value range (int lo, int hi) { mj::Value a = mj::Value::array(); a.a.push_back (mj::Value::integer (lo)); a.a.push_back (mj::Value::integer (hi)); return a; }
+void parseSmpl (const std::vector<unsigned char>& d, mj::Value& out)
+{
+    if (d.size() < 36) return;
+    const auto unity = le32 (d.data() + 12), frac = le32 (d.data() + 16), loops = le32 (d.data() + 28);
+    if (unity <= 127) out.set ("root_note", mj::Value::integer (unity));
+    out.set ("fine_tune_cents", mj::Value::real ((double) frac / 4294967296.0 * 100.0));
+    mj::Value L = mj::Value::array();
+    for (std::uint32_t i = 0; i < loops && i < 64 && 36 + 24 * (i + 1) <= d.size(); ++i)
+    {
+        const auto* q = d.data() + 36 + 24 * i;
+        mj::Value lp = mj::Value::object();
+        lp.set ("type", mj::Value::integer (le32 (q + 4))); lp.set ("start", mj::Value::integer (le32 (q + 8))); lp.set ("end", mj::Value::integer (le32 (q + 12)));
+        L.a.push_back (std::move (lp));
+    }
+    out.set ("loops", L);
+    out.set ("source", mj::Value::string ("smpl"));
+}
+void parseInstWav (const std::vector<unsigned char>& d, mj::Value& out)
+{
+    if (d.size() < 7) return;
+    if (d[0] <= 127 && out.get ("root_note").type == mj::Type::Null) out.set ("root_note", mj::Value::integer (d[0]));
+    out.set ("inst_fine_tune_cents", mj::Value::integer ((std::int8_t) d[1])); out.set ("gain_db", mj::Value::integer ((std::int8_t) d[2]));
+    if (d[3] <= d[4] && d[4] <= 127) out.set ("key_range", range (d[3], d[4]));
+    if (d[5] >= 1 && d[5] <= d[6] && d[6] <= 127) out.set ("vel_range", range (d[5], d[6]));
+    out.set ("inst", mj::Value::boolean (true));
+}
+bool readChunk (const SourceFile& f, std::uint64_t off, std::uint64_t size, std::uint64_t fileSize, std::vector<unsigned char>& d)
+{
+    if (size > 65536 || off + size > fileSize) return false;
+    d.resize ((size_t) size);
+    return f.readAt (off, d.data(), d.size()) == d.size();
+}
+void riffChunks (const SourceFile& f, std::uint64_t from, std::uint64_t end, std::uint64_t fileSize, mj::Value& out)
+{
+    std::uint64_t off = from, ds64Data = 0; int n = 0;
+    std::vector<unsigned char> d;
+    while (off + 8 <= end && n++ < 1024)
+    {
+        unsigned char h[8];
+        if (f.readAt (off, h, 8) != 8) break;
+        const std::string id ((const char*) h, 4);
+        std::uint64_t size = le32 (h + 4);
+        if (id == "data" && size == 0xFFFFFFFFu && ds64Data) size = ds64Data;
+        if (id == "ds64" && readChunk (f, off + 8, std::min<std::uint64_t> (size, 28), fileSize, d) && d.size() >= 16)
+            ds64Data = (std::uint64_t) le32 (d.data() + 8) | (std::uint64_t) le32 (d.data() + 12) << 32;
+        if (id == "smpl" && readChunk (f, off + 8, std::min<std::uint64_t> (size, 36 + 24 * 64), fileSize, d)) parseSmpl (d, out);
+        if (id == "inst" && readChunk (f, off + 8, std::min<std::uint64_t> (size, 7), fileSize, d)) parseInstWav (d, out);
+        off += 8 + size + (size & 1);
+    }
+}
+mj::Value sampler (const SourceFile& f, std::uint64_t size, const std::string& format)
+{
+    mj::Value out = mj::Value::object();
+    unsigned char h[12] {};
+    if (size >= 12 && f.readAt (0, h, 12) == 12)
+    {
+        const std::string a ((const char*) h, 4), b ((const char*) h + 8, 4);
+        if ((a == "RIFF" || a == "RF64") && b == "WAVE") riffChunks (f, 12, size, size, out);
+        else if (a == "FORM" && (b == "AIFF" || b == "AIFC"))
+        {
+            std::uint64_t off = 12; int n = 0; std::vector<unsigned char> d;
+            while (off + 8 <= size && n++ < 1024)
+            {
+                unsigned char c[8];
+                if (f.readAt (off, c, 8) != 8) break;
+                const std::string id ((const char*) c, 4); const std::uint64_t len = be32 (c + 4);
+                if (id == "INST" && readChunk (f, off + 8, std::min<std::uint64_t> (len, 20), size, d) && d.size() >= 20)
+                {
+                    if (d[0] <= 127) out.set ("root_note", mj::Value::integer (d[0]));
+                    out.set ("inst_fine_tune_cents", mj::Value::integer ((std::int8_t) d[1]));
+                    if (d[2] <= d[3] && d[3] <= 127) out.set ("key_range", range (d[2], d[3]));
+                    if (d[4] >= 1 && d[4] <= d[5] && d[5] <= 127) out.set ("vel_range", range (d[4], d[5]));
+                    out.set ("gain_db", mj::Value::integer ((std::int16_t) be16 (d.data() + 6)));
+                    out.set ("sustain_loop_mode", mj::Value::integer (be16 (d.data() + 8)));
+                    out.set ("source", mj::Value::string ("INST"));
+                }
+                if (id == "MARK" && readChunk (f, off + 8, len, size, d) && d.size() >= 2)
+                    out.set ("markers", mj::Value::integer (std::min<int> (be16 (d.data()), 256)));
+                off += 8 + len + (len & 1);
+            }
+        }
+        else if (std::string ((const char*) h, 4) == "fLaC")
+        {
+            std::uint64_t off = 4; int n = 0; std::vector<unsigned char> d; bool last = false;
+            while (! last && off + 4 <= size && n++ < 128)
+            {
+                unsigned char c[4];
+                if (f.readAt (off, c, 4) != 4) break;
+                last = (c[0] & 0x80) != 0; const int type = c[0] & 0x7f;
+                const std::uint64_t len = (std::uint64_t) c[1] << 16 | (std::uint64_t) c[2] << 8 | c[3];
+                if (type == 2 && len >= 12 && len <= 65536 && readChunk (f, off + 4, len, size, d) && std::string ((const char*) d.data(), 4) == "riff")
+                {   // an embedded RIFF chunk (flac --keep-foreign-metadata)
+                    const std::string id ((const char*) d.data() + 4, 4); const std::uint32_t csz = le32 (d.data() + 8);
+                    std::vector<unsigned char> body (d.begin() + 12, d.begin() + 12 + std::min<std::size_t> (csz, d.size() - 12));
+                    if (id == "smpl") parseSmpl (body, out);
+                    if (id == "inst") parseInstWav (body, out);
+                }
+                off += 4 + len;
+            }
+        }
+    }
+    (void) format;
+    if (out.o.empty()) return mj::Value::string ("unknown");
+    return out;
+}
+} // namespace meta
+
 bool factsOn (std::int64_t id, const SourceFile& f, const SourceFile::Meta& before, mj::Value& o, std::string& err)
 {
     auto a = admit (f, before.size);
@@ -485,6 +601,10 @@ bool factsOn (std::int64_t id, const SourceFile& f, const SourceFile::Meta& befo
     { ft.a.push_back (mj::Value::integer ((std::int64_t) r.flatTopRuns[c])); fs.a.push_back (mj::Value::boolean (r.atFullScale[c])); pk.a.push_back (mj::Value::real (r.peak[c])); }
     o.set ("flat_top_runs", ft); o.set ("at_full_scale", fs); o.set ("peak", pk);
     o.set ("leading_silence_frames", mj::Value::integer ((std::int64_t) r.leadingSilenceFrames));
+    mj::Value rm = mj::Value::array(); for (double x : r.rms) rm.a.push_back (mj::Value::real (x));
+    o.set ("rms", rm);                                                          // facts v2
+    o.set ("sampler", meta::sampler (f, before.size, a.pf.format));            // facts v2
+    o.set ("facts_version", mj::Value::integer (2));
     o.set ("stable", mj::Value::boolean (sameMeta (before, after)));
     return true;
 }
@@ -496,6 +616,15 @@ void opFacts (std::int64_t id, const mj::Value& req)
     const auto before = f.meta();
     mj::Value o; std::string err;
     if (! factsOn (id, f, before, o, err)) { sendError (id, err); return; }
+    mj::Value fs = metaJson (before);                                          // facts_upgrade binds the result to the indexed file
+#ifdef _WIN32
+    fs.set ("mtime_ns", mj::Value::integer (plat::fileTimeToUnixNs ((std::int64_t) before.mtime)));
+    fs.set ("ctime_ns", mj::Value::integer (plat::fileTimeToUnixNs ((std::int64_t) before.ctime)));
+#else
+    fs.set ("mtime_ns", mj::Value::integer (before.mtime));
+    fs.set ("ctime_ns", mj::Value::integer (before.ctime));
+#endif
+    o.set ("fs", fs);
     sendResult (id, o);
 }
 
@@ -797,6 +926,7 @@ int loop()
 #ifdef SLD_WORKER_JUCE
         else if (op == "fingerprint" && gRole == "scan") opFingerprint (id, req);
         else if (op == "facts" && gRole == "scan") opFacts (id, req);
+        else if (op == "facts_upgrade" && gRole == "scan") opFacts (id, req);   // facts v2 for rows indexed with v1
         else if (op == "identify" && gRole == "scan") opIdentify (id, req);
         else if (op == "audition_decode" && gRole == "audition") opAuditionDecode (id, req);
         else if (op == "kit_decode" && gRole == "scan") opKitDecode (id, req);

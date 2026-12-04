@@ -4,6 +4,7 @@
 #include <algorithm>
 #include "util/Platform.h"
 #include "scan/WorkerIdentifier.h"
+#include "worker/Dispatcher.h"
 #include <cctype>
 #include <chrono>
 #include <ctime>
@@ -594,11 +595,65 @@ bool AppModel::startScan (const std::vector<std::string>& rootIds, std::function
                      + std::to_string (r.unsupported + r.failed + r.quarantined) + " not playable)  ";
             if (r.cancelled) break;
         }
+        if (! closed_.load() && ! cancelRequested_.load())
+        {   // L0c C6: older container facts are upgraded in the background after indexing (bounded per run; resumable)
+            const auto u = upgradeFactsImpl (5000, {});
+            if (u.upgraded || u.remaining) summary += " facts upgraded: " + std::to_string (u.upgraded) + (u.remaining ? ", " + std::to_string (u.remaining) + " left" : std::string());
+        }
         if (! closed_.load() && onDone) onDone (summary);
         { std::lock_guard<std::mutex> g (lifeMu_); scanRunning_.store (false); }
         lifeCv_.notify_all();
     });
     return true;
+}
+
+// ------------------------------------------------------------------------------------------------- L0c C6 facts upgrade
+AppModel::FactsUpgradeReport AppModel::upgradeFacts (int maxItems, std::function<void (int, int)> onProgress)
+{
+    FactsUpgradeReport rep;
+    if (closed_.load()) { rep.error = "closed"; return rep; }
+    if (scanRunning_.load()) { rep.error = "busy: indexing is running (the upgrade follows it)"; return rep; }
+    return upgradeFactsImpl (maxItems, std::move (onProgress));
+}
+
+AppModel::FactsUpgradeReport AppModel::upgradeFactsImpl (int maxItems, std::function<void (int, int)> onProgress)
+{
+    FactsUpgradeReport rep;
+    const std::int64_t want = store::kFactsVersion;
+    std::vector<store::Row> rows;
+    if (auto q = discover_.query ("SELECT f.content_hash, f.root_id, f.rel_path, f.fs_volume, f.fs_id_hi, f.fs_id_lo, f.size, f.mtime_ns"
+                                  " FROM container_facts c JOIN files f ON f.content_hash = c.content_hash AND f.state = 'present' AND f.weak_id = 0"
+                                  " WHERE c.facts_version < ? GROUP BY c.content_hash ORDER BY c.content_hash LIMIT ?", { want, (std::int64_t) std::max (0, maxItems) }, rows); ! q.ok)
+    { rep.error = "index: " + q.message; return rep; }
+    auto i64 = [] (const store::Value& v) { return std::holds_alternative<std::int64_t> (v) ? std::get<std::int64_t> (v) : (std::int64_t) 0; };
+    auto str = [] (const store::Value& v) { return std::holds_alternative<std::string> (v) ? std::get<std::string> (v) : std::string(); };
+    int done = 0;
+    for (auto& r : rows)
+    {
+        if (closed_.load() || cancelRequested_.load()) { rep.cancelled = true; break; }
+        const auto hash = str (r[0]), rootId = str (r[1]), rel = str (r[2]);
+        const auto root = reg_.find (rootId);
+        mj::Value req = mj::Value::object(); std::string err;
+        if (! root || ! worker::sourceRef (reg_, root->path + "/" + rel, req, err)) { ++rep.failed; continue; }
+        req.set ("op", mj::Value::string ("facts_upgrade"));
+        auto lease = pool_->lease ("scan", err, 30000);
+        if (! lease) { ++rep.failed; continue; }
+        const auto res = lease.get()->call (req, 0);
+        if (res.fatal()) { lease.retire(); ++rep.failed; continue; }
+        if (res.kind != worker::CallResult::Ok) { ++rep.failed; continue; }
+        auto facts = res.result;
+        const auto fs = facts.get ("fs");
+        const bool same = facts.get ("stable").b && fs.get ("volume").i == i64 (r[3]) && fs.get ("id_hi").i == i64 (r[4]) && fs.get ("id_lo").i == i64 (r[5])
+                          && fs.get ("size").i == i64 (r[6]) && fs.get ("mtime_ns").i == i64 (r[7]);
+        if (! same) { ++rep.skippedChanged; continue; }                       // not the indexed file any more: the next scan
+        for (auto it = facts.o.begin(); it != facts.o.end(); ) it = it->first == "fs" ? facts.o.erase (it) : it + 1;
+        if (auto w = idx_.db().run ("UPDATE container_facts SET json = ?, facts_version = ? WHERE content_hash = ? AND facts_version < ?",
+                                    { mj::write (facts), want, hash, want }); ! w.ok) { rep.error = "index: " + w.message; break; }
+        ++rep.upgraded;
+        if (onProgress) onProgress (++done, (int) rows.size());
+    }
+    rep.remaining = (int) discover_.scalarInt ("SELECT count(*) FROM container_facts WHERE facts_version < ?", { want }).value_or (0);
+    return rep;
 }
 
 // ------------------------------------------------------------------------------------------------- L0b WP5 indexing

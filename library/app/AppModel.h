@@ -42,6 +42,13 @@ public:
     bool startScan (const std::vector<std::string>& rootIds, std::function<void (const scan::Progress&)> onProgress,
                     std::function<void (const std::string& summary)> onDone);
     bool scanning() const { return scanRunning_.load(); }
+    // L0c C6 facts upgrade (design D2 4.7): rows whose container facts are older than store::kFactsVersion are
+    // re-analysed by a scan worker ("facts_upgrade": RMS + sampler metadata) and updated only while the file is still
+    // the indexed one (FsInstanceId, size, LastWrite); a newer version is never overwritten. Resumable (the next run
+    // picks up what is left), cancellable (close / cancel), progress per item. Runs after indexing on the scan thread;
+    // callable directly while no indexing runs.
+    struct FactsUpgradeReport { int upgraded = 0, skippedChanged = 0, failed = 0, remaining = 0; bool cancelled = false; std::string error; };
+    FactsUpgradeReport upgradeFacts (int maxItems, std::function<void (int done, int total)> onProgress = {});
     // Opens (creating if needed) the data root and the stores, then re-registers the saved roots.
     bool open (const std::string& dataDir, const std::string& exePath, std::string& error);
 private:
@@ -164,6 +171,7 @@ public:
     fs::RootRegistry& registry() { return reg_; }
     fs::SafeWriter& writer() { return *writer_; }
     store::UserData& userData() { return ud_; }
+    store::Index& index() { return idx_; }                // tests / diagnostics
     worker::WorkerPool& pool() { return *pool_; }
     // Test hook: runs after a new root's row is committed and before anything else (crash-consistency tests).
     std::function<void()> testAfterRootCommit;
@@ -191,6 +199,7 @@ private:
     std::vector<RootRow> failed_;
     std::string discoverWhere (const DiscoverFilter& f, std::vector<store::Value>& args, std::string* error = nullptr);
     struct ResolvedRow { std::int64_t id = 0; std::string pcmId, rootId, rel, state; };
+    FactsUpgradeReport upgradeFactsImpl (int maxItems, std::function<void (int, int)> onProgress);
     std::string resolveRow (const DiscoverRow& shown, ResolvedRow& now);   // "" = still the row that was shown
     struct LocIdent { ResolvedRow now; std::string dir; std::int64_t vol = 0, hi = 0, lo = 0, size = 0, mt = 0, ct = 0; bool weak = false; std::string why; };
     std::string locIdentity (const DiscoverRow& shown, LocIdent& out);    // resolveRow + the index's identity values

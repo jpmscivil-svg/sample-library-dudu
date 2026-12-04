@@ -25,6 +25,7 @@ void Accumulator::sample (Chan& c, double v)
     if (v < c.min) { c.min = v; c.runsAtMin = 0; }
     if (v != 0) c.anyNonZero = true;
     c.peak = std::max (c.peak, std::abs (v));
+    c.sumSq += v * v; ++c.finite;
     if (c.runLen > 0 && v == c.runVal) ++c.runLen;
     else { closeRun (c); c.runVal = v; c.runLen = 1; }
 }
@@ -113,6 +114,7 @@ Result Accumulator::finish()
         r.flatTopRuns.push_back (runs);
         r.atFullScale.push_back (c.anyNonZero && (c.max >= fsPos || c.min <= fsNeg));
         r.peak.push_back (c.peak / scale);
+        r.rms.push_back (c.finite ? std::sqrt (c.sumSq / (double) c.finite) / scale : 0.0);
     }
     r.identityUndetermined = nonFinite_ > 0;
     if (nch_ >= 2 && ! r.identityUndetermined)
