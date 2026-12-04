@@ -10,6 +10,8 @@
 #include "audition/Audition.h"
 #include <atomic>
 #include <mutex>
+#include <thread>
+#include <condition_variable>
 #include <functional>
 #include <memory>
 #include <set>
@@ -23,6 +25,23 @@ struct RootRow { std::string id, path, kind, state; };
 class AppModel
 {
 public:
+    AppModel() = default;
+    ~AppModel();
+    AppModel (const AppModel&) = delete;
+    AppModel& operator= (const AppModel&) = delete;
+    // L0c C1 (D2 4.1, B1-04): ordered shutdown of everything the session owns - cancel the scan and the apply, join
+    // their threads, then the audition engine, the workers and the stores (discover, index, user data), the session
+    // lock and the writer. Every thread is AppModel's. Returns false if the threads did not stop within deadlineMs
+    // (e.g. a storage stall): nothing was closed then, and the caller should end the process without destroying the
+    // model (equivalent to a kill, which the stores' commit-intent rules cover). Idempotent; after it, every entry
+    // point refuses ("closed").
+    bool close (int deadlineMs = 10000);
+    bool closed() const { return closed_.load(); }
+    // L0c C1: indexing on AppModel's own thread (the shell keeps none). onProgress runs on that thread; onDone runs on
+    // it at the end with a one-line summary per root (the shell posts it to the message thread). One scan at a time.
+    bool startScan (const std::vector<std::string>& rootIds, std::function<void (const scan::Progress&)> onProgress,
+                    std::function<void (const std::string& summary)> onDone);
+    bool scanning() const { return scanRunning_.load(); }
     // Opens (creating if needed) the data root and the stores, then re-registers the saved roots.
     bool open (const std::string& dataDir, const std::string& exePath, std::string& error);
 private:
@@ -121,6 +140,10 @@ private:
     store::Db::Checkpoint lastCheckpoint_;
     std::string bootWal_;
     std::string startNote_;
+    std::atomic<bool> closed_ { false }, scanRunning_ { false };
+    std::thread scanThread_;
+    std::mutex lifeMu_; std::condition_variable lifeCv_;
+    bool joinScan (int deadlineMs);
     std::vector<std::string> bootRoots_;          // complete root records seen by the bootstrap snapshot
 };
 } // namespace sld::app

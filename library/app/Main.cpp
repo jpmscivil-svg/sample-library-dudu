@@ -7,7 +7,8 @@
  #ifndef NOMINMAX
   #define NOMINMAX
  #endif
- #include <windows.h>
+ #include <cstdlib>
+#include <windows.h>
  #include <shellapi.h>
 #endif
 #include "AppModel.h"
@@ -66,7 +67,7 @@ public:
         cancel.onClick = [this]
         {   // N20 R21-03: during indexing Cancel stops the scan; while index changes are applied it pauses them after the
             // current batch (they resume at the next indexing or start)
-            if (scanThread.joinable()) { model.cancelScan(); status.setText ("cancelling...", juce::dontSendNotification); }
+            if (model.scanning()) { model.cancelScan(); status.setText ("cancelling...", juce::dontSendNotification); }
             else if (model.applyStatus().running) { model.cancelApply(); status.setText ("pausing the index changes after the current batch...", juce::dontSendNotification); }
         };
         cancel.setEnabled (false);
@@ -103,7 +104,7 @@ public:
         setSize (1100, 720);
         startTimerHz (10);
     }
-    ~MainView() override { stopTimer(); devices.removeAudioCallback (&out); player.stop(); if (scanThread.joinable()) { model.cancelScan(); scanThread.join(); } }
+    ~MainView() override { stopTimer(); devices.removeAudioCallback (&out); player.stop(); model.cancelScan(); }
 
     void refresh()
     {
@@ -211,32 +212,25 @@ private:
     }
     void startScan()
     {
-        if (scanThread.joinable()) return;
+        if (model.scanning()) return;
         std::vector<std::string> ids; for (auto& r : model.roots()) if (r.kind == "source" && r.state == "ok") ids.push_back (r.id);
         if (ids.empty()) { status.setText ("no source folder to index", juce::dontSendNotification); return; }
         for (auto* b : { &addSource, &setAssets, &addExport, &scan }) b->setEnabled (false);   // no root changes while scanning
         model.beginIndexing();
         cancel.setEnabled (true);
         juce::Component::SafePointer<MainView> safe (this);
-        scanThread = std::thread ([this, ids, safe]
+        // L0c C1: the thread is the model's (it joins it at close); the summary comes back on the message thread
+        // the progress text lives in a shared box: the view may close before the model has joined the scan thread
+        model.startScan (ids, [box = progressBox] (const scan::Progress& p)
         {
-            std::string summary;
-            for (auto& id : ids)
-            {
-                const auto r = model.scanSource (id, [this] (const scan::Progress& p)
-                {
-                    std::lock_guard<std::mutex> g (progressMu); progressText = juce::String (p.filesDone) + " files, " + juce::String (p.dirsDone) + " folders done";
-                });
-                summary += id + ": " + (r.completed ? "complete" : r.cancelled ? "cancelled" : r.offline ? "offline" : "stopped " + r.error)
-                         + " (" + std::to_string (r.identified) + " new, " + std::to_string (r.unchanged) + " unchanged, " + std::to_string (r.missing) + " missing, "
-                         + std::to_string (r.unsupported + r.failed + r.quarantined) + " not playable)  ";
-                if (r.cancelled) break;
-            }
+            std::lock_guard<std::mutex> g (box->mu); box->text = juce::String (p.filesDone) + " files, " + juce::String (p.dirsDone) + " folders done";
+        },
+        [safe] (const std::string& summary)
+        {
             juce::MessageManager::callAsync ([safe, summary]
             {
                 if (auto* v = safe.getComponent())
                 {
-                    v->scanThread.join();
                     // N20 bounded saves (design v2 4.3): applied in bounded batches on the runner thread; the window
                     // stays responsive and the timer shows the progress, then the result (R20-02/R20-05)
                     v->scanSummary = juce::String (summary);
@@ -251,7 +245,7 @@ private:
     }
     void timerCallback() override
     {
-        if (scanThread.joinable()) { std::lock_guard<std::mutex> g (progressMu); status.setText ("indexing: " + progressText, juce::dontSendNotification); return; }
+        if (model.scanning()) { std::lock_guard<std::mutex> g (progressBox->mu); status.setText ("indexing: " + progressBox->text, juce::dontSendNotification); return; }
         {   // N20 bounded saves: index changes in progress (or not applied), then the result of the run once
             const auto as = model.applyStatus();
             cancel.setEnabled (as.running);                     // N20 R21-03: Cancel pauses the background apply
@@ -303,10 +297,10 @@ private:
     std::int64_t total = 0;
     std::map<int, std::vector<app::AppModel::DiscoverRow>> pages;
     std::unique_ptr<juce::FileChooser> chooser;
-    std::thread scanThread;
     juce::String scanSummary, startNote;
     int shownApplyRuns = 0;
-    std::mutex progressMu; juce::String progressText;
+    struct ProgressBox { std::mutex mu; juce::String text; };
+    std::shared_ptr<ProgressBox> progressBox = std::make_shared<ProgressBox>();
 };
 
 class MainWindow : public juce::DocumentWindow
@@ -392,7 +386,13 @@ public:
         }
         window = std::make_unique<MainWindow> (model);
     }
-    void shutdown() override { window.reset(); }
+    void shutdown() override
+    {
+        window.reset();
+        // L0c C1 (D2 4.1): ordered close with a deadline; if a storage stall keeps a thread past it, the process ends
+        // without closing the stores (equivalent to a kill, covered by the stores' commit-intent rules)
+        if (! model.close (10000)) std::_Exit (0);
+    }
     void systemRequestedQuit() override { quit(); }
 private:
     app::AppModel model;

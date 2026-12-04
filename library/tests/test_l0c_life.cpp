@@ -118,3 +118,87 @@ TEST (L0cLife, NoUnlockedSectionStartsWhileClosing)
     CHECK (entered.load() == 0);
     store::Db::testUnlockedHook = nullptr;
 }
+
+// ---------------------------------------------------------------------------------------- AppModel (D2 4.1, B1-04)
+#include "AppModel.h"
+#include "Corpus.h"
+#include "sqlite3.h"
+
+namespace
+{
+const std::string kExe = SLD_TEST_WORKER_EXE;
+std::int64_t quarantineRows (const fsys::path& dataDir)
+{
+    sqlite3* db = nullptr; std::int64_t n = -1;
+    if (sqlite3_open_v2 (s8 (dataDir / "index.sqlite").c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK)
+    {
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2 (db, "SELECT count(*) FROM quarantine", -1, &st, nullptr) == SQLITE_OK && sqlite3_step (st) == SQLITE_ROW) n = sqlite3_column_int64 (st, 0);
+        sqlite3_finalize (st);
+    }
+    sqlite3_close (db);
+    return n;
+}
+} // namespace
+
+// close() during indexing: the scan thread (the model's) stops and is joined; no file is charged with a crash (nothing
+// is quarantined by a shutdown); the store reopens and a new scan completes
+TEST (L0cLife, CloseDuringIndexingJoinsTheScanAndQuarantinesNothing)
+{
+    const auto base = fsys::path (sldt::tempDir ("l0c-close-scan"));
+    std::error_code ec; fsys::create_directories (base / "Samples", ec);
+    sldc::Spec spec; spec.files = 400; sldc::Manifest man; std::string err;
+    CHECK (sldc::synthetic (s8 (base / "Samples"), spec, man, err));
+    {
+        app::AppModel m;
+        CHECK (m.open (s8 (base / "Data"), kExe, err));
+        CHECK (m.addSource (s8 (base / "Samples")).ok);
+        std::string id; for (auto& r : m.roots()) if (r.kind == "source") id = r.id;
+        std::atomic<int> progress { 0 }; std::atomic<bool> done { false };
+        CHECK (m.startScan ({ id }, [&] (const scan::Progress&) { ++progress; }, [&] (const std::string&) { done = true; }));
+        CHECK (! m.startScan ({ id }, {}, {}));                              // one scan at a time
+        while (progress.load() == 0 && m.scanning()) std::this_thread::sleep_for (std::chrono::milliseconds (2));
+        const auto t0 = clk::now();
+        CHECK (m.close (10000));
+        sldt::note ("close_ms", std::to_string ((int) std::chrono::duration<double, std::milli> (clk::now() - t0).count()));
+        CHECK (! m.scanning());
+        CHECK (m.closed());
+        CHECK (! m.addSource (s8 (base / "Samples")).ok);                    // every entry point refuses after close
+        CHECK (! m.startScan ({ id }, {}, {}));
+        CHECK (! done.load());                                               // a closed session reports no completion
+    }
+    CHECK (quarantineRows (base / "Data") == 0);
+    app::AppModel m;
+    CHECK (m.open (s8 (base / "Data"), kExe, err));
+    std::string id; for (auto& r : m.roots()) if (r.kind == "source") id = r.id;
+    std::atomic<bool> done { false }; std::string summary;
+    CHECK (m.startScan ({ id }, {}, [&] (const std::string& s) { summary = s; done = true; }));
+    while (m.scanning()) std::this_thread::sleep_for (std::chrono::milliseconds (5));
+    CHECK (done.load());
+    sldt::note ("rescan", summary);
+    CHECK (summary.find ("complete") != std::string::npos);
+    CHECK (m.close());
+    fsys::remove_all (base, ec);
+}
+
+// T-LIFE-4: a thread that does not stop in time (a storage stall is simulated by a scan progress callback that blocks)
+// makes close() return false WITHOUT closing anything; a later unbounded close completes normally
+TEST (L0cLife, CloseDeadlineReturnsFalseWithoutClosingAnything)
+{
+    const auto base = fsys::path (sldt::tempDir ("l0c-deadline"));
+    std::error_code ec; fsys::create_directories (base / "Samples", ec);
+    sldc::Spec spec; spec.files = 200; sldc::Manifest man; std::string err;
+    CHECK (sldc::synthetic (s8 (base / "Samples"), spec, man, err));
+    app::AppModel m;
+    CHECK (m.open (s8 (base / "Data"), kExe, err));
+    CHECK (m.addSource (s8 (base / "Samples")).ok);
+    std::string id; for (auto& r : m.roots()) if (r.kind == "source") id = r.id;
+    std::atomic<bool> blocked { false };
+    CHECK (m.startScan ({ id }, [&] (const scan::Progress&) { if (! blocked.exchange (true)) std::this_thread::sleep_for (std::chrono::milliseconds (1500)); }, {}));
+    while (! blocked.load() && m.scanning()) std::this_thread::sleep_for (std::chrono::milliseconds (2));
+    CHECK (! m.close (200));                                                 // the scan thread is still in its callback
+    CHECK (m.scanning());
+    CHECK (m.close (-1));                                                    // now it ends; everything closes
+    CHECK (! m.scanning());
+    fsys::remove_all (base, ec);
+}

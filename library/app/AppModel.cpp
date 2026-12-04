@@ -5,6 +5,7 @@
 #include "util/Platform.h"
 #include "scan/WorkerIdentifier.h"
 #include <cctype>
+#include <chrono>
 #include <ctime>
 #include <map>
 #include <filesystem>
@@ -340,6 +341,8 @@ std::string rootSignature (const std::string& path, const fs::FileIdentity& id)
 
 fs::Status AppModel::addSource (const std::string& path, SameAs choice)
 {
+    if (closed_.load()) return fs::Status::fail ("closed");
+
     const auto st = plat::statNoFollow (path);
     if (! st.ok || ! st.isDir) return addRoot (path, fs::RootKind::Source, "src");          // add() reports the problem
     const fs::FileIdentity ident { st.volume, st.idHigh, st.idLow };
@@ -383,10 +386,12 @@ fs::Status AppModel::addSource (const std::string& path, SameAs choice)
     if (! sig.empty()) ud_.db().run ("UPDATE roots SET marker_hash = ? WHERE id = ?", { sig, id });
     return fs::Status::good();
 }
-fs::Status AppModel::addExport (const std::string& path) { return addRoot (path, fs::RootKind::Export, "exp"); }
+fs::Status AppModel::addExport (const std::string& path) { if (closed_.load()) return fs::Status::fail ("closed"); return addRoot (path, fs::RootKind::Export, "exp"); }
 
 fs::Status AppModel::setAssets (const std::string& path)
 {
+    if (closed_.load()) return fs::Status::fail ("closed");
+
     if (fs::insideByIdentity (path, appDir_)) return fs::Status::fail ("assets_inside_app_folder", path);
     if (fs::insideByIdentity (path, dataDir_)) return fs::Status::fail ("assets_inside_data_root", path);
     if (fs::insideByIdentity (dataDir_, path)) return fs::Status::fail ("data_root_inside_assets", path);
@@ -404,6 +409,8 @@ std::vector<RootRow> AppModel::roots()
 
 std::string AppModel::backup (std::string& error)
 {
+    if (closed_.load()) { error = "closed"; return {}; }
+
     char stamp[32]; const std::time_t t = std::time (nullptr); std::strftime (stamp, sizeof stamp, "%Y%m%dT%H%M%SZ", std::gmtime (&t));
     std::string rel;
     if (auto r = ud_.writeBackup (*writer_, "data", stamp, rel); ! r.ok) { error = r.message; return {}; }
@@ -427,13 +434,91 @@ std::string AppModel::workerStatus()
     return s;
 }
 
+// ------------------------------------------------------------------------------------------------- L0c C1 lifecycle
+AppModel::~AppModel()
+{
+    // a destructor cannot abandon members: it waits as long as it takes (the shell calls close() with a deadline first)
+    if (! close (10000)) close (-1);
+}
+
+bool AppModel::joinScan (int deadlineMs)
+{
+    if (! scanThread_.joinable()) return true;
+    {
+        std::unique_lock<std::mutex> g (lifeMu_);
+        if (deadlineMs < 0) lifeCv_.wait (g, [this] { return ! scanRunning_.load(); });
+        else if (! lifeCv_.wait_for (g, std::chrono::milliseconds (deadlineMs), [this] { return ! scanRunning_.load(); })) return false;
+    }
+    scanThread_.join();
+    return true;
+}
+
+bool AppModel::close (int deadlineMs)
+{
+    const auto t0 = std::chrono::steady_clock::now();
+    auto left = [&] { if (deadlineMs < 0) return -1; const auto used = (int) std::chrono::duration_cast<std::chrono::milliseconds> (std::chrono::steady_clock::now() - t0).count(); return std::max (0, deadlineMs - used); };
+    closed_.store (true);
+    cancelScan();                                               // signalled at once (L-P12)
+    if (applier_) applier_->cancel();
+    if (! joinScan (left())) return false;                      // the scan stops after its current chunk
+    if (applier_)
+    {   // the runner stops between batches; a batch stalled in storage keeps it - bounded by the deadline
+        while (applier_->status().running)
+        {
+            if (deadlineMs >= 0 && left() == 0) return false;
+            std::this_thread::sleep_for (std::chrono::milliseconds (5));
+        }
+        applier_->stop();                                       // joins the thread (it closes its own index connection)
+        applier_.reset();
+    }
+    // nothing of this session runs any more: release in reverse dependency order
+    auditioner_.reset();
+    cache_.reset();
+    pool_.reset();                                              // no caller is left, so no call can end as a crash
+    discover_.close();
+    idx_.db().close();
+    ud_.db().close();                                           // waits for any unlocked section (Db gate)
+    storeLock_.reset();
+    writer_.reset();
+    return true;
+}
+
+bool AppModel::startScan (const std::vector<std::string>& rootIds, std::function<void (const scan::Progress&)> onProgress,
+                          std::function<void (const std::string&)> onDone)
+{
+    if (closed_.load() || scanRunning_.load() || rootIds.empty()) return false;
+    if (scanThread_.joinable()) scanThread_.join();             // the previous scan has ended (scanRunning_ is false)
+    beginIndexing();
+    scanRunning_.store (true);
+    scanThread_ = std::thread ([this, rootIds, onProgress = std::move (onProgress), onDone = std::move (onDone)]
+    {
+        std::string summary;
+        for (auto& id : rootIds)
+        {
+            if (closed_.load()) break;
+            const auto r = scanSource (id, onProgress);
+            summary += id + ": " + (r.completed ? "complete" : r.cancelled ? "cancelled" : r.offline ? "offline" : "stopped " + r.error)
+                     + " (" + std::to_string (r.identified) + " new, " + std::to_string (r.unchanged) + " unchanged, " + std::to_string (r.missing) + " missing, "
+                     + std::to_string (r.unsupported + r.failed + r.quarantined) + " not playable)  ";
+            if (r.cancelled) break;
+        }
+        if (! closed_.load() && onDone) onDone (summary);
+        { std::lock_guard<std::mutex> g (lifeMu_); scanRunning_.store (false); }
+        lifeCv_.notify_all();
+    });
+    return true;
+}
+
 // ------------------------------------------------------------------------------------------------- L0b WP5 indexing
 scan::ScanReport AppModel::scanSource (const std::string& rootId, std::function<void (const scan::Progress&)> onProgress)
 {
+    if (closed_.load() && ! scanRunning_.load()) { scan::ScanReport c; c.cancelled = true; return c; }
+
     scan::WorkerIdentifier id (*pool_);
     scan::Scanner sc (idx_, reg_, id);
     if (onProgress) sc.onProgress = std::move (onProgress);
     { std::lock_guard<std::mutex> g (scanMu_); activeScan_ = &sc; }
+    if (closed_.load()) sc.cancel();                            // L0c C1: a close that signalled before this registration
     scan::ScanOptions o;
     o.externalCancel = &cancelRequested_;
     if (cancelRequested_.load()) { scan::ScanReport c; c.cancelled = true; { std::lock_guard<std::mutex> g (scanMu_); activeScan_ = nullptr; } return c; }
@@ -454,7 +539,7 @@ void AppModel::cancelScan()
     if (activeScan_) activeScan_->cancel();
 }
 
-void AppModel::requestApply() { if (applier_) applier_->request(); }
+void AppModel::requestApply() { if (applier_ && ! closed_.load()) applier_->request(); }
 void AppModel::cancelApply() { if (applier_) applier_->cancel(); }
 void AppModel::setApplyListener (std::function<void()> f) { applyListener_ = std::move (f); if (applier_) applier_->setOnChange (applyListener_); }
 scan::ApplyRunner::Status AppModel::applyStatus() const { return applier_ ? applier_->status() : scan::ApplyRunner::Status {}; }
@@ -551,6 +636,8 @@ std::vector<AppModel::DiscoverRow> AppModel::discoverPage (const DiscoverFilter&
 
 bool AppModel::auditionItem (std::int64_t fileRowId, audition::Item& it, std::string& error)
 {
+    if (closed_.load()) { error = "closed"; return false; }
+
     std::vector<store::Row> rows;
     if (auto r = discover_.query ("SELECT root_id, rel_path, content_hash, fs_volume, fs_id_hi, fs_id_lo, size, mtime_ns FROM files WHERE id = ? AND state = 'present'",
                                   { fileRowId }, rows); ! r.ok || rows.size() != 1)
