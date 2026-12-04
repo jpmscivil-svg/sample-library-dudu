@@ -11,7 +11,9 @@
 #include <atomic>
 #include <cstring>
 #include <filesystem>
+#include <cstdio>
 #include <string>
+#include <vector>
 
 namespace fsys = std::filesystem;
 using namespace sld;
@@ -24,21 +26,54 @@ namespace watch
 {
 thread_local bool inCommit = false;
 std::atomic<int> walSyncsInCommit { 0 }, walSyncs { 0 }, headersInCommit { 0 }, headers { 0 };
+// N22 R29-01 (durably empty WAL): the WAL's length at its last sync, and the generations started without a synced header
+std::int64_t walSyncedSize = -1;                   // -1: unknown (no sync seen yet on this file)
+bool headerUnsynced = false, genOnEmpty = false;
+int unsyncedHeadersOnNonEmptyWal = 0, unsyncedHeaders = 0;   // generations whose frame / truncation preceded the header's sync
+struct Capture { std::string main, intent, walNow; bool taken = false; } cap;   // the files right before the opener's WAL sync
+std::string mainPath;                              // "" = no capture
+bool frameAfterHeader = false;                     // a frame written before the header's sync, not yet synced
 sqlite3_vfs* realVfs = nullptr; sqlite3_vfs shimVfs {};
 struct ShimFile { sqlite3_file base; bool wal; sqlite3_file* real() { return (sqlite3_file*) (this + 1); } };
 sqlite3_io_methods methods {};
 sqlite3_file* R (sqlite3_file* f) { return ((ShimFile*) f)->real(); }
 int xClose (sqlite3_file* f) { return R (f)->pMethods ? R (f)->pMethods->xClose (R (f)) : SQLITE_OK; }
 int xRead (sqlite3_file* f, void* b, int n, sqlite3_int64 o) { return R (f)->pMethods->xRead (R (f), b, n, o); }
+std::string slurp (const std::string& p) { std::FILE* f = std::fopen (p.c_str(), "rb"); std::string b; if (! f) return b; char buf[65536]; size_t n; while ((n = std::fread (buf, 1, sizeof buf, f)) > 0) b.append (buf, n); std::fclose (f); return b; }
 int xWrite (sqlite3_file* f, const void* b, int n, sqlite3_int64 o)
 {
-    if (((ShimFile*) f)->wal && o == 0 && n == 32) { ++headers; if (inCommit) ++headersInCommit; }   // a WAL header: a new generation
+    if (((ShimFile*) f)->wal && o == 0 && n == 32)
+    {   // a WAL header: a new generation
+        ++headers; if (inCommit) ++headersInCommit;
+        if (! headerUnsynced) genOnEmpty = walSyncedSize == 0;
+        headerUnsynced = true;
+    }
+    else if (((ShimFile*) f)->wal && headerUnsynced && o >= 32)
+    {   // a frame before the header was synced (only the opener does this)
+        ++unsyncedHeaders; if (! genOnEmpty) ++unsyncedHeadersOnNonEmptyWal;
+        headerUnsynced = false; frameAfterHeader = true;
+    }
     return R (f)->pMethods->xWrite (R (f), b, n, o);
 }
-int xTruncate (sqlite3_file* f, sqlite3_int64 s) { return R (f)->pMethods->xTruncate (R (f), s); }
+int xTruncate (sqlite3_file* f, sqlite3_int64 s)
+{
+    if (((ShimFile*) f)->wal && (headerUnsynced || frameAfterHeader) && ! genOnEmpty) ++unsyncedHeadersOnNonEmptyWal;   // old bytes cut before the header is durable
+    return R (f)->pMethods->xTruncate (R (f), s);
+}
 int xSync (sqlite3_file* f, int fl)
 {
-    if (((ShimFile*) f)->wal) { ++walSyncs; if (inCommit) ++walSyncsInCommit; }
+    if (((ShimFile*) f)->wal)
+    {
+        ++walSyncs; if (inCommit) ++walSyncsInCommit;
+        if (frameAfterHeader && ! cap.taken && ! mainPath.empty() && genOnEmpty)
+        {   // the opener's state right before its sync: everything after the durable 0-byte WAL may be lost
+            cap.main = slurp (mainPath); cap.intent = slurp (mainPath + "-intent"); cap.walNow = slurp (mainPath + "-wal"); cap.taken = true;
+        }
+        headerUnsynced = false; frameAfterHeader = false;
+        const int rc = R (f)->pMethods->xSync (R (f), fl);
+        sqlite3_int64 sz = -1; R (f)->pMethods->xFileSize (R (f), &sz); walSyncedSize = sz;
+        return rc;
+    }
     return R (f)->pMethods->xSync (R (f), fl);
 }
 int xFileSize (sqlite3_file* f, sqlite3_int64* s) { return R (f)->pMethods->xFileSize (R (f), s); }
@@ -98,8 +133,10 @@ struct Installed
         }
         ok = sqlite3_vfs_register (&shimVfs, 1) == SQLITE_OK;
         walSyncsInCommit = 0; walSyncs = 0; headersInCommit = 0; headers = 0;
+        walSyncedSize = -1; headerUnsynced = false; genOnEmpty = false; frameAfterHeader = false; unsyncedHeadersOnNonEmptyWal = 0; unsyncedHeaders = 0; cap = Capture {}; mainPath.clear();
     }
-    ~Installed() { if (realVfs) sqlite3_vfs_register (realVfs, 1); }
+    void stop() { if (realVfs) sqlite3_vfs_register (realVfs, 1); }
+    ~Installed() { stop(); }
 };
 } // namespace watch
 } // namespace
@@ -143,5 +180,93 @@ TEST (N22R, ADeferredBatchNeverSyncsTheWalInsideItsCommitWhenTheWalStartsANewGen
     std::vector<store::Row> rows; CHECK (d.query ("PRAGMA integrity_check", {}, rows).ok);
     CHECK (rows.size() == 1 && ! rows[0].empty() && std::get<std::string> (rows[0][0]) == "ok");
     d.close();
+    fsys::remove_all (base, ec);
+}
+
+// R29-01 (as fixed): a generation whose header is not synced inside its first commit (the opener) only ever starts on a
+// WAL whose zero length is durable - and every state a power loss can leave of that opener (header / frame each written
+// or read back as zeros, the extension kept or not) opens, in the strict snapshot and in SQLite, as the last durable state
+TEST (N22R, AnOpenerStartsOnlyOnADurablyEmptyWalAndEveryPowerLossStateOfItOpens)
+{
+    watch::Installed shim; CHECK (shim.ok);
+    const auto base = fsys::path (sldt::tempDir ("n22-opener"));
+    std::error_code ec; fsys::create_directories (base / "Data", ec);
+    fs::RootRegistry reg; CHECK (reg.add ("data", s8 (base / "Data"), fs::RootKind::Data).ok);
+    store::Db d;
+    CHECK (d.open (reg, "data", "s.sqlite").ok);
+    CHECK (d.exec ("PRAGMA wal_autocheckpoint=8").ok);
+    CHECK (d.enableCommitIntent().ok);
+    CHECK (d.exec ("CREATE TABLE t (id INTEGER PRIMARY KEY, b BLOB)").ok);
+    for (int i = 0; i < 6; ++i) CHECK (d.run ("INSERT INTO t (b) VALUES (randomblob (?))", { (std::int64_t) 3000 }).ok);   // UI saves
+    const std::int64_t rowsBefore = d.scalarInt ("SELECT count(*) FROM t").value_or (-1);
+    watch::mainPath = s8 (base / "Data" / "s.sqlite");
+    int batches = 0;
+    for (; batches < 40; ++batches)
+    {
+        d.prearm();
+        store::Db::Tx tx (d, store::Db::Tx::Sync::Deferred);
+        CHECK (tx.active()); if (! tx.active()) break;
+        CHECK (d.run ("INSERT INTO t (b) VALUES (randomblob (?))", { (std::int64_t) 3000 }).ok);
+        CHECK (tx.commit().ok);
+        CHECK (d.syncDeferred().ok);
+    }
+    sldt::note ("generations", std::to_string (watch::unsyncedHeaders) + " started with an unsynced header; on a WAL not durably empty: " + std::to_string (watch::unsyncedHeadersOnNonEmptyWal));
+    CHECK (watch::unsyncedHeaders >= 2);
+    CHECK (watch::unsyncedHeadersOnNonEmptyWal == 0);
+    CHECK (watch::cap.taken);
+    d.close();
+    shim.stop();
+    if (! watch::cap.taken) { fsys::remove_all (base, ec); return; }
+    // the captured opener: main and record durable (synced before it), the WAL durably 0 bytes, its new bytes possibly lost
+    const std::string& w = watch::cap.walNow;
+    CHECK (w.size() > 32);
+    const std::int64_t rowsAtCapture = [&] {   // the content before the opener (the batches before it are in the main file)
+        const auto img = base / "Img0"; fsys::create_directories (img, ec);
+        std::FILE* f = std::fopen (s8 (img / "s.sqlite").c_str(), "wb"); std::fwrite (watch::cap.main.data(), 1, watch::cap.main.size(), f); std::fclose (f);
+        fs::RootRegistry r; r.add ("data", s8 (img), fs::RootKind::Data);
+        store::Db s; if (! s.openSnapshot (r, "data", "s.sqlite").ok) return (std::int64_t) -1;
+        return s.scalarInt ("SELECT count(*) FROM t").value_or (-1);
+    }();
+    CHECK (rowsAtCapture >= rowsBefore);
+    struct Variant { const char* name; std::string wal; };
+    const std::string zeros32 (32, '\0'), zerosF (w.size() - 32, '\0');
+    const std::vector<Variant> vs {
+        { "nothing kept (0 bytes)", "" },
+        { "extension kept, all zeros", zeros32 + zerosF },
+        { "header kept, frame zeros", w.substr (0, 32) + zerosF },
+        { "header zeros, frame kept", zeros32 + w.substr (32) },
+        { "only the header's length kept, zeros", zeros32 },
+        { "only the header kept", w.substr (0, 32) },
+        { "everything kept", w } };
+    int ok = 0, i = 0;
+    for (const auto& v : vs)
+    {
+        const auto img = base / ("Img" + std::to_string (++i)); fsys::create_directories (img, ec);
+        auto put = [&] (const std::string& name, const std::string& b) { std::FILE* f = std::fopen (s8 (img / name).c_str(), "wb"); if (f) { if (! b.empty()) std::fwrite (b.data(), 1, b.size(), f); std::fclose (f); } };
+        put ("s.sqlite", watch::cap.main); put ("s.sqlite-intent", watch::cap.intent); put ("s.sqlite-wal", v.wal);
+        fs::RootRegistry r; CHECK (r.add ("data", s8 (img), fs::RootKind::Data).ok);
+        std::string info, res;
+        {
+            store::Db s; const auto o = s.openSnapshot (r, "data", "s.sqlite", &info);
+            std::int64_t n = -1; std::string ic;
+            if (o.ok) { n = s.scalarInt ("SELECT count(*) FROM t").value_or (-1); std::vector<store::Row> rows; s.query ("PRAGMA quick_check", {}, rows); if (rows.size() == 1 && std::holds_alternative<std::string> (rows[0][0])) ic = std::get<std::string> (rows[0][0]); }
+            res = o.ok ? "opened (" + info + "), rows " + std::to_string (n) + ", " + ic : "REFUSED " + o.message;
+            CHECK (o.ok && n == rowsAtCapture && ic == "ok");
+            if (o.ok && n == rowsAtCapture && ic == "ok") ++ok;
+        }
+        sqlite3* db = nullptr; std::int64_t sn = -1; std::string sic;
+        if (sqlite3_open_v2 (s8 (img / "s.sqlite").c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK)
+        {
+            sqlite3_stmt* st = nullptr;
+            if (sqlite3_prepare_v2 (db, "SELECT count(*) FROM t", -1, &st, nullptr) == SQLITE_OK && sqlite3_step (st) == SQLITE_ROW) sn = sqlite3_column_int64 (st, 0);
+            sqlite3_finalize (st);
+            if (sqlite3_prepare_v2 (db, "PRAGMA integrity_check", -1, &st, nullptr) == SQLITE_OK && sqlite3_step (st) == SQLITE_ROW) sic = (const char*) sqlite3_column_text (st, 0);
+            sqlite3_finalize (st);
+        }
+        sqlite3_close (db);
+        CHECK (sn == rowsAtCapture && sic == "ok");
+        sldt::note (std::string ("state_") + std::to_string (i), std::string (v.name) + ": " + res + "; sqlite rows " + std::to_string (sn) + ", " + sic);
+    }
+    sldt::note ("states_opened", std::to_string (ok) + " of " + std::to_string (vs.size()));
     fsys::remove_all (base, ec);
 }

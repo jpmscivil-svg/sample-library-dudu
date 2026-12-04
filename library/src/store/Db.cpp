@@ -449,6 +449,18 @@ DbResult Db::openSnapshot (const fs::RootRegistry& reg, const std::string& rootI
             // complete: nothing in this WAL was ever committed
             if (before.walSize < 32 && intent.valid && intent.walEnd == 0 && ! intent.headerPresent) { info = "wal: an interrupted first commit (no header) is ignored (commit-intent record)"; }
             else if (before.walSize < 32) return refuse (SQLITE_CORRUPT, "wal_unverifiable: shorter than its header");
+            else if (intent.valid && intent.walEnd == 0 && ! intent.headerPresent && [&] {
+                         // N22 R29-02: the same first commit with its header never durable (NTFS: a new end of file can be
+                         // durable while its data reads back as zeros). Nothing in a WAL whose header does not verify can
+                         // have been committed - SQLite ignores such a WAL too - and the record proves the WAL was empty
+                         // when this write started (a record moves on only after the WAL, header included, was synced)
+                         std::uint8_t h[32];
+                         if (! wal.readAt (0, h, sizeof h)) return false;
+                         std::uint32_t x0 = 0, x1 = 0; walChecksum ((be32 (h) & 1) != 0, h, 24, x0, x1);
+                         return ! ((be32 (h) & 0xFFFFFFFEu) == 0x377f0682u && be32 (h + 4) == 3007000u && be32 (h + 8) == pageSize
+                                   && x0 == be32 (h + 24) && x1 == be32 (h + 28));
+                     }())
+            { info = "wal: an interrupted first commit (its header never became durable) is ignored (commit-intent record)"; }
             else {
             std::uint8_t wh[32];
             if (! wal.readAt (0, wh, sizeof wh)) return refuse (SQLITE_IOERR, "short_read");
@@ -957,6 +969,7 @@ struct Db::Intent
     // ff5be73dee) - under the shared connection - so a deferred batch is never that commit (Db::Tx: openGeneration).
     // Conservative: set by every checkpoint this connection makes, cleared by every commit.
     bool genOpen = true;
+    std::uint64_t commits = 0;                                                // N22 R29-01: commits seen by the wal hook
     bool syncFailed = false;   // N20 R27-02: a sync failed - for the rest of the session the WAL is never truncated or
                                // checkpointed away, and close keeps it (a retried fsync after a failure is not trusted)
     bool prearmed = false; std::uint64_t prearmWalEnd = 0, prearmSeq = 0;
@@ -1070,7 +1083,7 @@ struct IntentHooks
     static int onWal (void* p, sqlite3* db, const char* name, int nFrame)
     {
         auto* d = (Db*) p; auto& I = *d->intent_;
-        I.walHookSeen = true; I.inFlight = false; I.genOpen = false;
+        I.walHookSeen = true; I.inFlight = false; I.genOpen = false; ++I.commits;
         I.walEnd = nFrame > 0 ? 32 + (std::uint64_t) nFrame * I.frameSize : 0;
         std::uint64_t size = 0; bool header = false; std::uint32_t a = 0, b = 0;
         if (! I.readWal (size, header, a, b)) I.disable ("wal_unreadable_after_commit");
@@ -1281,7 +1294,8 @@ Db::Tx::Tx (Db& d, Sync mode) : db_ (d), hold_ (d.own_)
         // is synced WITHOUT the connection before the batch writes anything (at most twice; a third is not expected)
         for (int g = 0; g < 2 && db_.intent_ && db_.intent_->genOpen; ++g)
         {
-            if (! openGeneration()) return;
+            if (auto r = db_.openGeneration (hold_); ! r.ok) { begin_ = r; return; }
+            if (db_.inTransaction()) { begin_ = { false, SQLITE_MISUSE, "transaction_already_open" }; return; }
             for (int again = 0; again < 5 && db_.intent_ && ! db_.prearmValid(); ++again)
             { hold_.unlock(); db_.prearm(); hold_.lock(); if (db_.inTransaction()) { begin_ = { false, SQLITE_MISUSE, "transaction_already_open" }; return; } }
         }
@@ -1295,16 +1309,6 @@ Db::Tx::Tx (Db& d, Sync mode) : db_ (d), hold_ (d.own_)
     active_ = begin_.ok && db_.inTransaction();
     if (begin_.ok && ! active_) begin_ = { false, SQLITE_ERROR, "begin_not_effective" };
     if (! active_) restoreSync();
-}
-
-bool Db::Tx::openGeneration()
-{
-    // N22: the fallback when the batch was not armed by prearm() after the last checkpoint (Db::prearm opens it there)
-    if (auto r = db_.openGenerationCommit(); ! r.ok) { begin_ = r; return false; }
-    hold_.unlock(); const auto s = db_.syncDeferred(); hold_.lock();
-    if (! s.ok) { begin_ = s; return false; }
-    if (db_.inTransaction()) { begin_ = { false, SQLITE_MISUSE, "transaction_already_open" }; return false; }
-    return true;
 }
 
 void Db::Tx::restoreSync()
@@ -1374,32 +1378,90 @@ bool Db::prearmValid() const
 void Db::prearm()
 {
     // N22 (R25 replacement, GPT N21 s.4): if the next batch would be the first commit of a WAL generation, that generation
-    // is opened here first (openGenerationCommit) - every sync of it without the connection - then the batch is armed
-    for (int g = 0; g < 2; ++g)
+    // is opened here first (openGeneration) - every sync of it without the connection - then the batch is armed
     {
-        {
-            std::lock_guard<std::recursive_mutex> own (own_);
-            if (! intent_ || ! db_ || ! intent_->genOpen || ! intent_->disabled.empty() || inTransaction()) break;
-        }
-        prearmRecord();                                                       // the opener's own record, synced ahead
-        {
-            std::lock_guard<std::recursive_mutex> own (own_);
-            if (! intent_ || ! db_ || ! intent_->genOpen || inTransaction() || ! prearmValid()) break;
-            if (! openGenerationCommit().ok) return;
-        }
-        if (! syncDeferred().ok) return;                                      // header, frame and truncation durable
+        std::unique_lock<std::recursive_mutex> own (own_);
+        for (int g = 0; g < 2 && intent_ && intent_->genOpen; ++g)
+            if (! openGeneration (own).ok) return;                           // reported again by the Tx (fallback) or the first write
     }
     prearmRecord();
 }
 
+DbResult Db::openGeneration (std::unique_lock<std::recursive_mutex>& own)
+{
+    // N22 / R29-01. SQLite syncs a new generation's header inside its first commit, because otherwise a power loss could
+    // keep a later write or truncation of the WAL without the header and so revive OLD bytes of it (ticket ff5be73dee).
+    // That sync must not run under the shared connection for background work, so the generation is started on a WAL
+    // that is DURABLY EMPTY - then no old bytes exist to revive, and any loss leaves an empty or partial new generation:
+    //   1. the generation's remaining frames copied (PASSIVE, no syncs) - under the connection
+    //   2. the main file synced                                          - WITHOUT the connection
+    //   3. TRUNCATE checkpoint (nothing left to copy): the WAL is 0 bytes - under the connection, no sync
+    //   4. the WAL synced (its zero length durable)                      - WITHOUT the connection
+    //   5. the opener's record armed and synced                          - WITHOUT the connection (prearmRecord)
+    //   6. the opener commit (openGenerationCommit) into that empty WAL   - under the connection, no sync
+    //   7. its header and frame synced, its record cleared               - WITHOUT the connection (syncDeferred)
+    // Any commit by another thread in between (it opens the generation itself, with SQLite's own header sync) ends this.
+    // `own` is held on entry and on return; the caller does not hold the connection otherwise (it is released at each step).
+    auto idle = [&] { return intent_ && db_ && intent_->genOpen && intent_->disabled.empty() && ! intent_->syncFailed && ! inTransaction()
+                             && ! intent_->inFlight && ! intent_->syncPending && ! intent_->needTruncate; };
+    if (! idle()) return {};
+    const auto keep = intent_;
+    const std::uint64_t mark = keep->commits;
+    auto level = [&] (const char* sql) { return sqlite3_exec (db_, sql, nullptr, nullptr, nullptr) == SQLITE_OK; };
+    auto syncUnlocked = [&] (int op, const char* why) -> bool
+    {
+        sqlite3_file* f = nullptr;
+        if (sqlite3_file_control (db_, "main", op, &f) != SQLITE_OK || ! f || ! f->pMethods) { keep->disable (why); return false; }
+        own.unlock();
+        const bool ok = f->pMethods->xSync (f, SQLITE_SYNC_NORMAL) == SQLITE_OK;
+        own.lock();
+        if (! ok) { keep->syncFailed = true; keep->disable (why); }
+        return ok;
+    };
+    auto same = [&] { return idle() && intent_ == keep && keep->commits == mark; };
+    // 1.
+    if (! level ("PRAGMA synchronous=OFF")) return { false, sqlite3_errcode (db_), sqlite3_errmsg (db_) };
+    int l = -1, c = -1;
+    int rc = sqlite3_wal_checkpoint_v2 (db_, "main", SQLITE_CHECKPOINT_PASSIVE, &l, &c);
+    if (rc == SQLITE_OK) keep->ckptUnsynced = true;
+    if (! level ("PRAGMA synchronous=FULL")) keep->disable ("synchronous_not_restored");
+    if (rc != SQLITE_OK) return {};
+    // 2. (also when not everything could be copied: what was copied is made durable here, not by a later write)
+    if (! syncUnlocked (SQLITE_FCNTL_FILE_POINTER, "database_sync_failed (disk full or I/O error)")) return { false, SQLITE_IOERR, intentRefusal() };
+    if (intent_ != keep) return {};
+    keep->ckptUnsynced = false;
+    if (c < l) return {};                                                     // not all in the main file: no restart can follow
+    // 3.
+    if (! same()) return {};
+    if (! level ("PRAGMA synchronous=OFF")) return { false, sqlite3_errcode (db_), sqlite3_errmsg (db_) };
+    rc = sqlite3_wal_checkpoint_v2 (db_, "main", SQLITE_CHECKPOINT_TRUNCATE, &l, &c);
+    if (! level ("PRAGMA synchronous=FULL")) keep->disable ("synchronous_not_restored");
+    std::uint64_t size = 0; bool header = false; std::uint32_t s1 = 0, s2 = 0;
+    if (rc != SQLITE_OK) return {};                                           // e.g. busy: nothing changed; the batch's commit syncs a header itself
+    if (! keep->readWal (size, header, s1, s2) || size != 0) { keep->resync(); return {}; }   // (not expected) tracked as after any checkpoint
+    keep->walEnd = 0; keep->headerPresent = false; keep->salt1 = keep->salt2 = 0; keep->lastFileSize = 0;
+    // 4.
+    if (! syncUnlocked (SQLITE_FCNTL_JOURNAL_POINTER, "wal_sync_failed (disk full or I/O error)")) return { false, SQLITE_IOERR, intentRefusal() };
+    // 5.
+    if (! same()) return {};
+    own.unlock(); prearmRecord(); own.lock();
+    if (! same() || keep->walEnd != 0 || ! prearmValid()) return {};
+    // 6.
+    if (auto r = openGenerationCommit(); ! r.ok) return r;
+    // 7.
+    own.unlock(); const auto s = syncDeferred(); own.lock();
+    return s;
+}
+
 DbResult Db::openGenerationCommit()
 {
-    // N22: the first commit of a WAL generation (SQLite restarts the WAL, or it is empty) with no sync inside it: page 1
-    // rewritten with the same user_version (no change of content - whichever of its writes a power loss keeps, the store
-    // reads the same). Armed like every write (its record was written ahead, without the connection); its WAL header,
-    // frame and the truncation of the old generation are synced by syncDeferred, without the connection, before the next
-    // batch is armed - so a batch's frames never precede a durable header (the order SQLite's header sync protects).
-    // The caller holds the connection, outside any transaction.
+    // N22: the first commit of a WAL generation, into a WAL that is durably empty (openGeneration 1-4), with no sync inside
+    // it: page 1 rewritten with the same user_version (no change of logical content; SQLite's change counter and
+    // version-valid-for bytes of page 1 do change - nothing reads them). Armed like every write (its record names the
+    // empty WAL and was written ahead, without the connection); its header and frame are synced by syncDeferred, without
+    // the connection, before the next batch is armed - so no batch frame ever precedes a durable header, and a power loss
+    // inside the opener leaves an empty or partial new generation (no old bytes exist): SQLite ignores it, the snapshot
+    // too (rule b / R29-02). The caller holds the connection, outside any transaction.
     if (! intent_ || ! db_) return { false, SQLITE_MISUSE, "not open" };
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2 (db_, "PRAGMA user_version", -1, &st, nullptr) != SQLITE_OK || sqlite3_step (st) != SQLITE_ROW)

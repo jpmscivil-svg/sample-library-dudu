@@ -127,7 +127,6 @@ public:
     private:
         Db& db_; std::unique_lock<std::recursive_mutex> hold_; bool active_ = false; DbResult begin_; bool deferred_ = false;
         void restoreSync();
-        bool openGeneration();                    // N22: a content-neutral first commit of a WAL generation (no sync inside)
     };
     // makes the last deferred commit durable (fsync of the WAL WITHOUT holding the connection), then clears its record
     DbResult syncDeferred();
@@ -166,6 +165,7 @@ private:
     bool syncUnsyncedCheckpoint();             // N20 R26-01/R27-02: pages a deferred checkpoint copied, synced first
     void prearmRecord();                       // the record for the next commit, written and synced without the connection
     DbResult openGenerationCommit();           // N22: a content-neutral first commit of a WAL generation (no sync inside)
+    DbResult openGeneration (std::unique_lock<std::recursive_mutex>& own);   // N22/R29-01: on a durably empty WAL (own: held)
     mutable std::recursive_mutex own_;
     sqlite3* db_ = nullptr;
     std::string path_;
