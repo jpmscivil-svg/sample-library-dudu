@@ -3,6 +3,7 @@
 // so that the ratchet in test_l0c_lint.cpp sees each one. Calls are COUNTED (several on one line count several times)
 // and the pattern tolerates any whitespace before '('. Shared by the ratchet and by the review tests that attack it.
 #pragma once
+#include <cctype>
 #include <iterator>
 #include <regex>
 #include <string>
@@ -36,27 +37,63 @@ inline const std::regex& fileCallPattern()
         R"(\bsystem\s*\(|\b_?w?popen\s*\(|ShellExecute\w*|CreateProcess\w*|ChildProcess|\bexecv\w*|\bposix_spawn\w*|)"
         R"((?:\.|->)create\s*\(\)|createDirectory|createReaderFor|)"
         // SQLite (a file named in SQL is a file write too)
-        R"(sqlite3_open|[Vv][Aa][Cc][Uu][Uu][Mm]\s+[Ii][Nn][Tt][Oo]|\b[Aa][Tt][Tt][Aa][Cc][Hh]\s+(?:[Dd][Aa][Tt][Aa][Bb][Aa][Ss][Ee]\s+)?['"?:@$\\(])");
+        R"(sqlite3_open|[Vv][Aa][Cc][Uu][Uu][Mm]\s+(?:\w+\s+)?[Ii][Nn][Tt][Oo]|\bATTACH\s+\S|\b[Aa]ttach\s+(?:[Dd]atabase\s+)?['"?:@$\\(])");
     return r;
 }
 
-// B5-03: the ratchet counts code, not comments: comments are blanked before counting (string literals are kept, since
-// SQL such as VACUUM INTO / ATTACH lives in them). `inBlock` carries a /* comment across lines.
-inline std::string stripComments (const std::string& line, bool& inBlock)
+// B5-03 / B6-03: the ratchet counts code, not comments. Comments are blanked before counting; string literals are kept
+// (SQL such as VACUUM INTO / ATTACH lives in them). The state carries a /* comment, a raw string literal R"d(...)d" and
+// a string continued with a trailing backslash across lines; digit separators (10'000) are not character literals.
+struct StripState { bool inBlock = false; char quote = 0; std::string rawEnd; };
+inline std::string stripComments (const std::string& line, StripState& st)
 {
+    auto isId = [] (char c) { return std::isalnum ((unsigned char) c) || c == '_'; };
     std::string out; out.reserve (line.size());
-    char quote = 0;
+    bool numTok = false;                                         // inside a token that began with a digit (pp-number)
     for (std::size_t i = 0; i < line.size(); ++i)
     {
         const char c = line[i], n = i + 1 < line.size() ? line[i + 1] : '\0';
-        if (inBlock) { if (c == '*' && n == '/') { inBlock = false; ++i; } out += ' '; continue; }
-        if (quote) { out += c; if (c == '\\' && n) { out += n; ++i; } else if (c == quote) quote = 0; continue; }
-        if (c == '"' || c == '\'') { quote = c; out += c; continue; }
+        if (! st.rawEnd.empty())
+        {   // inside a raw string: everything is kept up to its exact terminator
+            if (line.compare (i, st.rawEnd.size(), st.rawEnd) == 0) { out += st.rawEnd; i += st.rawEnd.size() - 1; st.rawEnd.clear(); }
+            else out += c;
+            continue;
+        }
+        if (st.inBlock) { if (c == '*' && n == '/') { st.inBlock = false; ++i; } out += ' '; continue; }
+        if (st.quote)
+        {
+            out += c;
+            if (c == '\\' && n) { out += n; ++i; }
+            else if (c == st.quote) st.quote = 0;
+            continue;
+        }
+        if (c == 'R' && n == '"' && (i == 0 || ! isId (line[i - 1]) || line[i - 1] == '8' || line[i - 1] == 'u' || line[i - 1] == 'U' || line[i - 1] == 'L'))
+        {   // raw string literal: R"delim( ... )delim"
+            const auto open = line.find ('(', i + 2);
+            if (open != std::string::npos && open - (i + 2) <= 16)
+            {
+                st.rawEnd = ")" + line.substr (i + 2, open - (i + 2)) + "\"";
+                out += line.substr (i, open - i + 1); i = open; numTok = false; continue;
+            }
+        }
+        if (c == '\'' && numTok && std::isxdigit ((unsigned char) n)) { out += c; continue; }   // digit separator
+        if (c == '"' || c == '\'') { st.quote = c; out += c; numTok = false; continue; }
         if (c == '/' && n == '/') break;
-        if (c == '/' && n == '*') { inBlock = true; ++i; out += ' '; continue; }
+        if (c == '/' && n == '*') { st.inBlock = true; ++i; out += ' '; numTok = false; continue; }
+        if (isId (c)) { if (i == 0 || ! (isId (line[i - 1]) || line[i - 1] == '\'' || line[i - 1] == '.')) numTok = std::isdigit ((unsigned char) c) != 0; }
+        else if (c != '.') numTok = false;
         out += c;
     }
+    // a string continues on the next line only after a trailing backslash; otherwise an unterminated quote ends here
+    if (st.quote && ! (line.size() >= 1 && line.back() == '\\')) st.quote = 0;
     return out;
+}
+inline std::string stripComments (const std::string& line, bool& inBlock)
+{   // single-line form (no raw string or continuation spans lines)
+    StripState st; st.inBlock = inBlock;
+    auto r = stripComments (line, st);
+    inBlock = st.inBlock;
+    return r;
 }
 
 // B3-12: the number of file-system calls on one line (not whether the line has one)

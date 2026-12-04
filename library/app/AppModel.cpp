@@ -443,6 +443,13 @@ bool AppModel::startRemoveSource (const std::string& rootId, std::function<void 
     return true;
 }
 
+fs::Status AppModel::deleteRootQuarantine (const std::string& rootId)
+{
+    if (auto q = idx_.db().run ("DELETE FROM quarantine WHERE location LIKE ? ESCAPE '\\'", { [&] { std::string e; for (char c : rootId) { if (c == '%' || c == '_' || c == '\\') e += '\\'; e += c; } return e + ":%"; }() }); ! q.ok)
+        return fs::Status::fail ("index", q.message);
+    return {};
+}
+
 fs::Status AppModel::deleteRootRows (const std::string& rootId, bool& interrupted)
 {
     interrupted = false;
@@ -455,12 +462,14 @@ fs::Status AppModel::deleteRootRows (const std::string& rootId, bool& interrupte
     return {};
 }
 
-std::string AppModel::removedRootsJson()
-{   // the ids of removed sources as a JSON array (one bound parameter for json_each)
+std::string AppModel::removedRootsJson (bool* ok)
+{   // the ids of removed sources as a JSON array (one bound parameter for json_each); *ok = false when it could not be
+    // read (B6-05: a caller that caches its result must not treat that as "nothing removed")
     mj::Value a = mj::Value::array();
     std::vector<store::Row> rr;
-    if (! closed_.load() && ud_.db().query ("SELECT id FROM roots WHERE removed_at IS NOT NULL", {}, rr).ok)
-        for (auto& x : rr) if (std::holds_alternative<std::string> (x[0])) a.a.push_back (mj::Value::string (std::get<std::string> (x[0])));
+    if (ok) *ok = true;
+    if (closed_.load() || ! ud_.db().query ("SELECT id FROM roots WHERE removed_at IS NOT NULL", {}, rr).ok) { if (ok) *ok = false; return mj::write (a); }
+    for (auto& x : rr) if (std::holds_alternative<std::string> (x[0])) a.a.push_back (mj::Value::string (std::get<std::string> (x[0])));
     return mj::write (a);
 }
 
@@ -473,11 +482,13 @@ void AppModel::purgeRemovedLeftovers()
     for (auto& x : rr)
     {
         const auto id = std::holds_alternative<std::string> (x[0]) ? std::get<std::string> (x[0]) : std::string();
-        if (id.empty() || ! idx_.db().scalarInt ("SELECT 1 FROM files WHERE root_id = ? LIMIT 1", { id })) continue;
+        if (id.empty()) continue;
+        (void) deleteRootQuarantine (id);                        // B6-01: never left behind
+        if (! idx_.db().scalarInt ("SELECT 1 FROM files WHERE root_id = ? LIMIT 1", { id })) continue;
         bool interrupted = false; any = true;
         if (! deleteRootRows (id, interrupted).ok || interrupted) break;
     }
-    if (any) { (void) idx_.rebuildDuplicates(); std::lock_guard<std::mutex> g (simMu_); simDirty_ = true; }
+    if (any) { (void) idx_.rebuildDuplicates (removedRootsJson()); std::lock_guard<std::mutex> g (simMu_); simDirty_ = true; }
 }
 
 fs::Status AppModel::removeSourceImpl (const std::string& rootId)
@@ -490,16 +501,17 @@ fs::Status AppModel::removeSourceImpl (const std::string& rootId)
     // B5-04: a quit (close) or Cancel stops it between batches; the rest is hidden everywhere (the root is marked
     // removed) and is finished at the start of the next indexing run (B5-05, purgeRemovedLeftovers)
     { std::lock_guard<std::mutex> g (simMu_); simDirty_ = true; }   // the root's audio leave the similarity index at once
+    // B6-01: its quarantine entries and its share of the duplicate groups go FIRST, so even an interrupted removal leaves
+    // nothing of it visible (Health, "Duplicates only")
+    if (auto st = deleteRootQuarantine (rootId); ! st.ok) return st;
+    (void) idx_.rebuildDuplicates (removedRootsJson());
     bool interrupted = false;
     if (auto st = deleteRootRows (rootId, interrupted); ! st.ok) return st;
     if (interrupted)
     {
-        { std::lock_guard<std::mutex> g (simMu_); simDirty_ = true; }
         fs::Status st; st.detail = "interrupted: the source is removed; the rest of its index rows are cleared at the next indexing"; return st;
     }
-    if (auto q = idx_.db().run ("DELETE FROM quarantine WHERE location LIKE ? ESCAPE '\\'", { [&] { std::string e; for (char c : rootId) { if (c == '%' || c == '_' || c == '\\') e += '\\'; e += c; } return e + ":%"; }() }); ! q.ok)
-        return fs::Status::fail ("index", q.message);
-    (void) idx_.rebuildDuplicates();
+    (void) idx_.rebuildDuplicates (removedRootsJson());
     { std::lock_guard<std::mutex> g (simMu_); simDirty_ = true; }
     return {};
 }
@@ -508,6 +520,9 @@ fs::Status AppModel::restoreSource (const std::string& rootId)
 {
     if (closed_.load()) return fs::Status::fail ("closed");
     if (auto u = ud_.db().run ("UPDATE roots SET removed_at = NULL WHERE id = ? AND kind = 'source'", { rootId }); ! u.ok) return fs::Status::fail ("user_data", u.message);
+    // B6-04: rows an interrupted removal left are visible again until the next indexing reconciles them; every view agrees
+    if (! scanRunning_.load()) (void) idx_.rebuildDuplicates (removedRootsJson());
+    { std::lock_guard<std::mutex> g (simMu_); simDirty_ = true; }
     return {};                                                         // the next indexing reads it again
 }
 
@@ -776,7 +791,7 @@ scan::ScanReport AppModel::scanSource (const std::string& rootId, std::function<
     // whatever the outcome (complete, cancelled, offline, stopped): Discover's same-audio set follows the index, and
     // the WAL is folded back (L-P7: WAL + temp stay small). N20 R3-11: bounded like the in-scan checkpoints - it waits
     // at most 1 s for active readers, then leaves the WAL for the next checkpoint (it never holds the caller for 5 s)
-    if (auto d = idx_.rebuildDuplicates(); ! d.ok && r.error.empty()) r.error = "duplicates: " + d.message;
+    if (auto d = idx_.rebuildDuplicates (removedRootsJson()); ! d.ok && r.error.empty()) r.error = "duplicates: " + d.message;
     // L0c C3: path labels of new or moved rows (a cache; bounded batches on this thread)
     for (int guard = 0; guard < 10000 && ! closed_.load() && relabel (5000) > 0; ++guard) {}
     { std::lock_guard<std::mutex> g (simMu_); simDirty_ = true; }        // L0d D1: the similarity view follows the index

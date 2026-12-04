@@ -37,7 +37,7 @@ void fft (std::vector<std::complex<double>>& a)
     }
 }
 constexpr double kZClip = 8.0;   // B4-05
-constexpr int kMinVarying = 3;   // B5-02: rows that must differ before a mostly constant dimension counts
+constexpr int kMinVarying = 2;   // B5-02 / B6-02: rows that must differ before a mostly constant dimension counts (one row never switches it on)
 float fin (double x) { return std::isfinite (x) ? (float) std::clamp (x, -(double) kMaxAbsValue, (double) kMaxAbsValue) : 0.0f; }
 } // namespace
 
@@ -245,7 +245,8 @@ std::vector<Hit> Index::query (const Vec& q, int k, const Weights& w, std::int64
         if (! std::isfinite (dist)) continue;                                // B3-09: never an inf / NaN result
         h.distance = (float) dist;
         if (dist > 0) for (int a = 0; a < kAspects; ++a) h.share[(size_t) a] = (float) (part[(size_t) a] / dist);
-        else { h.identical = true; for (int a = 0; a < kAspects; ++a) h.share[(size_t) a] = 1.0f / (float) kAspects; }   // B3-10: identical descriptors
+        else for (int a = 0; a < kAspects; ++a) h.share[(size_t) a] = 1.0f / (float) kAspects;   // B3-10: shares still sum to 1
+        h.identical = vecs_[i] == q;                                         // B6-02: from the descriptors, not from distance 0
         all.push_back (h);
     }
     const auto kk = std::min<std::size_t> ((std::size_t) k, all.size());

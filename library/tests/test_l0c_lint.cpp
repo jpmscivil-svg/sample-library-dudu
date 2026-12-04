@@ -45,9 +45,9 @@ TEST (L0cLint, SourceFilesAreOpenedOnlyThroughTheReviewedPrimitives)
             if (! e.is_regular_file()) continue;                      // B5-03: EVERY file under app/ and src/, whatever its extension
             const auto rel = fsys::relative (e.path(), lib).generic_string();
             if (rel == "src/fs/SafeWriter.cpp" || rel == "src/util/Platform.cpp") continue;   // the reviewed primitives
-            std::ifstream in (e.path()); std::string line; bool inBlock = false;
+            std::ifstream in (e.path()); std::string line; sldt::StripState st;
             while (std::getline (in, line))
-                if (const int n = sldt::fileCallCount (sldt::stripComments (line, inBlock))) found[rel] += n;   // B3-12 calls; B5-03 code only
+                if (const int n = sldt::fileCallCount (sldt::stripComments (line, st))) found[rel] += n;   // B3-12 calls; B5-03 code only
         }
     CHECK (! found.empty());                                                  // the scan itself works
     for (auto& [file, n] : found)

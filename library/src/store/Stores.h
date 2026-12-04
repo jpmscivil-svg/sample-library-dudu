@@ -84,7 +84,9 @@ public:
     Db& db() { return db_; }
     DbResult exactGroups (bool byPcm, const GroupPage& page, std::vector<DuplicateGroup>& out);
     std::vector<DuplicateGroup> exactGroups (bool byPcm, int limitGroups = 1000);   // convenience (errors -> empty)
-    DbResult rebuildDuplicates();   // dup_pcm := PcmIds of more than one present file (after every scan)
+    // dup_pcm := PcmIds of more than one present file (after every scan); files of the roots in excludeRootsJson (a JSON
+    // array of root ids: removed sources) do not count (B6-01)
+    DbResult rebuildDuplicates (const std::string& excludeRootsJson = "[]");
 private:
     Db db_;
 };

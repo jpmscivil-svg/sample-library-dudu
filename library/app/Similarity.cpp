@@ -97,12 +97,14 @@ bool AppModel::ensureSimilarityIndex (std::string& error)
         if (auto q = ud_.db().query ("SELECT pcm_id, family FROM label_override", {}, o); ! q.ok) { error = "user data: " + q.message; return false; }
         for (auto& r : o) overrides[str (r[0])] = str (r[1]);
     }
+    bool removedOk = true; const auto removedJson = removedRootsJson (&removedOk);
+    if (! removedOk) { error = "user data: the removed sources could not be read"; return false; }   // B6-05: the cache stays dirty
     // B4-04: one row per present FILE of each analysed audio (ordered), so an audio copied into folders of different
     // families belongs to each of them; your label, when set, is its only family
     if (auto q = discover_.query ("SELECT d.pcm_id, hex (d.vec), f.label_family, f.label_ver, f.rel_path FROM audio_descriptors d"
                                   " JOIN files f ON f.pcm_id = d.pcm_id AND f.state = 'present' AND f.root_id NOT IN (SELECT value FROM json_each (?))"   // B5-05
                                   " WHERE d.descriptor_version = ? ORDER BY d.pcm_id, f.id",
-                                  { removedRootsJson(), (std::int64_t) similarity::kDescriptorVersion }, rows); ! q.ok) { error = "index: " + q.message; return false; }
+                                  { removedJson, (std::int64_t) similarity::kDescriptorVersion }, rows); ! q.ok) { error = "index: " + q.message; return false; }
     simFamOf_.clear();
     auto famId = [this] (const std::string& fam) { return simFamilies_.emplace (fam, (int) simFamilies_.size()).first->second; };
     std::string lastPcm; bool lastAdded = false, lastOverridden = false;

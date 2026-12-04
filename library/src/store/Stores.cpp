@@ -409,12 +409,13 @@ DbResult Index::exactGroups (bool byPcm, const GroupPage& page, std::vector<Dupl
     return {};
 }
 
-DbResult Index::rebuildDuplicates()
+DbResult Index::rebuildDuplicates (const std::string& excludeRootsJson)
 {
     Db::Tx tx (db_);
     if (! tx.active()) return tx.beginResult();
-    if (auto r = db_.exec ("DELETE FROM dup_pcm; INSERT INTO dup_pcm SELECT pcm_id FROM files WHERE state = 'present' AND pcm_id IS NOT NULL"
-                           " GROUP BY pcm_id HAVING count(*) > 1;"); ! r.ok) return r;
+    if (auto r = db_.exec ("DELETE FROM dup_pcm"); ! r.ok) return r;
+    if (auto r = db_.run ("INSERT INTO dup_pcm SELECT pcm_id FROM files WHERE state = 'present' AND pcm_id IS NOT NULL"
+                          " AND root_id NOT IN (SELECT value FROM json_each (?)) GROUP BY pcm_id HAVING count(*) > 1", { excludeRootsJson }); ! r.ok) return r;
     return tx.commit();
 }
 
