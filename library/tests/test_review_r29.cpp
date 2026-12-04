@@ -7,6 +7,14 @@
 // These tests watch the WAL through a VFS shim and build the file states a power loss can leave (unsynced writes lost,
 // a metadata change - truncation / extension - kept), then open them as the app does (Db::openSnapshot) and as SQLite does.
 // Synthetic data only.
+//
+// v2 (R29 addendum, after bc81357): the invariant test is narrowed to what R29-01 is about. A frame write or truncation
+// before a new header is synced is a hazard only when OLD bytes of the WAL can survive a power loss and be misread: a
+// generation that starts on a WAL whose ZERO LENGTH WAS DURABLE (an observed xSync of the WAL at 0 bytes, nothing written
+// since) has no old bytes, so its unsynced header/frames can only leave an empty or partial new generation (the zero/
+// garbage-header shape is R29-02's, checked by the snapshot test below). The crash-image tests are unchanged.
+// Limitation: only syncs made through SQLite's file object (xSync) are seen; a WAL made empty and synced through the
+// product's own handle (Intent::syncWal) is NOT recognised as durably empty, so the test stays conservative there.
 #include "T.h"
 #include "store/Db.h"
 #include "fs/SafeWriter.h"
@@ -39,6 +47,9 @@ sqlite3_file* R (sqlite3_file* f) { return ((ShimFile*) f)->real(); }
 
 // state
 bool headerUnsynced = false;                 // a WAL header was written and no xSync of the WAL followed yet
+bool durablyEmpty = false;                   // v2: an xSync of the WAL was observed at 0 bytes and nothing was written since
+bool genOnDurablyEmpty = false;              // v2: the unsynced header was written into a durably empty WAL
+std::atomic<int> framesOnDurablyEmpty { 0 }; // v2: frame writes before the header sync, allowed (durably empty WAL)
 std::atomic<int> framesBeforeHeaderSync { 0 }, truncsBeforeHeaderSync { 0 }, headerWrites { 0 };
 std::vector<char> walBeforeHeader;           // the WAL's bytes right before the (unsynced) header write
 fsys::path dbFile, crashDir;                 // the live store; where a crash image is built
@@ -71,8 +82,14 @@ int xWrite (sqlite3_file* f, const void* b, int n, sqlite3_int64 o)
 {
     if (((ShimFile*) f)->wal)
     {
-        if (o == 0 && n == 32) { ++headerWrites; if (! headerUnsynced) walBeforeHeader = readFile (f); headerUnsynced = true; }
-        else if (o >= 32 && headerUnsynced) ++framesBeforeHeaderSync;
+        if (o == 0 && n == 32)
+        {
+            ++headerWrites;
+            if (! headerUnsynced) { walBeforeHeader = readFile (f); genOnDurablyEmpty = durablyEmpty && walBeforeHeader.empty(); }
+            headerUnsynced = true;
+        }
+        else if (o >= 32 && headerUnsynced) { if (genOnDurablyEmpty) ++framesOnDurablyEmpty; else ++framesBeforeHeaderSync; }
+        durablyEmpty = false;
     }
     return R (f)->pMethods->xWrite (R (f), b, n, o);
 }
@@ -81,7 +98,7 @@ int xTruncate (sqlite3_file* f, sqlite3_int64 s)
     if (((ShimFile*) f)->wal && headerUnsynced)
     {
         sqlite3_int64 cur = 0; R (f)->pMethods->xFileSize (R (f), &cur);
-        if (s < cur)
+        if (s < cur && ! genOnDurablyEmpty)
         {
             ++truncsBeforeHeaderSync;
             if (mode == Mode::TruncationKept && truncsBeforeHeaderSync.load() == crashAtTruncation)
@@ -95,6 +112,11 @@ int xTruncate (sqlite3_file* f, sqlite3_int64 s)
 }
 int xSync (sqlite3_file* f, int fl)
 {
+    if (((ShimFile*) f)->wal && ! headerUnsynced)
+    {   // v2: a sync of an empty WAL makes its zero length durable
+        sqlite3_int64 cur = -1; R (f)->pMethods->xFileSize (R (f), &cur);
+        if (cur == 0) durablyEmpty = true;
+    }
     if (((ShimFile*) f)->wal && headerUnsynced)
     {
         if (mode == Mode::ExtensionKept && walBeforeHeader.empty())
@@ -161,7 +183,7 @@ struct Installed
             shimVfs.xRandomness = xRandomness; shimVfs.xSleep = xSleep; shimVfs.xCurrentTime = xCurrentTime; shimVfs.xGetLastError = xGetLastError;
             shimVfs.xCurrentTimeInt64 = xCurrentTimeInt64;
         }
-        headerUnsynced = false; framesBeforeHeaderSync = 0; truncsBeforeHeaderSync = 0; headerWrites = 0;
+        headerUnsynced = false; durablyEmpty = false; genOnDurablyEmpty = false; framesOnDurablyEmpty = 0; framesBeforeHeaderSync = 0; truncsBeforeHeaderSync = 0; headerWrites = 0;
         walBeforeHeader.clear(); crashBuilt = false; crashAtTruncation = 1; crashKind.clear(); crashWalSize = -1; mode = m;
         ok = sqlite3_vfs_register (&shimVfs, 1) == SQLITE_OK;
     }
@@ -204,9 +226,10 @@ void oneBatch (store::Db& d, const std::string& row)
 }
 } // namespace
 
-// R29-01 (invariant): no frame of a WAL generation is written, and the old generation is never truncated, before that
-// generation's header is durable (SQLite's own rule, kept by every sync level but OFF). Fails on 8d0e367: the opener.
-TEST (ReviewR29, AWalGenerationIsNeverWrittenOrTruncatedBeforeItsHeaderIsSynced)
+// R29-01 (invariant, v2): no frame of a WAL generation is written, and the WAL is never truncated, before that
+// generation's header is durable - UNLESS the generation started on a durably empty WAL (no old bytes to revive).
+// Fails on 8d0e367 (openers restart over the old generation); passes on 778910a (SQLite syncs every header).
+TEST (ReviewR29, AWalGenerationOverOldBytesIsNeverWrittenOrTruncatedBeforeItsHeaderIsSynced)
 {
     pl::Installed shim (pl::Mode::None); CHECK (shim.ok);
     const auto base = fsys::path (sldt::tempDir ("r29-inv"));
@@ -219,7 +242,8 @@ TEST (ReviewR29, AWalGenerationIsNeverWrittenOrTruncatedBeforeItsHeaderIsSynced)
     CHECK (d.exec ("CREATE TABLE log (id INTEGER PRIMARY KEY, s TEXT)").ok);
     for (int i = 0; i < 40; ++i) oneBatch (d, "row " + std::to_string (i) + std::string (900, 'x'));
     sldt::note ("wal", "headers written " + std::to_string (pl::headerWrites.load()) + "; frame writes before the header was synced "
-                + std::to_string (pl::framesBeforeHeaderSync.load()) + "; truncations before the header was synced " + std::to_string (pl::truncsBeforeHeaderSync.load()));
+                + std::to_string (pl::framesBeforeHeaderSync.load()) + " (allowed, into a durably empty WAL: " + std::to_string (pl::framesOnDurablyEmpty.load())
+                + "); truncations before the header was synced " + std::to_string (pl::truncsBeforeHeaderSync.load()));
     CHECK (pl::headerWrites.load() >= 3);                 // the case is exercised
     CHECK (pl::framesBeforeHeaderSync.load() == 0);
     CHECK (pl::truncsBeforeHeaderSync.load() == 0);
