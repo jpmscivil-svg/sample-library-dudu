@@ -11,6 +11,7 @@
 //  * Index: brute-force weighted distance over z-scored dimensions (library-wide mean/std), per-aspect weights, an
 //    explanation per result (each aspect's share of the distance). Optional family filter (label partition).
 #pragma once
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <string>
@@ -20,7 +21,7 @@ namespace sld::similarity
 {
 constexpr int kDescriptorVersion = 1;
 constexpr int kDims = 32;
-constexpr float kMaxAbsValue = 1.0e4f;   // every element computeDescriptor produces is a bounded log / ratio (B3-09)
+constexpr float kMaxAbsValue = 1.0e3f;   // every element computeDescriptor produces is a bounded log / ratio; the largest, zero crossings in kHz, is < 768 (B3-09 / B4-05)
 using Vec = std::array<float, kDims>;
 enum Aspect { Timbre = 0, Envelope = 1, Pitch = 2, kAspects = 3 };
 int aspectOf (int dim);                                   // dim -> aspect
@@ -44,13 +45,16 @@ class Index
 {
 public:
     void clear() { keys_.clear(); vecs_.clear(); family_.clear(); ready_ = false; }
-    void add (std::int64_t key, const Vec& v, int familyId = -1) { keys_.push_back (key); vecs_.push_back (v); family_.push_back (familyId); ready_ = false; }
-    void finalise();                                       // z-score statistics (std floor 1e-6)
+    void add (std::int64_t key, const Vec& v, int familyId = -1) { keys_.push_back (key); vecs_.push_back (v); family_.push_back ({}); if (familyId >= 0) family_.back().push_back (familyId); ready_ = false; }
+    // B4-04: an audio belongs to every family of its present files (duplicates in several folders); the last added key
+    void addFamily (int familyId) { if (! family_.empty() && familyId >= 0 && std::find (family_.back().begin(), family_.back().end(), familyId) == family_.back().end()) family_.back().push_back (familyId); }
+    // robust per-dimension statistics (B4-05: median and MAD, so one extreme row cannot switch a dimension off)
+    void finalise();
     std::size_t size() const { return keys_.size(); }
     // k nearest to `q` (not normalised; the index normalises), excluding `excludeKey`; familyId >= 0 restricts the search
     std::vector<Hit> query (const Vec& q, int k, const Weights& w, std::int64_t excludeKey = -1, int familyId = -1) const;
 private:
-    std::vector<std::int64_t> keys_; std::vector<Vec> vecs_; std::vector<int> family_;
+    std::vector<std::int64_t> keys_; std::vector<Vec> vecs_; std::vector<std::vector<int>> family_;
     std::array<double, kDims> mean_ {}, inv_ {}; bool ready_ = false;
     std::vector<Vec> z_;
 };

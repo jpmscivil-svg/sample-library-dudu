@@ -5,6 +5,7 @@
 #include "worker/Dispatcher.h"
 #include <algorithm>
 #include <chrono>
+#include <set>
 
 namespace sld::app
 {
@@ -93,22 +94,33 @@ bool AppModel::ensureSimilarityIndex (std::string& error)
         if (auto q = ud_.db().query ("SELECT pcm_id, family FROM label_override", {}, o); ! q.ok) { error = "user data: " + q.message; return false; }
         for (auto& r : o) overrides[str (r[0])] = str (r[1]);
     }
+    // B4-04: one row per present FILE of each analysed audio (ordered), so an audio copied into folders of different
+    // families belongs to each of them; your label, when set, is its only family
     if (auto q = discover_.query ("SELECT d.pcm_id, hex (d.vec), f.label_family, f.label_ver, f.rel_path FROM audio_descriptors d"
-                                  " JOIN files f ON f.id = (SELECT min (g.id) FROM files g WHERE g.pcm_id = d.pcm_id AND g.state = 'present')"
-                                  " WHERE d.descriptor_version = ? ORDER BY d.pcm_id",
+                                  " JOIN files f ON f.pcm_id = d.pcm_id AND f.state = 'present'"
+                                  " WHERE d.descriptor_version = ? ORDER BY d.pcm_id, f.id",
                                   { (std::int64_t) similarity::kDescriptorVersion }, rows); ! q.ok) { error = "index: " + q.message; return false; }
     simFamOf_.clear();
+    auto famId = [this] (const std::string& fam) { return simFamilies_.emplace (fam, (int) simFamilies_.size()).first->second; };
+    std::string lastPcm; bool lastAdded = false, lastOverridden = false;
     for (auto& r : rows)
     {
-        similarity::Vec v;
-        if (! similarity::fromStoredHex (str (r[1]), v)) { simUnreadable_.push_back (str (r[0])); continue; }   // B3-17: re-analysed next pass
-        std::string fam;
-        if (auto o = overrides.find (str (r[0])); o != overrides.end()) fam = o->second;
-        else if (std::holds_alternative<std::int64_t> (r[3]) && std::get<std::int64_t> (r[3]) == organise::kLexiconVersion) fam = str (r[2]);
-        else fam = organise::labelFromPath (str (r[4])).family;
-        auto it = simFamilies_.emplace (fam, (int) simFamilies_.size()).first;
-        simIndex_.add ((std::int64_t) simPcm_.size(), v, it->second);
-        simPcm_.push_back (str (r[0])); simFamOf_.push_back (it->second);
+        const auto pcm = str (r[0]);
+        if (pcm != lastPcm)
+        {   // the first file of a new audio: its vector
+            lastPcm = pcm; lastAdded = false; lastOverridden = false;
+            similarity::Vec v;
+            if (! similarity::fromStoredHex (str (r[1]), v)) { simUnreadable_.push_back (pcm); continue; }   // B3-17: re-analysed next pass
+            int fam;
+            if (auto o = overrides.find (pcm); o != overrides.end()) { fam = famId (o->second); lastOverridden = true; }
+            else fam = famId (std::holds_alternative<std::int64_t> (r[3]) && std::get<std::int64_t> (r[3]) == organise::kLexiconVersion ? str (r[2]) : organise::labelFromPath (str (r[4])).family);
+            simIndex_.add ((std::int64_t) simPcm_.size(), v, fam);
+            simPcm_.push_back (pcm); simFamOf_.push_back (fam);
+            lastAdded = true;
+            continue;
+        }
+        if (! lastAdded || lastOverridden) continue;
+        simIndex_.addFamily (famId (std::holds_alternative<std::int64_t> (r[3]) && std::get<std::int64_t> (r[3]) == organise::kLexiconVersion ? str (r[2]) : organise::labelFromPath (str (r[4])).family));
     }
     simIndex_.finalise();
     simDirty_ = false;
@@ -119,14 +131,31 @@ std::vector<AppModel::SimilarHit> AppModel::similarHits (const similarity::Vec& 
 {
     std::vector<SimilarHit> out;
     const int fam = q.sameFamily ? familyId : -1;               // the query's family is the same partition as the index's (B3-03)
+    std::set<std::string> removed;                               // a source being removed (or cut short by a quit) is never shown
+    { std::vector<store::Row> rr; if (ud_.db().query ("SELECT id FROM roots WHERE removed_at IS NOT NULL", {}, rr).ok) for (auto& x : rr) removed.insert (str (x[0])); }
+    std::string famName; for (auto& [n, id] : simFamilies_) if (id == fam) famName = n;
     for (auto& h : simIndex_.query (v, std::clamp (q.k, 1, 500), { q.timbre, q.envelope, q.pitch }, excludeKey, fam))
     {
         std::vector<store::Row> f;
-        if (! discover_.query ("SELECT id, root_id, rel_path, format, content_hash, pcm_id, size FROM files WHERE pcm_id = ? AND state = 'present' ORDER BY id LIMIT 1",
+        if (! discover_.query ("SELECT id, root_id, rel_path, format, content_hash, pcm_id, size FROM files WHERE pcm_id = ? AND state = 'present' ORDER BY id LIMIT 32",
                                { simPcm_[(size_t) h.key] }, f).ok || f.empty()) continue;
+        // B4-04: the file shown is the first one of the asked family (a copy elsewhere may carry another label)
+        const store::Row* pick = nullptr;
+        for (auto& x : f)
+        {
+            if (removed.count (str (x[1]))) continue;
+            if (fam >= 0)
+            {
+                DiscoverRow dr; dr.id = i64 (x[0]); dr.rel = str (x[2]); dr.pcmId = str (x[5]);
+                if (labelOf (dr).family != famName) continue;
+            }
+            pick = &x; break;
+        }
+        if (pick == nullptr) continue;
+        const auto& F = *pick;
         SimilarHit s;
-        s.row.id = i64 (f[0][0]); s.row.rootId = str (f[0][1]); s.row.rel = str (f[0][2]); s.row.format = str (f[0][3]);
-        s.row.contentHash = str (f[0][4]); s.row.pcmId = str (f[0][5]); s.row.size = i64 (f[0][6]);
+        s.row.id = i64 (F[0]); s.row.rootId = str (F[1]); s.row.rel = str (F[2]); s.row.format = str (F[3]);
+        s.row.contentHash = str (F[4]); s.row.pcmId = str (F[5]); s.row.size = i64 (F[6]);
         s.distance = h.distance; s.share = h.share; s.identical = h.identical;
         out.push_back (std::move (s));
     }
@@ -153,7 +182,15 @@ std::vector<AppModel::SimilarHit> AppModel::similarTo (const DiscoverRow& row, c
     { if (error) *error = "not_analysed"; return {}; }
     similarity::Vec v;
     if (! similarity::fromStoredHex (str (r[0][0]), v)) { if (error) *error = "descriptor_unreadable"; return {}; }
-    return similarHits (v, key, simFamOf_[(size_t) key], q);
+    // B4-04: "same family" means the family shown for the row you selected (labelOf), not another copy's
+    int fam = -1;
+    if (q.sameFamily)
+    {
+        const auto it = simFamilies_.find (labelOf (row).family);
+        if (it == simFamilies_.end()) return {};                         // no other analysed audio of that family
+        fam = it->second;
+    }
+    return similarHits (v, key, fam, q);
 }
 
 std::vector<AppModel::SimilarHit> AppModel::similarToFile (const std::string& absPath, const SimilarQuery& q, std::string* error,

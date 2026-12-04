@@ -352,10 +352,18 @@ private:
         flush (true);
         std::vector<kit::DraftIssue> bi; const auto k = draft.build (model.registry(), bi);
         if (! bi.empty()) { say ("not exported: " + juce::String ((int) bi.size()) + " sample(s) offline"); return; }
-        kit::Exporter ex (model.registry(), model.writer(), model.pool(), "data");
         const auto name = kit::Draft::list (model.userData()).empty() ? std::string ("Kit") : k.name.toStdString();
-        const auto r = ex.collected (k, exportRoot, juce::File::createLegalFileName (juce::String::fromUTF8 (name.c_str())).toStdString() + " " + juce::Time::getCurrentTime().formatted ("%Y%m%d-%H%M%S").toStdString());
-        say (r.ok ? "exported (collected): " + juce::String::fromUTF8 (r.mainAbs.c_str()) : "not exported: " + juce::String (r.issues.empty() ? std::string ("failed") : r.issues[0].code + " " + r.issues[0].detail));
+        const auto folder = juce::File::createLegalFileName (juce::String::fromUTF8 (name.c_str())).toStdString() + " " + juce::Time::getCurrentTime().formatted ("%Y%m%d-%H%M%S").toStdString();
+        // B4-06: the export (worker re-identification of every sample) runs on the job thread, cancellable
+        auto kp = std::make_shared<sd::Kit> (k); auto r = std::make_shared<kit::ExportResult>();
+        say ("exporting ...");
+        runJob ([this, kp, r, exportRoot, folder]
+                {
+                    kit::Exporter ex (model.registry(), model.writer(), model.pool(), "data");
+                    ex.wait = { &cancel, 30000 };
+                    *r = ex.collected (*kp, exportRoot, folder);
+                },
+                [this, r] { say (r->ok ? "exported (collected): " + juce::String::fromUTF8 (r->mainAbs.c_str()) : "not exported: " + juce::String (r->issues.empty() ? std::string ("failed") : r->issues[0].code + " " + r->issues[0].detail)); });
     }
     void show()
     {
@@ -521,20 +529,19 @@ public:
         {   // the source of the selected file (metadata only and reversible: Restore source)
             const auto* d = rowAt (table.getSelectedRow());
             if (! d) { status.setText ("select a file of the source to remove", juce::dontSendNotification); return; }
-            // B3-19: the index rows go on a job thread (bounded batches; the model holds its indexing slot meanwhile)
+            // B3-19 / B4-02: the index rows go on the model's own thread (bounded batches; close() joins it with its deadline)
             if (removeBusy) { status.setText ("still removing the previous source", juce::dontSendNotification); return; }
-            if (removeJob.joinable()) removeJob.join();
-            removeBusy = true; status.setText ("removing the source from the index ...", juce::dontSendNotification);
             juce::Component::SafePointer<MainView> safe (this);
-            removeJob = std::thread ([this, safe, root = d->rootId]
+            const bool started = model.startRemoveSource (d->rootId, [safe] (const fs::Status& st)
             {
-                const auto st = model.removeSource (root);
                 juce::MessageManager::callAsync ([safe, st]
                 {
                     if (auto* v = safe.getComponent())
                     { v->removeBusy = false; v->report (st, "source removed: its user data is kept and nothing on disk was touched (Restore source undoes it)"); v->refresh(); v->requery(); }
                 });
             });
+            if (! started) { status.setText ("busy: indexing is running - remove the source when it is done", juce::dontSendNotification); return; }
+            removeBusy = true; status.setText ("removing the source from the index ...", juce::dontSendNotification);
         };
         restoreB.onClick = [this] { for (auto& r : model.roots()) if (r.state == "removed") { report (model.restoreSource (r.id), "source restored - index it again"); break; } refresh(); };
         kitView.onStatus = [this] (const juce::String& s) { status.setText (s, juce::dontSendNotification); };
@@ -563,7 +570,7 @@ public:
         setSize (1500, 860);
         startTimerHz (10);
     }
-    ~MainView() override { stopTimer(); likeCancel.store (true); if (likeJob.joinable()) likeJob.join(); if (removeJob.joinable()) removeJob.join(); devices.removeMidiInputDeviceCallback ({}, &midiIn); devices.removeAudioCallback (&out); player.stop(); model.cancelScan(); }
+    ~MainView() override { stopTimer(); likeCancel.store (true); if (likeJob.joinable()) likeJob.join(); devices.removeMidiInputDeviceCallback ({}, &midiIn); devices.removeAudioCallback (&out); player.stop(); model.cancelScan(); }
 
     void showHealthForSnapshot() { healthView.refresh(); }
     // L-P10 scripted keyboard flow (selftest): the Discover actions driven by keys only; returns "ok" or what failed
@@ -616,7 +623,7 @@ public:
         filter.fact = facts[juce::jlimit (0, 7, factBox.getSelectedId() - 1)];
         filter.duplicatesOnly = sameAudio.getToggleState();
         filter.showArchived = showArch.getToggleState();
-        pages.clear(); simMode = false;
+        pages.clear(); simMode = false; ++simGen;                 // B4-07: a pending 'Like a file...' result no longer applies
         total = model.discoverCount (filter);
         count.setText (juce::String (total) + (total == 1 ? " file" : " files"), juce::dontSendNotification);
         table.updateContent(); table.repaint();
@@ -846,6 +853,7 @@ private:
     }
     void similarToSelected()
     {
+        ++simGen;                                                   // B4-07
         const auto* d = rowAt (table.getSelectedRow());
         if (! d) { status.setText ("select a sound first", juce::dontSendNotification); return; }
         const auto ref = *d;
@@ -884,16 +892,19 @@ private:
         likeBusy = true; likeCancel.store (false);
         status.setText ("analysing " + f.getFileName() + " ...", juce::dontSendNotification);
         const auto path = u8 (f.getFullPathName()); const auto q = simQuery(); const auto name = f.getFileName();
+        const int gen = ++simGen;
         juce::Component::SafePointer<MainView> safe (this);
-        likeJob = std::thread ([this, safe, path, q, name]
+        likeJob = std::thread ([this, safe, path, q, name, gen]
         {
             auto err = std::make_shared<std::string>();
             auto hits = std::make_shared<std::vector<app::AppModel::SimilarHit>> (model.similarToFile (path, q, err.get(), &likeCancel, 30000));
-            juce::MessageManager::callAsync ([safe, hits, err, name]
+            juce::MessageManager::callAsync ([safe, hits, err, name, gen]
             {
                 auto* v = safe.getComponent();
                 if (v == nullptr) return;
-                v->likeBusy = false; v->simError = *err;
+                v->likeBusy = false;
+                if (v->simGen != gen) { v->status.setText ("like " + name + ": result not shown (the view changed meanwhile)", juce::dontSendNotification); return; }   // B4-07
+                v->simError = *err;
                 v->showSimilar (std::move (*hits), "like " + name);
             });
         });
@@ -951,8 +962,8 @@ private:
     juce::TextButton simB { "Similar (S)" }, likeB { "Like a file..." }, backB { "Back" }, studioB { "Studio mode" }, reportB { "Report problem" }, discoverB { "Discover" };
     juce::ComboBox aspectBox; juce::Slider gainS;
     bool wasCompact = false;
-    std::thread likeJob; std::atomic<bool> likeCancel { false }; bool likeBusy = false;   // B3-05
-    std::thread removeJob; bool removeBusy = false;                                      // B3-19
+    std::thread likeJob; std::atomic<bool> likeCancel { false }; bool likeBusy = false; int simGen = 0;   // B3-05 / B4-07
+    bool removeBusy = false;                                                             // B3-19 / B4-02
     bool simMode = false; std::vector<app::AppModel::DiscoverRow> simRows; std::vector<juce::String> simWhy; std::string simError;
     std::deque<std::string> messages; juce::String lastStatus;
     // MIDI input -> kit preview (any non-audio thread may produce notes)

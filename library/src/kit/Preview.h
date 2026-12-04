@@ -96,6 +96,7 @@ private:
     std::unique_ptr<sd::OwnedParams> params_;
     void applyCacheBudget();
     std::map<std::string, SamplePtr> current_, retired_;
+    bool loading_ = false;                                     // B4-01: between beginLoad and endLoad / publish (message thread)
     std::size_t pinned_ = 0;
     std::atomic<bool> running_ { false }, prepared_ { false }, haveKit_ { false };
     double rate_ = 48000; int maxBlock_ = 0;

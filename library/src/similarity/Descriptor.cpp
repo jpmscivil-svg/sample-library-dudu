@@ -36,6 +36,7 @@ void fft (std::vector<std::complex<double>>& a)
             }
     }
 }
+constexpr double kZClip = 8.0;   // B4-05
 float fin (double x) { return std::isfinite (x) ? (float) std::clamp (x, -(double) kMaxAbsValue, (double) kMaxAbsValue) : 0.0f; }
 } // namespace
 
@@ -183,20 +184,35 @@ bool fromStoredHex (const std::string& hex, Vec& v, bool* partial)
 }
 
 void Index::finalise()
-{   // B3-09: statistics and z-scores in double (rows are bounded by decode, but no float overflow either way)
+{   // B3-09: statistics and z-scores in double. B4-05: the centre is the median and the scale 1.4826 x MAD (robust: one
+    // damaged or extreme row moves neither), with the standard deviation only where the MAD is 0 (a mostly constant
+    // dimension); z-scores are clipped to +/-kZClip so a single far row cannot dominate any distance either
     const auto n = vecs_.size();
     mean_.fill (0); inv_.fill (0);
     if (n == 0) { z_.clear(); ready_ = true; return; }
+    std::vector<double> col (n), dev (n);
     for (int d = 0; d < kDims; ++d)
     {
-        double m = 0; for (auto& x : vecs_) m += (double) x[(size_t) d];
-        m /= (double) n; mean_[(size_t) d] = m;
-        double var = 0; for (auto& x : vecs_) { const double e = (double) x[(size_t) d] - m; var += e * e; }
-        const double sd = std::sqrt (var / (double) n);
-        inv_[(size_t) d] = sd > 1e-6 && std::isfinite (sd) ? 1.0 / sd : 0.0;   // a constant dimension carries no information
+        for (std::size_t i = 0; i < n; ++i) col[i] = (double) vecs_[i][(size_t) d];
+        auto mid = col.begin() + (std::ptrdiff_t) (n / 2);
+        std::nth_element (col.begin(), mid, col.end());
+        const double med = *mid;
+        for (std::size_t i = 0; i < n; ++i) dev[i] = std::abs ((double) vecs_[i][(size_t) d] - med);
+        auto dm = dev.begin() + (std::ptrdiff_t) (n / 2);
+        std::nth_element (dev.begin(), dm, dev.end());
+        double scale = 1.4826 * *dm;
+        if (! (scale > 1e-6))
+        {   // MAD 0: fall back to the standard deviation around the median
+            double var = 0; for (auto& x : vecs_) { const double e = (double) x[(size_t) d] - med; var += e * e; }
+            scale = std::sqrt (var / (double) n);
+        }
+        mean_[(size_t) d] = med;
+        inv_[(size_t) d] = scale > 1e-6 && std::isfinite (scale) ? 1.0 / scale : 0.0;   // a constant dimension carries no information
     }
     z_.resize (n);
-    for (std::size_t i = 0; i < n; ++i) for (int d = 0; d < kDims; ++d) z_[i][(size_t) d] = (float) (((double) vecs_[i][(size_t) d] - mean_[(size_t) d]) * inv_[(size_t) d]);
+    for (std::size_t i = 0; i < n; ++i)
+        for (int d = 0; d < kDims; ++d)
+            z_[i][(size_t) d] = (float) std::clamp (((double) vecs_[i][(size_t) d] - mean_[(size_t) d]) * inv_[(size_t) d], -kZClip, kZClip);
     ready_ = true;
 }
 
@@ -204,13 +220,13 @@ std::vector<Hit> Index::query (const Vec& q, int k, const Weights& w, std::int64
 {
     std::vector<Hit> out;
     if (! ready_ || k <= 0) return out;
-    Vec zq; for (int d = 0; d < kDims; ++d) zq[(size_t) d] = (float) (((double) q[(size_t) d] - mean_[(size_t) d]) * inv_[(size_t) d]);
+    Vec zq; for (int d = 0; d < kDims; ++d) zq[(size_t) d] = (float) std::clamp (((double) q[(size_t) d] - mean_[(size_t) d]) * inv_[(size_t) d], -kZClip, kZClip);
     std::array<int, kAspects> used {}; for (int d = 0; d < kDims; ++d) if (inv_[(size_t) d] > 0) ++used[(size_t) aspectOf (d)];
     const std::array<float, kAspects> wa { w.timbre, w.envelope, w.pitch };
     std::vector<Hit> all; all.reserve (z_.size());
     for (std::size_t i = 0; i < z_.size(); ++i)
     {
-        if (keys_[i] == excludeKey || (familyId >= 0 && family_[i] != familyId)) continue;
+        if (keys_[i] == excludeKey || (familyId >= 0 && std::find (family_[i].begin(), family_[i].end(), familyId) == family_[i].end())) continue;
         std::array<double, kAspects> part {};
         for (int d = 0; d < kDims; ++d) { const double e = (double) z_[i][(size_t) d] - (double) zq[(size_t) d]; part[(size_t) aspectOf (d)] += e * e; }
         Hit h; h.key = keys_[i];

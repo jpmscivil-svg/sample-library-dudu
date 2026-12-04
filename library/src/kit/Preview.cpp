@@ -181,12 +181,13 @@ bool KitPreview::prepare (double rate, int maxBlock, std::string& error)
 void KitPreview::beginLoad()
 {   // B2-01: while a kit loads, kept + new samples may reach the preview's whole share: the cache gives it up first.
     // The load's own budget already subtracts the retired samples (budget() - retired), so the preview side holds at
-    // most max (budget(), pinned + retired). B3-01: saturating - never a size_t wrap.
-    const auto held = std::max (budget(), pinned_ + retiredBytes());
-    cache_.setBudget (held < kAuditionTotalBytes ? kAuditionTotalBytes - held : 0);
+    // most max (budget(), pinned + retired). B3-01: saturating. B4-01: the state holds until endLoad / publish, so a
+    // tick() during the load keeps the cache small too.
+    loading_ = true;
+    applyCacheBudget();
 }
 
-void KitPreview::endLoad() { applyCacheBudget(); }   // a cancelled / failed load: the cache gets its share back
+void KitPreview::endLoad() { loading_ = false; applyCacheBudget(); }   // a cancelled / failed load: the cache gets its share back
 
 PreviewLoad KitPreview::load (worker::WorkerPool& pool, const fs::RootRegistry& reg, const sd::Kit& kit, const std::atomic<bool>* cancel)
 {
@@ -204,7 +205,7 @@ std::size_t KitPreview::retiredBytes() const
 
 void KitPreview::applyCacheBudget()
 {
-    const auto held = pinned_ + retiredBytes();
+    const auto held = loading_ ? std::max (budget(), pinned_ + retiredBytes()) : pinned_ + retiredBytes();
     cache_.setBudget (held < kAuditionTotalBytes ? kAuditionTotalBytes - held : 0);
 }
 
@@ -214,12 +215,13 @@ bool KitPreview::publish (const sd::Kit& kit, PreviewLoad&& load, std::string& e
     if (load.bytes > budget()) { error = "preview_budget"; endLoad(); return false; }
     paramsFromKit (kit, *params_);
     auto snap = sd::buildSnapshot (kit, load.samples);
-    if (! snap) { error = "snapshot"; return false; }
+    if (! snap) { error = "snapshot"; endLoad(); return false; }   // B4-01: every failure path ends the load
     engine_->publish (std::move (snap));
     // B2-01: samples of the previous kit stay counted until the engine has let go of them (tick())
     for (auto& [d, sp] : current_) if (! load.byDigest.count (d)) retired_[d] = sp;
     current_ = std::move (load.byDigest);
     pinned_ = load.bytes;
+    loading_ = false;
     applyCacheBudget();                                          // audition cache + kit preview (+ retired) <= 256 MB
     haveKit_.store (true);
     return true;

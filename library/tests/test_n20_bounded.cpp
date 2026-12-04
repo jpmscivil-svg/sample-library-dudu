@@ -622,6 +622,106 @@ TEST (N20B, AppModelBackgroundModeOpensAtOnceAndFinishesTheApply)
     std::error_code ec; fsys::remove_all (S.base, ec);
 }
 
+// N23 conditions (before owner use), T-LIFE-5: the background apply runner stops and is JOINED before any database of
+// the session closes. Every deferred sync of the apply is delayed 400 ms (Db::testUnlockedHook, which runs while the
+// connection is released); close() is called while the runner is inside such a delayed sync. Required: close() returns
+// only after the runner's last sync has ended, no sync of this session starts after close() returned, and a new
+// session finishes the apply to exactly the reference user data.
+TEST (N23Life, TheApplyRunnerIsJoinedBeforeTheDatabasesCloseEvenInsideADelayedSync)
+{
+    Scenario S; S.build ("n23-join", 300, 2);
+    const auto refDir = S.copyTo ("Ref");
+    CHECK_EQ (resumeInProcess (refDir, S.base / "Src", 1000000), std::string());
+    const auto ref = dumpUserData (refDir);
+    const auto d = S.copyTo ("Run");
+    std::atomic<int> syncs { 0 }, inSync { 0 }, afterClose { 0 }; std::atomic<bool> closed { false };
+    std::atomic<long long> lastSyncEnd { 0 };
+    auto nowUs = [] { return (long long) std::chrono::duration_cast<std::chrono::microseconds> (std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    struct Guard { ~Guard() { store::Db::testUnlockedHook = nullptr; } } guard;
+    store::Db::testUnlockedHook = [&] (const char* site)
+    {
+        if (std::strncmp (site, "syncDeferred", 12) != 0) return;
+        if (closed.load()) ++afterClose;
+        ++syncs; ++inSync;
+        std::this_thread::sleep_for (std::chrono::milliseconds (400));
+        lastSyncEnd.store (nowUs()); --inSync;
+    };
+    long long closeReturned = 0; bool closedOk = false;
+    {
+        app::AppModel m; m.backgroundApply = true; std::string e;
+        CHECK (m.open (s8 (d), SLD_TEST_WORKER_EXE, e));
+        for (int i = 0; i < 2000 && inSync.load() == 0; ++i) std::this_thread::sleep_for (std::chrono::milliseconds (2));
+        CHECK (inSync.load() > 0);                                            // close() starts INSIDE a delayed sync
+        closedOk = m.close (-1);
+        closeReturned = nowUs(); closed.store (true);
+        CHECK (! m.applyStatus().running);
+    }
+    store::Db::testUnlockedHook = nullptr;
+    sldt::note ("delayed_syncs", std::to_string (syncs.load()));
+    sldt::note ("close_returned_after_last_sync_end_us", std::to_string (closeReturned - lastSyncEnd.load()));
+    CHECK (closedOk);
+    CHECK (syncs.load() >= 1);
+    CHECK (inSync.load() == 0);
+    CHECK (closeReturned >= lastSyncEnd.load());                              // joined: the runner's sync ended first
+    CHECK (afterClose.load() == 0);                                           // nothing of the session ran after close()
+    {   // a new session finishes the apply
+        app::AppModel m; m.backgroundApply = true; std::string e;
+        CHECK (m.open (s8 (d), SLD_TEST_WORKER_EXE, e));
+        for (int i = 0; i < 4000; ++i) { const auto st = m.applyStatus(); if (st.runs >= 1 && ! st.running) break; std::this_thread::sleep_for (std::chrono::milliseconds (5)); }
+        CHECK (m.applyStatus().error.empty());
+    }
+    CHECK (dumpUserData (d) == ref);
+    std::error_code ec; fsys::remove_all (S.base, ec);
+}
+
+// N23 conditions, T-LIFE-6: cancel, close and reopen with a delayed sync. The apply is cancelled while a batch's deferred
+// sync is delayed (800 ms), the session is closed right away, and the data folder is reopened. Required: the cancel
+// does not lose or duplicate the batch in flight, close waits for it, the reopened session resumes, and the result is
+// exactly the uninterrupted apply. Repeated three times on the same folder (cancel at successive batches).
+TEST (N23Life, CancelCloseReopenWithADelayedSyncEqualsTheUninterruptedApply)
+{
+    Scenario S; S.build ("n23-ccr", 300, 2);
+    const auto refDir = S.copyTo ("Ref");
+    CHECK_EQ (resumeInProcess (refDir, S.base / "Src", 1000000), std::string());
+    const auto ref = dumpUserData (refDir);
+    const auto d = S.copyTo ("Run");
+    std::atomic<int> inSync { 0 }, syncs { 0 };
+    struct Guard { ~Guard() { store::Db::testUnlockedHook = nullptr; } } guard;
+    store::Db::testUnlockedHook = [&] (const char* site)
+    {
+        if (std::strncmp (site, "syncDeferred", 12) != 0) return;
+        ++syncs; ++inSync; std::this_thread::sleep_for (std::chrono::milliseconds (800)); --inSync;
+    };
+    int cancelledInsideSync = 0;
+    for (int round = 0; round < 3; ++round)
+    {
+        app::AppModel m; m.backgroundApply = true; std::string e;
+        CHECK (m.open (s8 (d), SLD_TEST_WORKER_EXE, e));
+        bool sawSync = false;
+        for (int i = 0; i < 3000; ++i)
+        {
+            if (inSync.load() > 0) { sawSync = true; break; }
+            const auto st = m.applyStatus(); if (st.runs >= 1 && ! st.running) break;   // already finished
+            std::this_thread::sleep_for (std::chrono::milliseconds (2));
+        }
+        if (sawSync) { m.cancelApply(); ++cancelledInsideSync; }
+        CHECK (m.close (-1));
+        CHECK (inSync.load() == 0);
+    }
+    store::Db::testUnlockedHook = nullptr;
+    {   // the final session completes whatever is left
+        app::AppModel m; m.backgroundApply = true; std::string e;
+        CHECK (m.open (s8 (d), SLD_TEST_WORKER_EXE, e));
+        for (int i = 0; i < 4000; ++i) { const auto st = m.applyStatus(); if (st.runs >= 1 && ! st.running) break; std::this_thread::sleep_for (std::chrono::milliseconds (5)); }
+        CHECK (m.applyStatus().error.empty());
+    }
+    sldt::note ("delayed_syncs", std::to_string (syncs.load()));
+    sldt::note ("rounds_cancelled_inside_a_delayed_sync", std::to_string (cancelledInsideSync));
+    CHECK (cancelledInsideSync >= 1);
+    CHECK (dumpUserData (d) == ref);
+    std::error_code ec; fsys::remove_all (S.base, ec);
+}
+
 // ---- the R20 scenario at its stated scale, measured (Release Linux; forked child: VmHWM is per process) -----------------
 #if defined(__linux__) && ! defined(__SANITIZE_ADDRESS__) && ! defined(__SANITIZE_THREAD__)
 namespace

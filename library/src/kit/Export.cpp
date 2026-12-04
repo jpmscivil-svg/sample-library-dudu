@@ -112,7 +112,7 @@ void stripLibraryLocations (sd::Kit& kit)
 }
 
 // ================================================================================================= identity
-SampleIdentity identify (worker::WorkerPool& pool, const fs::RootRegistry& reg, const std::string& path, bool withPcm, const std::atomic<bool>* cancel)
+SampleIdentity identify (worker::WorkerPool& pool, const fs::RootRegistry& reg, const std::string& path, bool withPcm, const std::atomic<bool>* cancel, int leaseWaitMs)
 {
     SampleIdentity id;
     std::string err;
@@ -121,12 +121,14 @@ SampleIdentity identify (worker::WorkerPool& pool, const fs::RootRegistry& reg, 
     // L0c (found by the N19 B session): an exclusive LEASE, waiting for a worker - get() refused when the two-worker cap
     // was held by the audition worker and an idle scan worker of the last indexing ("identity_worker_cap_reached")
     worker::WorkerPool::Lease lease;
-    for (int waited = 0; ! lease && waited < 30000; waited += 200)       // B3-06: cancellable while waiting for a worker
+    const int wait = std::clamp (leaseWaitMs, 0, 30000);
+    for (int waited = 0; ! lease; waited += 200)                     // B3-06: cancellable while waiting for a worker
     {
         if (cancel && cancel->load()) { id.error = "cancelled"; return id; }
-        lease = pool.lease ("scan", err, 200);
+        lease = pool.lease ("scan", err, std::min (200, std::max (1, wait - waited)));
+        if (! lease && waited + 200 >= wait) break;
     }
-    if (! lease) { id.error = err.empty() ? "no_worker" : err; return id; }
+    if (! lease) { id.error = err.empty() ? std::string ("busy") : "busy: " + err; return id; }   // B4-06: bounded wait (the workers are in use)
     mj::Value req = mj::Value::object();
     req.set ("op", mj::Value::string (withPcm ? "fingerprint" : "hash"));
     for (auto& kv : src.o) req.set (kv.first, kv.second);
@@ -198,7 +200,7 @@ void Validator::checkSample (const sd::SampleRef& s, const std::string& at, Vali
     if (! loc.root) { rep.fail (at, "outside_library_roots", loc.finalPath); return; }                        // temp and anywhere else
     if (loc.root->kind != fs::RootKind::Source && loc.root->kind != fs::RootKind::Assets) { rep.fail (at, "not_source_or_assets", loc.finalPath); return; }
     if (s.pcmDigest.length() != 64) { rep.fail (at, "no_recorded_pcm", path); return; }   // LD-18: full digests always
-    const auto id = identify (pool_, reg_, path, true);
+    const auto id = identify (pool_, reg_, path, true, wait_.cancel, wait_.leaseWaitMs);
     if (! id.ok) { rep.fail (at, "identity_" + id.error, path); return; }
     if (id.contentHash != u (s.fileHash)) { rep.fail (at, "content_hash_mismatch", path); return; }
     if (id.pcmId != u (s.pcmDigest)) { rep.fail (at, "pcm_id_mismatch", path); return; }
@@ -279,7 +281,7 @@ fs::Producer beneathProducer (const fs::RootRegistry& reg, const std::string& pa
 // verifies a kit re-opened from a staged export: every used layer resolves to a file inside `stagingAbs` whose
 // ContentHash and PcmId (worker) equal the source kit's records, layer for layer
 void verifyStaged (const sd::Kit& original, sd::Kit& reopened, const juce::File& kitDir, const std::string& stagingAbs,
-                   worker::WorkerPool& pool, const fs::RootRegistry& reg, std::vector<Issue>& issues)
+                   worker::WorkerPool& pool, const fs::RootRegistry& reg, std::vector<Issue>& issues, const WorkerWait& wait)
 {
     for (int p = 0; p < sd::kMaxPads; ++p)
     {
@@ -293,7 +295,7 @@ void verifyStaged (const sd::Kit& original, sd::Kit& reopened, const juce::File&
             if (f == juce::File() || ! f.existsAsFile()) { issues.push_back ({ where (p, l), "staged_unresolved", u (s.relPath) }); continue; }
             const auto file = u (f.getFullPathName());
             if (file.rfind (stagingAbs, 0) != 0) { issues.push_back ({ where (p, l), "staged_outside_export", file }); continue; }
-            const auto id = identify (pool, reg, file, true);
+            const auto id = identify (pool, reg, file, true, wait.cancel, wait.leaseWaitMs);
             if (! id.ok || id.contentHash != u (a.layers[l].sample.fileHash) || id.pcmId != u (a.layers[l].sample.pcmDigest))
                 issues.push_back ({ where (p, l), "staged_identity_mismatch", id.error });
         }
@@ -314,7 +316,7 @@ void Exporter::collectedImpl (const sd::Kit& kit, const std::string& exportRootI
     if (! er || er->kind != fs::RootKind::Export) { res.issues.push_back ({ "export", "not_an_export_root", exportRootId }); return; }
     { std::vector<std::string> c; if (auto st = fs::splitRelativePath (folderRel, c); ! st.ok) { res.issues.push_back ({ "export", st.error, folderRel }); return; } }
     { fs::FileIdentity x; if (w_.identityOf (exportRootId, folderRel, x).ok) { res.issues.push_back ({ "export", "exists", folderRel }); return; } }
-    Validator v (reg_, pool_);
+    Validator v (reg_, pool_, wait);
     const auto rep = v.validateKit (kit);                                   // every layer, before anything is written
     if (! rep.ok) { res.issues = rep.issues; return; }
     Staging st (w_, exportRootId, &res.retained);
@@ -366,7 +368,7 @@ void Exporter::collectedImpl (const sd::Kit& kit, const std::string& exportRootI
     {
         sd::LoadReport lr; auto back = sd::kitFromJson (juce::File (j (stageAbs + "/" + name)).loadFileAsString(), lr);
         if (! lr.ok || ! lr.padErrors.isEmpty()) { res.issues.push_back ({ "kit", "staged_kit_unreadable", u (lr.fatal) }); return; }
-        verifyStaged (kit, back, juce::File (j (stageAbs)), stageAbs, pool_, reg_, res.issues);
+        verifyStaged (kit, back, juce::File (j (stageAbs)), stageAbs, pool_, reg_, res.issues, wait);
         if (! res.issues.empty()) return;
     }
     fs::FileIdentity stagedId;
@@ -597,7 +599,7 @@ void Exporter::monolithImpl (const sd::Kit& kit, const std::string& exportRootId
     if (! er || er->kind != fs::RootKind::Export) { res.issues.push_back ({ "export", "not_an_export_root", exportRootId }); return; }
     { std::vector<std::string> c; if (auto st = fs::splitRelativePath (fileRel, c); ! st.ok) { res.issues.push_back ({ "export", st.error, fileRel }); return; } }
     { fs::FileIdentity x; if (w_.identityOf (exportRootId, fileRel, x).ok) { res.issues.push_back ({ "export", "exists", fileRel }); return; } }
-    Validator v (reg_, pool_);
+    Validator v (reg_, pool_, wait);
     const auto rep = v.validateKit (kit);
     if (! rep.ok) { res.issues = rep.issues; return; }
     // 1. the archive is written by the library, exclusively (no-replace), into a private locked staging folder
@@ -682,7 +684,7 @@ void Exporter::monolithImpl (const sd::Kit& kit, const std::string& exportRootId
                 if (it == extracted.end()) { res.issues.push_back ({ where (pi, li), "staged_unresolved", u (s.relPath) }); return; }
                 s.absPath = j (it->second); s.relPath = {};
             }
-        verifyStaged (kit, reopened, juce::File(), verify.d.absPath, pool_, reg_, res.issues);
+        verifyStaged (kit, reopened, juce::File(), verify.d.absPath, pool_, reg_, res.issues, wait);
         if (! res.issues.empty()) return;
         // N18 (ADV18-7): what was extracted and verified was still the app's bytes
         if (! unchanged()) { res.issues.push_back ({ "monolith", "staged_archive_changed", "during verification" }); return; }
@@ -709,7 +711,7 @@ ExportResult Exporter::referencedKit (const sd::Kit& kitIn, const std::string& e
     if (! keepLibraryLocations) stripLibraryLocations (kit);                 // kept only by the owner's choice
     const auto er = reg_.find (exportRootId);
     if (! er || er->kind != fs::RootKind::Export) { res.issues.push_back ({ "export", "not_an_export_root", exportRootId }); return res; }
-    Validator v (reg_, pool_);
+    Validator v (reg_, pool_, wait);
     const auto rep = v.validateKit (kit);
     if (! rep.ok) { res.issues = rep.issues; return res; }
     res.dependsOn = rep.checked;
@@ -726,7 +728,7 @@ ExportResult Exporter::referencedPad (const sd::Pad& pad, bool includeRouting, c
     ExportResult res;
     const auto er = reg_.find (exportRootId);
     if (! er || er->kind != fs::RootKind::Export) { res.issues.push_back ({ "export", "not_an_export_root", exportRootId }); return res; }
-    Validator v (reg_, pool_);
+    Validator v (reg_, pool_, wait);
     const auto rep = v.validatePad (pad, 0);
     if (! rep.ok) { res.issues = rep.issues; return res; }
     res.dependsOn = rep.checked;

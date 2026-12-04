@@ -22,9 +22,13 @@ struct Issue { std::string where, code, detail; };
 // ------------------------------------------------------------------------------------------------ identity via worker
 struct SampleIdentity { bool ok = false; std::string contentHash, pcmId, status, error; bool stable = false; };
 // Asks a scan worker of the pool for ContentHash (+ PcmId when withPcm). Never parses audio in this process.
-// B3-06: `cancel` (optional) is observed while waiting for a worker (200 ms slices) and stops a running call (error "cancelled")
+// B3-06: `cancel` (optional) is observed while waiting for a worker (200 ms slices) and stops a running call (error "cancelled").
+// leaseWaitMs bounds the wait for a free worker (error "busy" after it).
 SampleIdentity identify (worker::WorkerPool& pool, const fs::RootRegistry& reg, const std::string& path, bool withPcm,
-                         const std::atomic<bool>* cancel = nullptr);
+                         const std::atomic<bool>* cancel = nullptr, int leaseWaitMs = 30000);
+// B4-06: how export / validation wait for workers. The default is short ("busy" after 500 ms) because a caller may be the
+// message thread; the shell runs exports on a job thread with a 30 s wait and the panel's cancel.
+struct WorkerWait { const std::atomic<bool>* cancel = nullptr; int leaseWaitMs = 500; };
 
 // ------------------------------------------------------------------------------------------------ assets
 struct AssetRef { std::string rel, absPath, contentHash; bool reused = false; };
@@ -52,12 +56,12 @@ struct ValidationReport
 class Validator
 {
 public:
-    Validator (const fs::RootRegistry& reg, worker::WorkerPool& pool) : reg_ (reg), pool_ (pool) {}
+    Validator (const fs::RootRegistry& reg, worker::WorkerPool& pool, WorkerWait wait = {}) : reg_ (reg), pool_ (pool), wait_ (wait) {}
     ValidationReport validateKit (const sd::Kit& kit);
     ValidationReport validatePad (const sd::Pad& pad, int padIndex);
 private:
     void checkSample (const sd::SampleRef& s, const std::string& where, ValidationReport& rep);
-    const fs::RootRegistry& reg_; worker::WorkerPool& pool_;
+    const fs::RootRegistry& reg_; worker::WorkerPool& pool_; WorkerWait wait_;
 };
 
 // ------------------------------------------------------------------------------------------------ export
@@ -101,6 +105,7 @@ public:
     // before verification) and "scratch" (monolith: the private verification folder exists, nothing extracted yet).
     // Not for production use.
     std::function<void (const std::string& stage, const std::string& stagingAbs)> testHook;
+    WorkerWait wait;                                       // B4-06: lease wait / cancel for every worker call of an export
 private:
     void collectedImpl (const sd::Kit& kit, const std::string& exportRootId, const std::string& folderRel, ExportResult& res);
     void monolithImpl (const sd::Kit& kit, const std::string& exportRootId, const std::string& fileRel, ExportResult& res);

@@ -216,7 +216,7 @@ int main (int argc, char** argv)
             // B3-11: L-P7 is the STORED cost - pages the descriptors took (net of free pages reused), per descriptor
             const auto nDesc = idb.scalarInt ("SELECT count(*) FROM audio_descriptors").value_or (0);
             const auto pages = (idb.scalarInt ("PRAGMA page_count").value_or (0) - pc0) - (fl0 - idb.scalarInt ("PRAGMA freelist_count").value_or (0));
-            put ("describe_errors", d.error.empty() ? std::string ("\"none\"") : "\"error\""); put ("descriptors_stored", std::to_string (nDesc));
+            put ("describe_errors", d.error.empty() ? std::string ("\"none\"") : "\"error\""); put ("describe_failed", std::to_string (d.failed)); put ("describe_remaining", std::to_string (d.remaining)); put ("descriptors_stored", std::to_string (nDesc));
             put ("LP7_vector_bytes_per_audio", num ((double) pages * (double) idb.scalarInt ("PRAGMA page_size").value_or (4096) / (double) std::max<std::int64_t> (1, nDesc)));
             // B3-16: the cold query (the in-memory index rebuild that follows every scan) is reported and gated too, and every
             // query must succeed with k hits

@@ -419,10 +419,30 @@ fs::Status AppModel::removeSource (const std::string& rootId)
     // and its index rows (a cache) are dropped; its user data is KEPT (re-attachable by restoring the source). The root
     // stays registered and PROTECTED (nothing of the library is ever written inside it). No file is touched.
     if (closed_.load()) return fs::Status::fail ("closed");
-    // B3-19: may run on a job thread (the shell does); it holds the indexing slot, so no scan / describe starts meanwhile,
-    // and close() waits for it like for a scan
+    // B3-19: it holds the indexing slot, so no scan / describe starts meanwhile, and close() waits for it like for a scan
+    // (B4-02: joinScan waits for the slot even when no scan thread exists)
     { bool idle = false; if (! scanRunning_.compare_exchange_strong (idle, true)) return fs::Status::fail ("busy", "indexing is running"); }
     struct Release { AppModel* m; ~Release() { { std::lock_guard<std::mutex> g (m->lifeMu_); m->scanRunning_.store (false); } m->lifeCv_.notify_all(); } } release { this };
+    return removeSourceImpl (rootId);
+}
+
+bool AppModel::startRemoveSource (const std::string& rootId, std::function<void (const fs::Status&)> onDone)
+{   // B4-02: the shell's removal runs on the MODEL's thread (the scan thread), so close() joins it with its deadline
+    if (closed_.load()) return false;
+    { bool idle = false; if (! scanRunning_.compare_exchange_strong (idle, true)) return false; }
+    if (scanThread_.joinable()) scanThread_.join();             // the previous scan / removal has released the slot
+    scanThread_ = std::thread ([this, rootId, onDone = std::move (onDone)]
+    {
+        const auto st = removeSourceImpl (rootId);
+        if (! closed_.load() && onDone) onDone (st);
+        { std::lock_guard<std::mutex> g (lifeMu_); scanRunning_.store (false); }
+        lifeCv_.notify_all();
+    });
+    return true;
+}
+
+fs::Status AppModel::removeSourceImpl (const std::string& rootId)
+{
     const auto r = reg_.find (rootId);
     if (! r || r->kind != fs::RootKind::Source) return fs::Status::fail ("not_a_source");
     if (applyStatus().running) return fs::Status::fail ("busy", "index changes are being applied - try again when they are done");   // B2-17
@@ -553,13 +573,12 @@ AppModel::~AppModel()
 
 bool AppModel::joinScan (int deadlineMs)
 {
-    if (! scanThread_.joinable()) return true;
-    {
+    {   // B4-02: the slot may be held without a scan thread (a removal on a caller's thread): wait for it too
         std::unique_lock<std::mutex> g (lifeMu_);
         if (deadlineMs < 0) lifeCv_.wait (g, [this] { return ! scanRunning_.load(); });
         else if (! lifeCv_.wait_for (g, std::chrono::milliseconds (deadlineMs), [this] { return ! scanRunning_.load(); })) return false;
     }
-    scanThread_.join();
+    if (scanThread_.joinable()) scanThread_.join();
     return true;
 }
 

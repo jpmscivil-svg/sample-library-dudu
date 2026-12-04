@@ -73,7 +73,9 @@ public:
     std::vector<RootRow> roots();
     // L0c C3: stop using a source (metadata only - index rows dropped, user data kept, the folder stays protected and
     // untouched; state "removed" in roots()); restoreSource undoes it (the next indexing reads it again)
-    fs::Status removeSource (const std::string& rootId);
+    fs::Status removeSource (const std::string& rootId);     // synchronous (holds the indexing slot)
+    // B4-02: the same on the model's own thread; onDone runs there (not after close). false if busy / closed.
+    bool startRemoveSource (const std::string& rootId, std::function<void (const fs::Status&)> onDone);
     fs::Status restoreSource (const std::string& rootId);
     // L0c C9 (D2 4.5): a manual backup is written (streamed, never replacing anything) and then VERIFIED - read back and
     // checked by the restore's own validation in a private in-memory store. A written backup that fails verification is
@@ -273,6 +275,7 @@ private:
     std::atomic<bool> closed_ { false }, scanRunning_ { false };
     std::thread scanThread_;
     std::mutex lifeMu_; std::condition_variable lifeCv_;
+    fs::Status removeSourceImpl (const std::string& rootId);
     bool joinScan (int deadlineMs);
     std::vector<std::string> bootRoots_;          // complete root records seen by the bootstrap snapshot
 };
