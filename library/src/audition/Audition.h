@@ -42,7 +42,8 @@ public:
     ChunkPtr get (const std::string& contentHash, std::int64_t start);
     void put (const std::string& contentHash, std::int64_t start, ChunkPtr c);
     std::size_t bytes() const { std::lock_guard<std::mutex> g (m_); return bytes_; }
-    std::size_t budget() const { return budget_; }
+    std::size_t budget() const { std::lock_guard<std::mutex> g (m_); return budget_; }
+    void setBudget (std::size_t budgetBytes);           // L0c C5: shrinks/grows the cache's share of the audition budget
     struct Stats { std::uint64_t hits = 0, misses = 0, evictions = 0; };
     Stats stats() const { std::lock_guard<std::mutex> g (m_); return stats_; }
 private:

@@ -544,6 +544,64 @@ void opIdentify (std::int64_t id, const mj::Value& req)
 // whole (audition of long files streams). Non-finite samples are played as silence and out-of-range ones are clamped
 // (never sent to a speaker), and how many were changed is reported. The result echoes the request and the file's
 // identity, size and LastWrite so the host can refuse audio from a file that is no longer the indexed one.
+// L0c C5 (design D2 4.4, B1-09): kit preview samples. The playback values of the pinned core's decodeSample(), produced
+// here on the deny-write handle (the core opens by path): integer audio -> (float) (iv / 2^31), float audio -> the stored
+// float, NO clamping. One chunk (<= 1 Mi frames) per request, planar float32 little-endian, base64. Playability (status,
+// channels <= 2, non-finite, truncation, FLAC checksum, identity) is decided by the "fingerprint" op on the same lease;
+// every chunk carries the file's metadata so the host binds all chunks to that one file.
+void opKitDecode (std::int64_t id, const mj::Value& req)
+{
+    if (req.get ("start").type != mj::Type::Int || req.get ("frames").type != mj::Type::Int) { sendError (id, "bad_request"); return; }
+    const auto start = req.get ("start").i, want = req.get ("frames").i;
+    if (start < 0 || want < 1 || want > (1 << 20)) { sendError (id, "bad_request"); return; }
+    SourceFile f;
+    if (! f.open (req)) { sendError (id, f.error); return; }
+    const auto before = f.meta();
+    if (! before.ok) { sendError (id, "stat_failed"); return; }
+    auto a = admit (f, before.size);
+    if (! a.reader) { sendError (id, "not_playable:" + a.status); return; }
+    auto& rd = *a.reader;
+    const int nch = (int) rd.numChannels;
+    if (nch < 1 || nch > 2) { sendError (id, "not_playable:channels"); return; }
+    const bool isFloat = rd.usesFloatingPointData;
+    const juce::int64 total = rd.lengthInSamples;
+    const int n = (int) std::max<juce::int64> (0, std::min<juce::int64> (want, total - start));
+    std::string pcm ((size_t) n * (size_t) nch * 4, '\0');
+    std::int64_t nonFinite = 0;
+    constexpr int kBlock = 65536;
+    std::vector<std::vector<int>> buf ((size_t) nch, std::vector<int> (kBlock));
+    std::vector<int*> ptrs; for (auto& b : buf) ptrs.push_back (b.data());
+    auto* out = reinterpret_cast<unsigned char*> (pcm.data());
+    for (int done = 0; done < n; done += kBlock)
+    {
+        const int m = std::min (kBlock, n - done);
+        if (! rd.read (ptrs.data(), nch, start + done, m, false)) { sendError (id, "truncated"); return; }
+        for (int c = 0; c < nch; ++c)
+            for (int i = 0; i < m; ++i)
+            {
+                float v;
+                if (! isFloat) v = (float) ((double) ptrs[(size_t) c][i] / 2147483648.0);
+                else v = reinterpret_cast<const float*> (ptrs[(size_t) c])[i];
+                if (! std::isfinite (v)) ++nonFinite;
+                std::uint32_t u; std::memcpy (&u, &v, 4);
+                auto* o = out + ((size_t) c * (size_t) n + (size_t) (done + i)) * 4;   // planar: channel c, frame done+i
+                for (int b = 0; b < 4; ++b) o[b] = (unsigned char) (u >> (8 * b));
+            }
+    }
+    const auto after = f.meta();
+    mj::Value r = mj::Value::object();
+    r.set ("rate", mj::Value::real (rd.sampleRate));
+    r.set ("channels", mj::Value::integer (nch));
+    r.set ("total_frames", mj::Value::integer ((std::int64_t) total));
+    r.set ("start", mj::Value::integer (start));
+    r.set ("frames", mj::Value::integer (n));
+    r.set ("pcm", mj::Value::string (b64::encode (pcm.data(), pcm.size())));
+    r.set ("nonfinite", mj::Value::integer (nonFinite));
+    r.set ("stable", mj::Value::boolean (sameMeta (before, after)));
+    r.set ("fs", metaJson (before));
+    sendResult (id, r);
+}
+
 void opAuditionDecode (std::int64_t id, const mj::Value& req)
 {
     if (req.get ("start").type != mj::Type::Int || req.get ("frames").type != mj::Type::Int) { sendError (id, "bad_request"); return; }
@@ -741,6 +799,7 @@ int loop()
         else if (op == "facts" && gRole == "scan") opFacts (id, req);
         else if (op == "identify" && gRole == "scan") opIdentify (id, req);
         else if (op == "audition_decode" && gRole == "audition") opAuditionDecode (id, req);
+        else if (op == "kit_decode" && gRole == "scan") opKitDecode (id, req);
 #endif
         else if (op == "shutdown") return 0;
 #ifdef SLD_WORKER_TEST_OPS

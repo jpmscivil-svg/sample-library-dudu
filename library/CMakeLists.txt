@@ -120,14 +120,14 @@ if(SLD_WITH_JUCE)
   # JUCE-side tests: assets, validator, exports, T-ASSET-1; interop T-L04a/b with the pinned VST3 binary (Windows).
   juce_add_console_app(sld_juce_tests PRODUCT_NAME "sld_juce_tests")
   target_sources(sld_juce_tests PRIVATE tests/TMain.cpp tests/juce/JuceUtil.cpp tests/juce/test_export.cpp tests/juce/test_interop.cpp tests/juce/test_scan_worker.cpp tests/juce/test_scan_facts.cpp tests/juce/test_scan_corpus.cpp tests/juce/test_audition.cpp tests/juce/test_scan_mutation.cpp tests/juce/test_public_corpus.cpp tests/juce/test_worker_memory.cpp tests/juce/test_review_r11_juce.cpp tests/juce/test_review_r20_juce.cpp tests/Corpus.cpp
-    tests/juce/test_facts_worker.cpp tests/juce/test_l0c_kit.cpp src/kit/Export.cpp src/kit/Draft.cpp)
+    tests/juce/test_facts_worker.cpp tests/juce/test_l0c_kit.cpp tests/juce/test_l0c_preview.cpp src/kit/Export.cpp src/kit/Draft.cpp src/kit/Preview.cpp)
   target_include_directories(sld_juce_tests PRIVATE tests tests/juce)
   add_dependencies(sld_juce_tests SampleLibraryDudu)
   target_compile_definitions(sld_juce_tests PRIVATE SLD_PRODUCT_EXE="$<TARGET_FILE:SampleLibraryDudu>")
   target_link_libraries(sld_juce_tests PRIVATE sld_safety sld_core juce::juce_recommended_config_flags)
   # Full library session for the file-write / socket monitors (tools/write_monitor.py).
   juce_add_console_app(sld_fullrun PRODUCT_NAME "sld_fullrun")
-  target_sources(sld_fullrun PRIVATE tests/fullrun/FullRun.cpp tests/fullrun/N19B.cpp src/kit/Export.cpp src/kit/Draft.cpp)
+  target_sources(sld_fullrun PRIVATE tests/fullrun/FullRun.cpp tests/fullrun/N19B.cpp src/kit/Export.cpp src/kit/Draft.cpp src/kit/Preview.cpp)
   target_link_libraries(sld_fullrun PRIVATE sld_safety sld_core juce::juce_recommended_config_flags)
   if(WIN32)
     target_compile_definitions(sld_juce_tests PRIVATE SLD_VST3_HOST=1 JUCE_PLUGINHOST_VST3=1 JUCE_PLUGINHOST_AU=0 JUCE_PLUGINHOST_LADSPA=0

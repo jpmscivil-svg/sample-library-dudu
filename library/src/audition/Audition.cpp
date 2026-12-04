@@ -39,6 +39,18 @@ void Cache::put (const std::string& h, std::int64_t start, ChunkPtr c)
     }
 }
 
+void Cache::setBudget (std::size_t budgetBytes)
+{
+    // L0c C5: the kit preview carves its bytes out of the owner's 256 MB audition budget; evicts down to the new budget
+    std::lock_guard<std::mutex> g (m_);
+    budget_ = budgetBytes;
+    auto cost = [] (const Key& key, const ChunkPtr& x) { return x->bytes() + 2 * key.first.size() + kEntryOverhead; };
+    while (bytes_ > budget_ && ! lru_.empty())
+    {
+        bytes_ -= cost (lru_.back().first, lru_.back().second); map_.erase (lru_.back().first); lru_.pop_back(); ++stats_.evictions;
+    }
+}
+
 // -------------------------------------------------------------------------------------------------------- Auditioner
 Auditioner::Auditioner (worker::WorkerPool& pool, Cache& cache) : pool_ (pool), cache_ (cache)
 {

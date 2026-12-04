@@ -2,6 +2,9 @@
 // -> cache -> player). Real workers; synthetic files only.
 #include "T.h"
 #include "AppModel.h"
+#include "JuceUtil.h"
+#include "kit/Export.h"
+#include "kit/Preview.h"
 #include "Corpus.h"
 #include "util/Platform.h"
 #include <algorithm>
@@ -323,4 +326,76 @@ TEST (Discover, FiltersAgreeWithTheManifestAndStayFast)
     std::sort (ms.begin(), ms.end());
     sldt::note ("filter_ms_p50_p95_p99", std::to_string (ms[50]) + " / " + std::to_string (ms[95]) + " / " + std::to_string (ms[99]));
     CHECK (ms[95] <= 100.0);
+}
+
+// L0c C5 (design D2 4.4, L-P11 for the kit preview): MIDI flood through the FIFO, a device restart (prepare refused while
+// running), a kit snapshot swap during playback - 0 allocations and 0 deadline misses in the render body.
+TEST (Audition, KitPreviewRenderIsRealTimeSafeUnderFloodRestartAndSwap)
+{
+    const fsys::path base (sldt::tempDir ("aud-kitrt"));
+    fsys::create_directories (base / "App"); fsys::create_directories (base / "Src"); fsys::create_directories (base / "Data");
+    const fsys::path exe (SLD_PRODUCT_EXE); fsys::copy_file (exe, base / "App" / exe.filename());
+    fs::RootRegistry reg; CHECK (reg.add ("src", s8 (base / "Src"), fs::RootKind::Source).ok); CHECK (reg.add ("data", s8 (base / "Data"), fs::RootKind::Data).ok);
+    fs::SafeWriter w (reg); worker::WorkerPool pool (s8 (base / "App" / exe.filename()), &w, "data");
+    auto makeKit = [&] (int seed0)
+    {
+        sd::Kit k; for (auto& p : k.pads) p.used = false;
+        for (int p = 0; p < 8; ++p)
+        {
+            const auto rel = "s" + std::to_string (seed0 + p) + ".wav";
+            const auto path = base / "Src" / rel;
+            if (! fsys::exists (path)) sldj::writeAudio (juce::File (juce::String (path.u8string().c_str())), { sldj::noise (20000, (unsigned) (seed0 + p)) }, 48000, 24);
+            const auto d = sd::decodeSample (juce::File (juce::String (path.u8string().c_str())), false);
+            sd::Layer l; l.sample.absPath = juce::String (kit::absPathIn (reg, "src", rel)); l.sample.fileHash = d.fileHash; l.sample.pcmDigest = d.fp.digest;
+            auto& P = k.pads[(size_t) p]; P.used = true; P.notes = { { 36 + p, 0 } }; P.layers = { l }; P.output = p % 4; P.polyLimit = 8;
+        }
+        return k;
+    };
+    const auto k1 = makeKit (100), k2 = makeKit (104);                     // k2 shares 4 samples with k1
+    audition::Cache cache; kit::KitPreview kp (cache);
+    std::string err;
+    CHECK (kp.prepare (48000, 128, err));
+    CHECK (kp.publish (k1, kit::loadPreview (pool, reg, k1, {}, kp.budget()), err));
+    auto L2 = kit::loadPreview (pool, reg, k2, kp.current(), kp.budget());
+    CHECK (L2.reused == 4);
+
+    std::vector<float> l (128), r (128); float* out[2] = { l.data(), r.data() };
+    const double periodMs = 128.0 / 48000.0 * 1000.0;
+    long allocs = 0; int misses = 0; double worst = 0; std::int64_t clamped = 0;
+    auto block = [&]
+    {
+        std::fill (l.begin(), l.end(), 0.0f); std::fill (r.begin(), r.end(), 0.0f);
+        const auto t0 = std::chrono::steady_clock::now();
+        gAllocs.store (0); tArmed = true;
+        kp.renderAdd (out, 2, 128);
+        clamped += kit::clampDeviceOutput (out, 2, 128);
+        tArmed = false; allocs += gAllocs.load();
+        const double ms = std::chrono::duration<double, std::milli> (std::chrono::steady_clock::now() - t0).count();
+        misses += ms > periodMs; worst = std::max (worst, ms);
+    };
+    kp.setDeviceRunning (true);
+    std::atomic<bool> stopFlood { false };
+    // the UI thread floods in bursts far above the FIFO and per-block capacity (2000 notes per millisecond); it does not
+    // spin a core continuously (on a 2-core CI runner that would measure scheduler starvation, not the render body)
+    std::thread ui ([&] { int n = 0; while (! stopFlood.load()) { for (int b = 0; b < 2000; ++b, ++n) kp.noteOn (36 + (n % 8), 1 + (n % 127)); std::this_thread::sleep_for (std::chrono::milliseconds (1)); } });
+    for (int i = 0; i < 1500; ++i)
+    {
+        block();
+        if (i == 500) CHECK (kp.publish (k2, std::move (L2), err));      // snapshot swap during playback (message thread)
+        if (i % 20 == 0) kp.tick();                                      // the 250 ms garbage collection
+    }
+    stopFlood.store (true); ui.join();
+    // device restart: prepare is refused while the device runs, then accepted once it is stopped
+    std::string why; CHECK (! kp.prepare (48000, 128, why)); sldt::note ("prepare_while_running", why);
+    kp.setDeviceRunning (false);
+    CHECK (kp.prepare (44100, 128, err));
+    kp.setDeviceRunning (true);
+    for (int i = 0; i < 500; ++i) { if (i % 3 == 0) kp.noteOn (36 + i % 8, 100); block(); }
+    const auto st = kp.stats();
+    sldt::note ("kit_rt", "blocks " + std::to_string (st.blocks) + " allocs " + std::to_string (allocs) + " misses " + std::to_string (misses)
+                + " worst_ms " + std::to_string (worst) + " dropped " + std::to_string (st.notesDropped) + " deferred " + std::to_string (st.midiDeferred)
+                + " clamped " + std::to_string (clamped));
+    CHECK_EQ (allocs, 0L); CHECK_EQ (misses, 0);
+    CHECK (st.blocks == 2000);
+    CHECK (st.notesDropped > 0 || st.midiDeferred > 0);                  // the flood really exceeded one block's capacity
 }
