@@ -510,7 +510,7 @@ fs::Status AppModel::deleteRootRows (const std::string& rootId, bool& interrupte
                 ok = (double) wal + perRow * (double) kMinBatch <= target;   // a minimum batch fits; sized below
             }
             if (! ok) { interrupted = true; walStop_ = true; return {}; }   // paused and reported; finished later
-            batch = std::max<std::int64_t> (kMinBatch, std::min<std::int64_t> (2000, (std::int64_t) ((target - (double) wal) / perRow)));
+            batch = perRow > 0 ? std::max<std::int64_t> (kMinBatch, std::min<std::int64_t> (2000, (std::int64_t) (std::max (0.0, target - (double) wal) / perRow))) : kMinBatch;
         }
         const auto before = wal;
         std::int64_t changed = 0;
