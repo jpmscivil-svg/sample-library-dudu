@@ -154,4 +154,5 @@ private:
     int counter_ = 0;
     std::vector<Slot> workers_;
 };
+void warmSpawnerForTests();   // tests only: the process-wide spawner thread (never destroyed) is started now
 } // namespace sld::worker

@@ -200,6 +200,7 @@ private:
     }
     std::mutex m_; std::condition_variable cv_; std::deque<std::function<void()>> q_;
 };
+
 } // namespace
 
 std::unique_ptr<Worker> Worker::spawn (const std::string& exe, const std::string& role, const WorkerLimits& lim, const std::string& scratch, std::string& error)
@@ -645,4 +646,6 @@ WorkerPool::Lease& WorkerPool::Lease::operator= (Lease&& o) noexcept
 }
 WorkerPool::Lease::~Lease() { if (pool_ && w_) pool_->release (w_, false); }
 void WorkerPool::Lease::retire() { if (pool_ && w_) pool_->release (w_, true); w_ = nullptr; pool_ = nullptr; serial_ = 0; }
+// tests only: start the process-wide spawner thread so a thread-leak baseline includes it
+void warmSpawnerForTests() { Spawner::get().run ([] {}); }
 } // namespace sld::worker

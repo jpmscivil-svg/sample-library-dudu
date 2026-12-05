@@ -722,6 +722,59 @@ TEST (N23Life, CancelCloseReopenWithADelayedSyncEqualsTheUninterruptedApply)
     std::error_code ec; fsys::remove_all (S.base, ec);
 }
 
+// SLD-G2a-001 (N25 §3), slow storage: every deferred sync of the background apply stalls 1.5 s and close(1000) starts
+// inside one. Required: the returned result is the truth about the deadline (complete only within deadline + 250 ms);
+// when it is not complete the phase is named and nothing was destroyed (a later close finishes); and a new session ends
+// with exactly the uninterrupted result - no acknowledged edit lost. (A wait is bounded by the deadline; the stores'
+// own closing, which SQLite cannot interrupt, is reported as "closed, past the deadline" when it runs late.)
+TEST (N25G2a001, SlowStorageCloseIsTruthfulAndLosesNothing)
+{
+    Scenario S; S.build ("g2a-slow", 300, 2);
+    const auto refDir = S.copyTo ("Ref");
+    CHECK_EQ (resumeInProcess (refDir, S.base / "Src", 1000000), std::string());
+    const auto ref = dumpUserData (refDir);
+    const auto d = S.copyTo ("Run");
+    std::atomic<int> inSync { 0 }, stalls { 0 };
+    struct Guard { ~Guard() { store::Db::testUnlockedHook = nullptr; } } guard;
+    store::Db::testUnlockedHook = [&] (const char* site)
+    {
+        if (std::strncmp (site, "syncDeferred", 12) != 0) return;
+        ++stalls; ++inSync; std::this_thread::sleep_for (std::chrono::milliseconds (1500)); --inSync;
+    };
+    bool ok = false; long long ms = 0; app::AppModel::CloseOutcome o;
+    {
+        app::AppModel m; m.backgroundApply = true; std::string e;
+        CHECK (m.open (s8 (d), SLD_TEST_WORKER_EXE, e));
+        for (int i = 0; i < 2000 && inSync.load() == 0; ++i) std::this_thread::sleep_for (std::chrono::milliseconds (2));
+        CHECK (inSync.load() > 0);
+        const auto t0 = std::chrono::steady_clock::now();
+        ok = m.close (1000);
+        ms = (long long) std::chrono::duration_cast<std::chrono::milliseconds> (std::chrono::steady_clock::now() - t0).count();
+        o = m.lastClose();
+        if (! ok && o.phase.find ("closed") == std::string::npos) CHECK (m.close (-1));   // a wait that did not end: finish it
+    }
+    store::Db::testUnlockedHook = nullptr;
+    sldt::note ("elapsed_ms", std::to_string (ms));
+    sldt::note ("outcome", std::string (ok ? "complete" : "NOT complete") + " - " + o.phase + " (" + std::to_string (o.elapsedMs) + " ms)");
+    sldt::note ("stalls", std::to_string (stalls.load()));
+    CHECK (stalls.load() >= 1);
+    CHECK (ok == o.complete);
+    if (ok) CHECK (ms <= 1000 + 250);                                         // complete means: within the deadline
+    else
+    {   // not complete: the reason is named, and the time is either the bounded wait or the stores closing late - stated
+        CHECK (! o.phase.empty());
+        CHECK (ms <= 1000 + 250 || o.phase.find ("past the deadline") != std::string::npos);
+    }
+    {
+        app::AppModel m; m.backgroundApply = true; std::string e;
+        CHECK (m.open (s8 (d), SLD_TEST_WORKER_EXE, e));
+        for (int i = 0; i < 4000; ++i) { const auto st = m.applyStatus(); if (st.runs >= 1 && ! st.running) break; std::this_thread::sleep_for (std::chrono::milliseconds (5)); }
+        CHECK (m.applyStatus().error.empty());
+    }
+    CHECK (dumpUserData (d) == ref);
+    std::error_code ec; fsys::remove_all (S.base, ec);
+}
+
 // ---- the R20 scenario at its stated scale, measured (Release Linux; forked child: VmHWM is per process) -----------------
 #if defined(__linux__) && ! defined(__SANITIZE_ADDRESS__) && ! defined(__SANITIZE_THREAD__)
 namespace

@@ -3,11 +3,14 @@
 //   sld_bench --exe <SampleLibraryDudu> --dir <empty work folder> [--files 100000] [--queries 200]
 // Prints one JSON object. Synthetic material only. Real-PC figures are P-1a; these are CI/build-machine figures.
 #include "AppModel.h"
+#include "AsyncCount.h"
 #include "Corpus.h"
 #include "util/Platform.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -211,6 +214,71 @@ int main (int argc, char** argv)
             // queries of the same view reuse them (paging, returning to a view). Both are reported; p95 is over the warm ones
             put ("LP2_rule_query_50k_tagged_ms", pct (rq));
             put ("LP2_rule_query_cold_ms", pct (coldRule));
+            // SLD-G2a (N25): the Discover view as the shell runs it - the FIRST PAGE at once, the exact count in the background
+            // (app::AsyncCounter). Measured apart: first-page response (cold = first after a user-data change) and count
+            // completion; rapid filter changes; owner edits and indexing while counting
+            {
+                std::mutex mu; std::condition_variable cv; std::vector<app::AsyncCounter::Result> got;
+                app::AsyncCounter counter (m, [&] (const app::AsyncCounter::Result& r) { { std::lock_guard<std::mutex> g (mu); got.push_back (r); } cv.notify_all(); });
+                auto waitResult = [&] (std::uint64_t gen, int ms)
+                {
+                    std::unique_lock<std::mutex> g (mu);
+                    cv.wait_for (g, std::chrono::milliseconds (ms), [&] { for (auto& r : got) if (r.gen == gen) return true; return false; });
+                    for (auto& r : got) if (r.gen == gen) return r;
+                    return app::AsyncCounter::Result {};
+                };
+                std::vector<double> firstCold, countDone; int exact = 0, wrong = 0;
+                const auto edit = m.discoverPage (allRows, 1, 1);
+                for (int i = 0; i < 8; ++i)
+                {
+                    (void) m.tagItems (edit, "bench-edit-" + std::to_string (i), true);   // a user-data change: the next view is cold
+                    app::AppModel::DiscoverFilter f; f.rule = rules[i % 4];
+                    const auto t0 = Clock::now();
+                    const auto page = m.discoverPage (f, 0, 200);
+                    firstCold.push_back (msSince (t0));
+                    const auto gen = counter.request (f);
+                    const auto r = waitResult (gen, 60000);
+                    countDone.push_back (msSince (t0));
+                    if (r.gen == gen && r.count.state == app::AppModel::ExactCount::Exact) { ++exact; if (r.count.n != m.discoverCount (f)) ++wrong; }
+                }
+                put ("LP2_async_first_page_cold_ms", pct (firstCold));
+                put ("LP2_async_count_completion_cold_ms", pct (countDone));
+                put ("LP2_async_count_exact", std::to_string (exact)); put ("LP2_async_count_wrong", std::to_string (wrong));
+                // rapid filter changes: 30 views 10 ms apart; every page measured; only the newest count is delivered
+                { std::lock_guard<std::mutex> g (mu); got.clear(); }
+                const auto st0 = counter.stats();
+                std::vector<double> pagesRapid; std::uint64_t lastGen = 0;
+                for (int i = 0; i < 30; ++i)
+                {
+                    app::AppModel::DiscoverFilter f; f.rule = rules[i % 4]; f.text = (i % 3 == 0) ? "g" : "";
+                    const auto t0 = Clock::now(); (void) m.discoverPage (f, 0, 200); pagesRapid.push_back (msSince (t0));
+                    lastGen = counter.request (f);
+                    std::this_thread::sleep_for (std::chrono::milliseconds (10));
+                }
+                (void) waitResult (lastGen, 60000);
+                std::this_thread::sleep_for (std::chrono::milliseconds (200));
+                const auto st1 = counter.stats();
+                put ("LP2_async_rapid_page_ms", pct (pagesRapid));
+                { std::lock_guard<std::mutex> g (mu); put ("LP2_async_rapid_delivered", std::to_string (got.size())); put ("LP2_async_rapid_newest_delivered", (got.size() == 1 && got[0].gen == lastGen) ? "true" : "false"); }
+                put ("LP2_async_rapid_started", std::to_string (st1.started - st0.started));
+                // owner edits and indexing while counting: pages stay responsive; a count is delivered exact or labelled stale
+                { std::lock_guard<std::mutex> g (mu); got.clear(); }
+                std::atomic<bool> busyDone { false };
+                std::thread editor ([&] { for (int i = 0; i < 40; ++i) { (void) m.tagItems (edit, "bench-busy-" + std::to_string (i), true); std::this_thread::sleep_for (std::chrono::milliseconds (15)); } busyDone = true; });
+                std::thread indexer ([&] { (void) m.scanSource (src2); m.applyIndexEvents(); });
+                std::vector<double> pagesBusy; int delivered = 0, stale = 0, exactBusy = 0;
+                for (int i = 0; ! busyDone.load() && i < 400; ++i)
+                {
+                    app::AppModel::DiscoverFilter f; f.rule = rules[i % 4];
+                    const auto t0 = Clock::now(); (void) m.discoverPage (f, 0, 200); pagesBusy.push_back (msSince (t0));
+                    const auto gen = counter.request (f);
+                    const auto r = waitResult (gen, 30000);
+                    if (r.gen == gen) { ++delivered; stale += r.count.state == app::AppModel::ExactCount::Stale; exactBusy += r.count.state == app::AppModel::ExactCount::Exact; }
+                }
+                editor.join(); indexer.join();
+                put ("LP2_async_busy_page_ms", pct (pagesBusy));
+                put ("LP2_async_busy_delivered", std::to_string (delivered)); put ("LP2_async_busy_exact", std::to_string (exactBusy)); put ("LP2_async_busy_stale", std::to_string (stale));
+            }
             auto& idb = m.index().db();
             const auto pc0 = idb.scalarInt ("PRAGMA page_count").value_or (0), fl0 = idb.scalarInt ("PRAGMA freelist_count").value_or (0);
             t = Clock::now();

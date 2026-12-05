@@ -39,7 +39,14 @@ public:
     // (e.g. a storage stall): nothing was closed then, and the caller should end the process without destroying the
     // model (equivalent to a kill, which the stores' commit-intent rules cover). Idempotent; after it, every entry
     // point refuses ("closed").
+    // SLD-G2a-001: true when everything closed within the deadline (deadlineMs < 0: no deadline). On false, lastClose()
+    // names the phase: either a wait that did not end (nothing is destroyed; call close again) or stores that closed late.
     bool close (int deadlineMs = 10000);
+    struct CloseOutcome { bool complete = false; std::string phase; int elapsedMs = 0; int deadlineMs = 0; };
+    CloseOutcome lastClose() const;
+    void requestStop();                                         // a quit's first step: every background activity stops now
+    std::uint64_t removalWalPeak() const { return removalWalPeak_.load(); }   // WAL+SHM peak of source removals (bytes)
+    static constexpr std::uint64_t kRemovalWalBound = 8u << 20; // SLD-G2a-001: removal WAL+SHM bound (and <= 25 % of the index)
     bool closed() const { return closed_.load(); }
     // L0c C1: indexing on AppModel's own thread (the shell keeps none). onProgress runs on that thread; onDone runs on
     // it at the end with a one-line summary per root (the shell posts it to the message thread). One scan at a time.
@@ -155,6 +162,13 @@ public:
     };
     struct DiscoverRow { std::int64_t id = 0; std::string rootId, rel, format, contentHash, pcmId; std::int64_t size = 0, sameAudio = 0; };
     std::int64_t discoverCount (const DiscoverFilter& f, std::string* error = nullptr);
+    // SLD-G2a (N25) asynchronous exact count: the count of a Discover view, on its OWN read connection (never the
+    // connection that serves pages, so a long count never delays a page), interruptible by `cancel` and by close().
+    // Exact = the count of a consistent snapshot taken while neither the index nor the user data changed (data_version /
+    // total_changes compared before and after); Stale = it changed meanwhile (the number is then not presented as exact).
+    struct ExactCount { enum State { Exact, Stale, Cancelled, Failed } state = Failed; std::int64_t n = 0; std::string error; bool cached = false; };
+    ExactCount countExact (const DiscoverFilter& f, const std::atomic<bool>* cancel = nullptr);
+    static std::function<void()> testDuringCount;          // tests only: runs after the count, before the revision re-check
     std::vector<DiscoverRow> discoverPage (const DiscoverFilter& f, std::int64_t offset, int limit, std::string* error = nullptr);
     bool auditionItem (std::int64_t fileRowId, audition::Item& out, std::string& error);
     // ---- L0d D1 similarity (N01 §8; L-P3): descriptor v1 per PcmId computed by a scan worker after indexing (bound to the
@@ -242,6 +256,10 @@ private:
     store::Index idx_;
     std::unique_ptr<worker::WorkerPool> pool_;
     store::Db discover_;                            // second, read-only connection: Discover reads while a scan writes
+    store::Db counter_;                             // SLD-G2a: third, read-only connection: the asynchronous exact count
+    std::mutex exactMu_;
+    std::array<std::int64_t, 3> exactVer_ { -2, -2, -2 };
+    std::map<std::size_t, std::pair<std::size_t, std::int64_t>> exactCache_;   // like countCache_, for counter_
     std::unique_ptr<audition::Cache> cache_;
     std::unique_ptr<audition::Auditioner> auditioner_;  // declared after pool_: destroyed before it
     std::unique_ptr<scan::ApplyRunner> applier_;        // declared after ud_/idx_: stopped and joined before they close
@@ -283,6 +301,7 @@ private:
     fs::Status removeSourceImpl (const std::string& rootId);
     fs::Status deleteRootRows (const std::string& rootId, bool& interrupted);
     fs::Status deleteRootQuarantine (const std::string& rootId);
+    mutable std::mutex closeMu_; CloseOutcome lastClose_; std::atomic<std::uint64_t> removalWalPeak_ { 0 }; bool walStop_ = false;
     void purgeRemovedLeftovers();
     std::string removedRootsJson (bool* ok = nullptr);
     store::DbResult rebuildDuplicatesSafe();

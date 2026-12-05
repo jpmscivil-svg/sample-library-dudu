@@ -134,6 +134,9 @@ jobs:
           grep -q '"ok":true' out/shell-selftest-linux.json && grep -q '"screenshot":true' out/shell-selftest-linux.json
           grep -q '"indexed":1' out/shell-selftest-linux.json && grep -q '"discover":1' out/shell-selftest-linux.json && grep -q '"audition":"ok"' out/shell-selftest-linux.json
           grep -q '"keys":"ok"' out/shell-selftest-linux.json          # L0d L-P10: scripted keyboard flow + accessible names
+          python3 library/tools/check_quit.py out/shell-selftest-linux.json   # SLD-G2a-001: shell quit during a large removal + like job
+          python3 library/tools/test_n19b_check.py > out/n19b-controls-synthetic-linux.txt || { cat out/n19b-controls-synthetic-linux.txt; exit 1; }   # SLD-G2a-002
+          cat out/n19b-controls-synthetic-linux.txt
           # L0b WP6: CC0 public corpus (pinned commit, SHA-256-verified) through index, Discover, audition; sources untouched
           python3 library/tools/fetch_public_corpus.py library/tests/corpora/public-vcsl.json "$RUNNER_TEMP/public" | tee out/public-corpus-fetch-linux.txt
           SLD_PUBLIC_CORPUS_DIR="$RUNNER_TEMP/public" $J --filter PublicCorpus --results out/public-corpus-linux.jsonl | tee out/public-corpus-linux.txt
@@ -252,6 +255,10 @@ jobs:
           if (-not (Select-String -Path out\shell-selftest-windows.json -Pattern '"screenshot":true' -Quiet)) { throw "shell self-test failed" }
           if (-not (Select-String -Path out\shell-selftest-windows.json -Pattern '"keys":"ok"' -Quiet)) { throw "shell keyboard flow failed" }
           if (-not (Select-String -Path out\shell-selftest-windows.json -Pattern '"audition":"ok"' -Quiet)) { throw "shell self-test: index/Discover/audition chain failed" }
+          python library\tools\check_quit.py out\shell-selftest-windows.json
+          if ($LASTEXITCODE -ne 0) { throw "shell quit sequence failed (SLD-G2a-001)" }
+          python library\tools\test_n19b_check.py | Tee-Object out\n19b-controls-synthetic-windows.txt
+          if ($LASTEXITCODE -ne 0) { throw "N19 B checker controls failed (SLD-G2a-002)" }
           # L0b WP6: CC0 public corpus on NTFS (pinned commit, SHA-256-verified); sources untouched
           $pc = Join-Path $env:RUNNER_TEMP "public"
           python library\tools\fetch_public_corpus.py library\tests\corpora\public-vcsl.json $pc | Tee-Object out\public-corpus-fetch-windows.txt
@@ -350,11 +357,19 @@ jobs:
           Remove-Item $pml -ErrorAction SilentlyContinue
           & $FR --n19b-usn-end "$o\usn-start.json" "$base\Samples" "$o\usn.json"
           & $FR --n19b-digest "$base\Samples" "$o\digest-after.json"; if ($LASTEXITCODE -ne 0) { throw "digest after" }
-          python library\tools\n19b_check.py $base $csv "$o\digest-before.json" "$o\digest-after.json" "$o\usn.json" $o "$o\env.txt" | Out-Host
+          Copy-Item "$base\n19b-manifest.json" "$o\manifest.json"
+          # SLD-G2a-002: fail-closed decision (PASS only on complete evidence of THIS run)
+          python library\tools\n19b_check.py $base $csv "$o\digest-before.json" "$o\digest-after.json" "$o\usn-start.json" "$o\usn.json" "$o\manifest.json" $o "$o\env.txt" | Out-Host
           $chk = $LASTEXITCODE
+          # positive control = this real read-only run; negative controls = the same evidence, mutated (each must be caught)
+          python library\tools\test_n19b_check.py --real $base $csv "$o\digest-before.json" "$o\digest-after.json" "$o\usn-start.json" "$o\usn.json" "$o\manifest.json" | Tee-Object "$o\controls-real.txt" | Out-Host
+          $ctl = $LASTEXITCODE
+          python library\tools\n19b_evidence.py $base $csv "$o\n19b-evidence.zip" "$o\manifest.json" "$o\digest-before.json" "$o\digest-after.json" "$o\usn-start.json" "$o\usn.json" "$o\n19b-report.json" "$o\n19b-report.txt" "$o\controls-real.txt" "$o\session.txt" "$o\env.txt" | Out-Host
+          python library\tools\n19b_evidence.py --print "$o\n19b-evidence.zip"
           Compress-Archive $csv "$csv.zip"; Remove-Item $csv
           if ($rc -ne 0) { throw "N19 B session failed ($rc)" }
           if ($chk -ne 0) { throw "N19 B verdict not PASS ($chk)" }
+          if ($ctl -ne 0) { throw "N19 B controls on the real evidence: a control was not caught" }
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: results-windows, path: out }

@@ -108,6 +108,23 @@ void Db::close()
     if (snap_) { releaseSnapName (snapName_); snap_.reset(); snapName_.clear(); }
 }
 
+void Db::setNoCheckpointOnClose()
+{
+    std::lock_guard<std::recursive_mutex> own (own_);
+    if (db_) sqlite3_db_config (db_, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr);
+}
+
+std::uint64_t Db::walShmBytes() const
+{
+    std::error_code ec; std::uint64_t n = 0;
+    for (const char* x : { "-wal", "-shm" })
+    {
+        const auto sz = std::filesystem::file_size (std::filesystem::u8path (path_ + x), ec);
+        if (! ec) n += (std::uint64_t) sz;
+    }
+    return n;
+}
+
 namespace
 {
 // creates an empty sidecar exclusively (never through a link); an existing one is left to the checks
@@ -843,6 +860,20 @@ int bindAll (sqlite3_stmt* st, const Row& params)
     return SQLITE_OK;
 }
 } // namespace
+
+DbResult Db::queryInterruptible (const std::string& sql, const Row& params, std::vector<Row>& out, const std::function<bool()>& stop)
+{
+    std::lock_guard<std::recursive_mutex> own (own_);
+    if (! db_) { out.clear(); return { false, SQLITE_MISUSE, "not open" }; }
+    struct Guard
+    {
+        sqlite3* d;
+        ~Guard() { sqlite3_progress_handler (d, 0, nullptr, nullptr); }
+    } guard { db_ };
+    if (stop) sqlite3_progress_handler (db_, 1000, [] (void* p) { return (*static_cast<const std::function<bool()>*> (p))() ? 1 : 0; },
+                                        const_cast<void*> (static_cast<const void*> (&stop)));
+    return query (sql, params, out);
+}
 
 DbResult Db::query (const std::string& sql, const Row& params, std::vector<Row>& out, std::vector<std::string>* columns)
 {

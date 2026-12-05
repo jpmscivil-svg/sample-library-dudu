@@ -14,6 +14,7 @@
 #include "AppModel.h"
 #include "Diagnose.h"
 #include "kit/Export.h"
+#include "kit/Preview.h"
 #include "sd/Sha256.h"
 #include "sd/Presets.h"
 #include "util/MiniJson.h"
@@ -21,7 +22,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <chrono>
 #include <map>
+#include <random>
 #include <set>
 #ifdef _WIN32
  #ifndef NOMINMAX
@@ -56,13 +59,33 @@ std::vector<fsys::path> objects (const fsys::path& root)
     return all;
 }
 std::string relOf (const fsys::path& p, const fsys::path& root) { return p == root ? std::string (".") : s8 (fsys::relative (p, root)); }
+// SLD-G2a-002: the run's identity, made by --n19b-setup in <base>/n19b-manifest.json (beside the source root, never in it);
+// every evidence file carries it and the checker requires them all to match
+std::string runIdOf (const fsys::path& sourceRoot)
+{
+    std::string text, e; mj::Value v;
+    std::ifstream in (sourceRoot.parent_path() / "n19b-manifest.json", std::ios::binary);
+    if (! in) return {};
+    text.assign ((std::istreambuf_iterator<char> (in)), {});
+    if (! mj::parse (text, v, e) || v.get ("run_id").type != mj::Type::String) return {};
+    return v.get ("run_id").s;
+}
 
 #ifdef _WIN32
 using NtQueryInformationFile_t = LONG (NTAPI*) (HANDLE, void*, void*, ULONG, int);
-std::string fileSha (HANDLE h)
+// SLD-G2a-002: a digest read succeeds only when every read succeeded and the bytes read are the stream's size;
+// otherwise "" (the object's digest is then marked failed - never a hash of a partial read)
+std::string fileSha (HANDLE h, std::int64_t expected = -1)
 {
-    sd::Sha256 sh; std::vector<char> b (1 << 16); DWORD got = 0; LARGE_INTEGER z {}; SetFilePointerEx (h, z, nullptr, FILE_BEGIN);
-    while (ReadFile (h, b.data(), (DWORD) b.size(), &got, nullptr) && got > 0) sh.update (b.data(), got);
+    sd::Sha256 sh; std::vector<char> b (1 << 16); DWORD got = 0; LARGE_INTEGER z {}; std::int64_t total = 0;
+    if (! SetFilePointerEx (h, z, nullptr, FILE_BEGIN)) return {};
+    for (;;)
+    {
+        if (! ReadFile (h, b.data(), (DWORD) b.size(), &got, nullptr)) return {};
+        if (got == 0) break;
+        sh.update (b.data(), got); total += got;
+    }
+    if (expected >= 0 && total != expected) return {};
     return sh.finishHex();
 }
 std::string streamDigests (const fsys::path& p)
@@ -77,7 +100,8 @@ std::string streamDigests (const fsys::path& p)
         if (name != L"::$DATA")
         {   // a named stream's content, read with read-only access
             HANDLE sh = CreateFileW ((p.wstring() + name.substr (0, name.size() - 6)).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-            if (sh != INVALID_HANDLE_VALUE) { dig = fileSha (sh); CloseHandle (sh); }
+            if (sh != INVALID_HANDLE_VALUE) { dig = fileSha (sh, d.StreamSize.QuadPart); CloseHandle (sh); }
+            if (dig.empty()) { FindClose (h); return "-"; }       // a stream that could not be read: the digest failed
         }
         s += s8 (fsys::path (name)) + ":" + std::to_string (d.StreamSize.QuadPart) + (dig.empty() ? "" : ":" + dig) + ";";
     } while (FindNextStreamW (h, &d));
@@ -101,10 +125,11 @@ mj::Value digestOne (const fsys::path& p, bool dir, std::string& lastAccess)
                             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (h == INVALID_HANDLE_VALUE) { v.set ("error", mj::Value::string ("open_failed:" + std::to_string (GetLastError()))); return v; }
     FILE_BASIC_INFO b {}; FILE_ID_INFO id {}; FILE_STANDARD_INFO st {}; FILE_ATTRIBUTE_TAG_INFO tag {};
-    GetFileInformationByHandleEx (h, FileBasicInfo, &b, sizeof b);
-    GetFileInformationByHandleEx (h, FileIdInfo, &id, sizeof id);
-    GetFileInformationByHandleEx (h, FileStandardInfo, &st, sizeof st);
-    GetFileInformationByHandleEx (h, FileAttributeTagInfo, &tag, sizeof tag);
+    std::string errs;                                             // SLD-G2a-002: every read is checked; any failure is recorded
+    if (! GetFileInformationByHandleEx (h, FileBasicInfo, &b, sizeof b)) errs += "basic;";
+    if (! GetFileInformationByHandleEx (h, FileIdInfo, &id, sizeof id)) errs += "id;";
+    if (! GetFileInformationByHandleEx (h, FileStandardInfo, &st, sizeof st)) errs += "standard;";
+    if (! GetFileInformationByHandleEx (h, FileAttributeTagInfo, &tag, sizeof tag)) errs += "tag;";
     v.set ("kind", mj::Value::string (dir ? "dir" : "file"));
     v.set ("size", mj::Value::integer (st.EndOfFile.QuadPart));
     v.set ("created", mj::Value::integer (b.CreationTime.QuadPart));
@@ -123,14 +148,26 @@ mj::Value digestOne (const fsys::path& p, bool dir, std::string& lastAccess)
         ULONG ea = 0; unsigned char iosb[16] {};
         v.set ("ea_size", mj::Value::integer (q && q (h, iosb, &ea, sizeof ea, 7 /* FileEaInformation */) == 0 ? (std::int64_t) ea : -1));
     }
-    if (! dir) v.set ("sha256", mj::Value::string (fileSha (h)));
+    if (! dir)
+    {
+        const auto sha = fileSha (h, st.EndOfFile.QuadPart);
+        if (sha.empty()) errs += "content;";
+        v.set ("sha256", mj::Value::string (sha));
+    }
     CloseHandle (h);
-    v.set ("streams", mj::Value::string (dir ? std::string ("-") : streamDigests (p)));
-    v.set ("security", mj::Value::string (sdHash (p)));
+    const auto streams = dir ? std::string ("-") : streamDigests (p);
+    if (! dir && streams == "-") errs += "streams;";
+    v.set ("streams", mj::Value::string (streams));
+    const auto sec = sdHash (p);
+    if (sec == "-") errs += "security;";
+    v.set ("security", mj::Value::string (sec));
     {
         wchar_t sn[1024] {}; const DWORD n = GetShortPathNameW (p.wstring().c_str(), sn, 1024);
+        if (! n) errs += "short_name;";
         v.set ("short_name", mj::Value::string (n ? s8 (fsys::path (std::wstring (sn, n)).filename()) : std::string ("-")));
     }
+    v.set ("read_ok", mj::Value::boolean (errs.empty()));
+    if (! errs.empty()) v.set ("error", mj::Value::string ("read_failed:" + errs));
     lastAccess = std::to_string (b.LastAccessTime.QuadPart);
     return v;
 }
@@ -162,6 +199,12 @@ int digest (const std::string& dir, const std::string& out)
     }
     mj::Value top = mj::Value::object();
     top.set ("root", mj::Value::string (dir));
+    top.set ("run_id", mj::Value::string (runIdOf (root)));
+#ifdef _WIN32
+    top.set ("platform", mj::Value::string ("windows"));
+#else
+    top.set ("platform", mj::Value::string ("posix"));
+#endif
     top.set ("objects", objs);
     top.set ("last_access", access);
     return writeText (out, mj::write (top)) ? 0 : fail ("write " + out);
@@ -237,8 +280,15 @@ int usnStart (const std::string& dir, const std::string& out)
     auto j = openJournal (root, true);
     mj::Value top = mj::Value::object();
     if (! j.ok) { top.set ("error", mj::Value::string (j.error)); writeText (out, mj::write (top)); return fail (j.error); }
-    mj::Value frns = mj::Value::object();
-    for (auto& p : objects (root)) frns.set (frnOf (p), mj::Value::string (relOf (p, root)));
+    mj::Value frns = mj::Value::object(); int n = 0;
+    for (auto& p : objects (root))
+    {
+        const auto frn = frnOf (p);
+        if (frn.empty()) { top.set ("error", mj::Value::string ("no file reference for " + relOf (p, root))); writeText (out, mj::write (top)); CloseHandle (j.vol); return fail ("frn " + relOf (p, root)); }
+        frns.set (frn, mj::Value::string (relOf (p, root))); ++n;
+    }
+    top.set ("run_id", mj::Value::string (runIdOf (root)));
+    top.set ("objects", mj::Value::integer (n));
     top.set ("journal_id", mj::Value::string (std::to_string (j.data.UsnJournalID)));
     top.set ("start_usn", mj::Value::string (std::to_string (j.data.NextUsn)));
     top.set ("lowest_valid_usn", mj::Value::string (std::to_string (j.data.LowestValidUsn)));
@@ -274,6 +324,7 @@ int usnEnd (const std::string& startFile, const std::string& dir, const std::str
         h.set ("name", mj::Value::string (r.name)); h.set ("reason", mj::Value::integer (r.reason)); h.set ("close_only", mj::Value::boolean (onlyClose));
         hits.a.push_back (h);
     }
+    top.set ("run_id", st.get ("run_id"));
     top.set ("journal_id", st.get ("journal_id")); top.set ("start_usn", st.get ("start_usn"));
     top.set ("end_usn", mj::Value::string (std::to_string (j.data.NextUsn)));
     top.set ("records_read", mj::Value::integer ((std::int64_t) recs.size()));
@@ -332,6 +383,7 @@ int setup (const std::string& baseText)
     fsys::permissions (src / "Edge/read only.wav", fsys::perms::owner_write | fsys::perms::group_write | fsys::perms::others_write, fsys::perm_options::remove, ec);
 #endif
     for (auto d : { "AppData", "Assets", "Exports" }) fsys::create_directories (base / d);
+    put (base / "External" / "reference.wav", wav16 (2400, 99));   // a one-shot outside reference (not a source)
 #ifdef _WIN32
     // the setup's cached writes are flushed NOW (before monitoring starts): otherwise the system's lazy writer flushes
     // them during the run and the trace shows System WriteFile on sources (diagnostic noise, never an app operation)
@@ -350,6 +402,18 @@ int setup (const std::string& baseText)
         std::printf ("n19b setup: cached writes flushed (%s)\n", volFlushed ? "volume" : "per file");
     }
 #endif
+    {   // SLD-G2a-002: the expected inventory and the run identity, fixed BEFORE monitoring starts
+        std::random_device rd; std::string id;
+        for (int i = 0; i < 4; ++i) { const std::uint32_t x = rd() ^ (std::uint32_t) std::chrono::steady_clock::now().time_since_epoch().count(); id += hex (&x, 4); }
+        mj::Value man = mj::Value::object(), list = mj::Value::array();
+        for (auto& p : objects (src)) list.a.push_back (mj::Value::string (relOf (p, src)));
+        man.set ("run_id", mj::Value::string (id));
+        man.set ("source_root", mj::Value::string (s8 (fsys::absolute (src))));
+        man.set ("object_count", mj::Value::integer ((std::int64_t) list.a.size()));
+        man.set ("objects", list);
+        if (! writeText (s8 (base / "n19b-manifest.json"), mj::write (man))) return fail ("manifest");
+        std::printf ("n19b run id %s: %d objects in the manifest\n", id.c_str(), (int) list.a.size());
+    }
     std::printf ("n19b setup ok: %d audio files + edge cases in %s\n", n, s8 (src).c_str());
     return 0;
 }
@@ -357,6 +421,15 @@ int setup (const std::string& baseText)
 int run (const std::string& baseText, const std::string& exe)
 {
     const auto base = u8 (baseText);
+    const auto runId = runIdOf (base / "Samples");
+    if (runId.empty()) return fail ("no run identity (n19b-manifest.json from --n19b-setup)");
+    auto sentinel = [&] (const char* which)
+    {   // SLD-G2a-002: the session's first and last acts, named with the run identity (the capture must contain both)
+        std::FILE* f = std::fopen (s8 (base / ("zz-n19b-" + std::string (which) + "-" + runId + ".txt")).c_str(), "wb");   // beside the data root (an open needs it empty)
+        if (! f) return false;
+        std::fputs (which, f); std::fclose (f); return true;
+    };
+    if (! sentinel ("start")) return fail ("start sentinel");
     app::AppModel m; std::string err;
     if (! m.open (s8 (base / "AppData"), exe, err)) return fail ("open: " + err);
     if (! m.addSource (s8 (base / "Samples")).ok) return fail ("addSource");
@@ -412,6 +485,58 @@ int run (const std::string& baseText, const std::string& exe)
     if (! ex ("portable", x.monolith (kit, exp, "N19B.dudukitz"))) return fail ("monolith");
     if (! ex ("pad", x.referencedPad (kit.pads[0], true, exp, "Pads/P1.dudupad"))) return fail ("pad");
     if (! ex ("map", x.midiMap (sd::midiMapFromKit (kit, "N19B map"), exp, "Maps/N19B.dudumap"))) return fail ("map");
+    // SLD-G2a-002 (N25): the source-touching paths the N24 trace did not cover
+    {   // edit identity: location-scope edits re-check each file's identity in a worker (metadata only)
+        std::vector<app::AppModel::DiscoverRow> some (rows.begin(), rows.begin() + std::min<size_t> (rows.size(), 6));
+        const auto a = m.setItemField (some, app::AppModel::ItemField::Favourite, 1, app::AppModel::Scope::Location);
+        const auto b = m.tagItems (some, "n19b", true, app::AppModel::Scope::Location);
+        std::printf ("edit identity (location scope): favourite %d ok / %d skipped, tag %d ok / %d skipped\n", a.ok, (int) a.skipped.size(), b.ok, (int) b.skipped.size());
+        if (a.ok == 0 || b.ok == 0) return fail ("location edits");
+    }
+    {   // describe + similarity, including an external one-shot reference and a reference that is a source file
+        const auto d = m.describe (1000);
+        std::printf ("describe: %d described, %d failed%s\n", d.described, d.failed, d.error.empty() ? "" : (" (" + d.error + ")").c_str());
+        app::AppModel::SimilarQuery q; std::string e1, e2, e3;
+        const auto h1 = rows.empty() ? std::vector<app::AppModel::SimilarHit>() : m.similarTo (rows[0], q, &e1);
+        const auto h2 = m.similarToFile (s8 (base / "External" / "reference.wav"), q, &e2, nullptr, 30000);
+        const auto h3 = rows.empty() ? std::vector<app::AppModel::SimilarHit>() : m.similarToFile (kit::absPathIn (m.registry(), rows[0].rootId, rows[0].rel), q, &e3, nullptr, 30000);
+        std::printf ("similarity: %d / external %d%s / source-file reference %d%s\n", (int) h1.size(), (int) h2.size(), e2.empty() ? "" : (" " + e2).c_str(), (int) h3.size(), e3.empty() ? "" : (" " + e3).c_str());
+        if (d.described == 0 || h2.empty() || h3.empty()) return fail ("describe / similarity");
+    }
+    {   // preview / kit decode: the kit's samples decoded by workers into the preview (no device)
+        kit::KitPreview pv (m.auditionCache());
+        std::string e;
+        if (! pv.prepare (48000.0, 512, e)) return fail ("preview prepare: " + e);
+        pv.beginLoad();
+        auto L = pv.load (m.pool(), m.registry(), kit);
+        const int loaded = L.loaded, notLoaded = L.notLoaded;
+        const bool pub = pv.publish (kit, std::move (L), e);
+        std::printf ("preview decode: %d loaded, %d not loaded, published %s\n", loaded, notLoaded, pub ? "yes" : ("no: " + e).c_str());
+        pv.unload();
+        if (loaded == 0 || ! pub) return fail ("preview decode");
+    }
+    {   // organise: labels, grouping, a smart collection, archive + its rule query
+        std::vector<app::AppModel::DiscoverRow> some (rows.begin(), rows.begin() + std::min<size_t> (rows.size(), 4));
+        (void) m.setItemField (some, app::AppModel::ItemField::Favourite, 1);   // audio scope too: the rule below matches these
+        const int relabelled = m.relabel (5000);
+        const auto groups = m.groupItems (rows);
+        const auto lab = m.setLabel (some, "fx", "Impact", "");
+        std::string e;
+        const std::string rule = R"({"f":"favourite","op":"is","v":true})";
+        const bool smart = m.saveSmartCollection ("n19b favourites", rule, e);
+        app::AppModel::DiscoverFilter rf; rf.rule = rule;
+        const auto ruleCount = m.discoverCount (rf, &e);
+        const auto arch = m.setItemField (std::vector<app::AppModel::DiscoverRow> (some.begin(), some.begin() + std::min<size_t> (some.size(), 2)), app::AppModel::ItemField::Archived, 1);
+        std::printf ("organise: relabelled %d, %d group items, label %d ok, smart collection %s, rule count %lld, archived %d ok%s\n", relabelled, (int) groups.size(),
+                     lab.ok, smart ? "saved" : "NOT saved", (long long) ruleCount, arch.ok, e.empty() ? "" : (" (" + e + ")").c_str());
+        if (groups.empty() || ! smart || ruleCount <= 0 || lab.ok == 0 || arch.ok == 0) return fail ("organise");
+    }
+    {   // source removal and restore (the index rows of the source go, the source is untouched; restore re-reads it)
+        const auto rm = m.removeSource (src);
+        const auto rs = m.restoreSource (src);
+        std::printf ("source removal: %s, restore: %s\n", rm.ok ? "ok" : rm.error.c_str(), rs.ok ? "ok" : rs.error.c_str());
+        if (! rm.ok || ! rs.ok) return fail ("remove / restore");
+    }
     if (! indexOnce ("re-index")) return fail ("re-index");
     if (! m.close (60000)) return fail ("close");
     // the read-only diagnostic of the closed data folder
@@ -422,6 +547,7 @@ int run (const std::string& baseText, const std::string& exe)
         if (! tf) return fail ("tail sentinel");
         std::fputs ("end", tf); std::fclose (tf);
     }
+    if (! sentinel ("end")) return fail ("end sentinel");
     std::printf ("n19b run ok\n");
     return d.healthy ? 0 : fail ("diagnose");
 }

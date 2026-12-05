@@ -241,7 +241,12 @@ bool AppModel::openImpl (const std::string& dataDir, const std::string& exePath,
     pool_ = std::make_unique<worker::WorkerPool> (exe_, writer_.get(), "data");
     if (auto r = discover_.open (reg_, "data", "index.sqlite"); ! r.ok) { error = "index (read connection): " + r.message; return false; }
     discover_.exec ("PRAGMA query_only = 1");
-    discover_.exec ("PRAGMA cache_size = -65536");               // L-P2: 64 MB page cache for Discover reads (UI budget 800 MB)
+    discover_.exec ("PRAGMA cache_size = -49152");               // L-P2: 48 MB page cache for Discover reads (UI budget 800 MB)
+    // SLD-G2a: the asynchronous exact count reads on its own connection; its 16 MB cache comes out of the Discover 64 MB
+    // (48 + 16): no new budget
+    if (auto r = counter_.open (reg_, "data", "index.sqlite"); ! r.ok) { error = "index (count connection): " + r.message; return false; }
+    counter_.exec ("PRAGMA query_only = 1");
+    counter_.exec ("PRAGMA cache_size = -16384");
     cache_ = std::make_unique<audition::Cache>();
     auditioner_ = std::make_unique<audition::Auditioner> (*pool_, *cache_);
     // N20 R1-13: events left by a session that ended between a scan and their application are applied now
@@ -453,11 +458,31 @@ fs::Status AppModel::deleteRootQuarantine (const std::string& rootId)
 
 fs::Status AppModel::deleteRootRows (const std::string& rootId, bool& interrupted)
 {
-    interrupted = false;
+    // SLD-G2a-001: the index's automatic checkpoint is off while the batches run (no checkpoint inside a batch, so a stop
+    // request is seen within one batch); instead the WAL is checkpointed BETWEEN batches whenever WAL+SHM reach the
+    // bound (kRemovalWalBound, within L-P7's 25 % of the index), after a cancel check. If a checkpoint cannot bring it
+    // back under the bound (a reader holds the WAL), the removal stops truthfully and is finished by the next indexing.
+    interrupted = false; walStop_ = false;
+    struct Restore { store::Db& d; ~Restore() { (void) d.exec ("PRAGMA wal_autocheckpoint = 1000"); } } restore { idx_.db() };
+    (void) idx_.db().exec ("PRAGMA wal_autocheckpoint = 0");
+    const auto idxBytes = [&] { std::error_code ec; const auto n = std::filesystem::file_size (std::filesystem::u8path (idx_.db().path()), ec); return ec ? (std::uint64_t) 0 : (std::uint64_t) n; }();
+    const std::uint64_t bound = std::max<std::uint64_t> (1u << 20, std::min<std::uint64_t> (kRemovalWalBound, idxBytes / 4));
+    std::uint64_t lastGrowth = 0;
     for (int guard = 0; guard < 100000; ++guard)
     {
         if (closed_.load() || cancelRequested_.load()) { interrupted = true; return {}; }
+        const auto before = idx_.db().walShmBytes();
         if (auto d = idx_.db().run ("DELETE FROM files WHERE id IN (SELECT id FROM files WHERE root_id = ? LIMIT 2000)", { rootId }); ! d.ok) return fs::Status::fail ("index", d.message);
+        const auto wal = idx_.db().walShmBytes();
+        removalWalPeak_ = std::max (removalWalPeak_.load(), wal);
+        lastGrowth = std::max (lastGrowth, wal > before ? wal - before : 0);
+        if (wal + lastGrowth >= bound)                              // the NEXT batch would cross the bound: checkpoint first
+        {
+            if (closed_.load() || cancelRequested_.load()) { interrupted = true; return {}; }
+            (void) idx_.db().exec ("PRAGMA wal_checkpoint(TRUNCATE)");    // bounded: at most `bound` bytes to copy
+            if (idx_.db().walShmBytes() >= bound) { interrupted = true; walStop_ = true; return {}; }
+        }
+        if (testRemovalPhase) testRemovalPhase ("batch");
         if (! idx_.db().scalarInt ("SELECT 1 FROM files WHERE root_id = ? LIMIT 1", { rootId })) break;
     }
     return {};
@@ -529,17 +554,16 @@ fs::Status AppModel::removeSourceImpl (const std::string& rootId)
     phase ("quarantine");
     dropRootFromDuplicates (rootId);                              // bounded by the existing duplicate groups (not a full rebuild)
     phase ("duplicates");
-    // B5_04 on Windows: no WAL checkpoint inside a batch's commit (it cannot be interrupted by close); the index's usual
-    // automatic checkpoint is restored when the batches end, so the next commit checkpoints as before
-    (void) idx_.db().exec ("PRAGMA wal_autocheckpoint = 0");
     bool interrupted = false;
-    const auto rowsSt = deleteRootRows (rootId, interrupted);
-    (void) idx_.db().exec ("PRAGMA wal_autocheckpoint = 1000");
+    const auto rowsSt = deleteRootRows (rootId, interrupted);   // bounded WAL, checkpoints between batches (SLD-G2a-001)
     phase (interrupted ? "rows_interrupted" : "rows");
     if (! rowsSt.ok) return rowsSt;
     if (interrupted)
     {
-        fs::Status st; st.detail = "interrupted: the source is removed; the rest of its index rows are cleared at the next indexing"; return st;
+        fs::Status st;
+        st.detail = walStop_ ? "paused: the index journal could not be checkpointed (it is in use); the source is removed and the rest of its index rows are cleared at the next indexing"
+                             : "interrupted: the source is removed; the rest of its index rows are cleared at the next indexing";
+        return st;
     }
     rebuildDuplicatesSafe();
     { std::lock_guard<std::mutex> g (simMu_); simDirty_ = true; }
@@ -671,19 +695,34 @@ bool AppModel::joinScan (int deadlineMs)
     return true;
 }
 
+void AppModel::requestStop()
+{   // SLD-G2a-001: the first step of a quit - every background activity is told to stop now, in parallel with the UI's
+    // own teardown; nothing is closed yet
+    cancelScan();                                               // scan, describe/facts passes, source removal (slot owner)
+    if (applier_) applier_->cancel();
+}
+
 bool AppModel::close (int deadlineMs)
 {
+    // SLD-G2a-001: an end-to-end deadline. Every wait is bounded by it; the index (a cache) closes without a checkpoint,
+    // so no large WAL is paid at close. What cannot be bounded is reported: lastClose() names the phase and the time.
     const auto t0 = std::chrono::steady_clock::now();
-    auto left = [&] { if (deadlineMs < 0) return -1; const auto used = (int) std::chrono::duration_cast<std::chrono::milliseconds> (std::chrono::steady_clock::now() - t0).count(); return std::max (0, deadlineMs - used); };
+    auto elapsed = [&] { return (int) std::chrono::duration_cast<std::chrono::milliseconds> (std::chrono::steady_clock::now() - t0).count(); };
+    auto left = [&] { if (deadlineMs < 0) return -1; return std::max (0, deadlineMs - elapsed()); };
+    auto outcome = [&] (bool complete, const char* phase)
+    {
+        std::lock_guard<std::mutex> g (closeMu_);
+        lastClose_.complete = complete; lastClose_.phase = phase; lastClose_.elapsedMs = elapsed(); lastClose_.deadlineMs = deadlineMs;
+        return complete;
+    };
     closed_.store (true);
-    cancelScan();                                               // signalled at once (L-P12)
-    if (applier_) applier_->cancel();
-    if (! joinScan (left())) return false;                      // the scan stops after its current chunk
+    requestStop();                                              // signalled at once (L-P12)
+    if (! joinScan (left())) return outcome (false, "indexing / source removal still stopping");
     if (applier_)
     {   // the runner stops between batches; a batch stalled in storage keeps it - bounded by the deadline
         while (applier_->status().running)
         {
-            if (deadlineMs >= 0 && left() == 0) return false;
+            if (deadlineMs >= 0 && left() == 0) return outcome (false, "background apply still stopping (storage)");
             std::this_thread::sleep_for (std::chrono::milliseconds (5));
         }
         applier_->stop();                                       // joins the thread (it closes its own index connection)
@@ -693,13 +732,19 @@ bool AppModel::close (int deadlineMs)
     auditioner_.reset();
     cache_.reset();
     pool_.reset();                                              // no caller is left, so no call can end as a crash
+    discover_.setNoCheckpointOnClose();                         // SLD-G2a-001: the index is a cache - never checkpointed at close
+    counter_.setNoCheckpointOnClose();
+    idx_.db().setNoCheckpointOnClose();
     discover_.close();
+    counter_.close();                                           // a count in flight saw closed_ and stopped (progress handler)
     idx_.db().close();
-    ud_.db().close();                                           // waits for any unlocked section (Db gate)
+    ud_.db().close();                                           // user data: full durability rules (Db gate, intent) unchanged
     storeLock_.reset();
     writer_.reset();
-    return true;
+    return outcome (deadlineMs < 0 || elapsed() <= deadlineMs, deadlineMs >= 0 && elapsed() > deadlineMs ? "closed, past the deadline (storage)" : "closed");
 }
+
+AppModel::CloseOutcome AppModel::lastClose() const { std::lock_guard<std::mutex> g (closeMu_); return lastClose_; }
 
 bool AppModel::startScan (const std::vector<std::string>& rootIds, std::function<void (const scan::Progress&)> onProgress,
                           std::function<void (const std::string&)> onDone)
@@ -902,6 +947,62 @@ std::string AppModel::discoverWhere (const DiscoverFilter& f, std::vector<store:
     const auto more = organiseWhere (f, args, e);
     if (! e.empty()) { if (error) *error = e; return "0"; }       // an invalid rule matches nothing and says why
     return w + more;
+}
+
+namespace
+{
+// the cache key of a count: the WHERE text and every bound value (two independent hashes)
+std::pair<std::size_t, std::size_t> countKey (const std::string& w, const std::vector<store::Value>& args)
+{
+    std::string key = w;
+    for (auto& a : args)
+    {
+        key += '\x1f';
+        if (std::holds_alternative<std::int64_t> (a)) key += "i" + std::to_string (std::get<std::int64_t> (a));
+        else if (std::holds_alternative<double> (a)) key += "d" + std::to_string (std::get<double> (a));
+        else if (std::holds_alternative<std::string> (a)) key += "s" + std::get<std::string> (a);
+        else key += "n";
+    }
+    return { std::hash<std::string>{} (key), std::hash<std::string>{} (std::to_string (key.size()) + "#" + key) };
+}
+} // namespace
+
+std::function<void()> AppModel::testDuringCount;
+
+AppModel::ExactCount AppModel::countExact (const DiscoverFilter& f, const std::atomic<bool>* cancel)
+{
+    ExactCount out;
+    auto stopped = [&] { return closed_.load() || (cancel && cancel->load()); };
+    if (stopped()) { out.state = ExactCount::Cancelled; return out; }
+    // the revision BEFORE the key sets and the count: index commits by any other connection (data_version of THIS
+    // connection) and every user-data change (its single connection: data_version + total_changes)
+    auto revision = [&]
+    {
+        const auto iv = counter_.scalarInt ("PRAGMA data_version"), u1 = ud_.db().scalarInt ("PRAGMA data_version"), u2 = ud_.db().scalarInt ("SELECT total_changes()");
+        return (iv && u1 && u2) ? std::array<std::int64_t, 3> { *iv, *u1, *u2 } : std::array<std::int64_t, 3> { -1, -1, -1 };
+    };
+    const auto before = revision();
+    if (before[0] < 0) { out.error = closed_.load() ? "closed" : "revision unavailable"; out.state = closed_.load() ? ExactCount::Cancelled : ExactCount::Failed; return out; }
+    std::vector<store::Value> args; std::string we;
+    const auto w = discoverWhere (f, args, &we);
+    if (! we.empty()) { out.error = we; return out; }
+    const auto [h, h2] = countKey (w, args);
+    {
+        std::lock_guard<std::mutex> g (exactMu_);
+        if (before != exactVer_) { exactCache_.clear(); exactVer_ = before; }
+        else if (auto it = exactCache_.find (h); it != exactCache_.end() && it->second.first == h2) { out.state = ExactCount::Exact; out.n = it->second.second; out.cached = true; return out; }
+    }
+    std::vector<store::Row> rows;
+    const auto r = counter_.queryInterruptible ("SELECT count(*) FROM files f WHERE " + w, args, rows, stopped);
+    if (stopped()) { out.state = ExactCount::Cancelled; return out; }
+    if (! r.ok || rows.empty() || ! std::holds_alternative<std::int64_t> (rows[0][0])) { out.error = r.ok ? "no result" : r.message; return out; }
+    out.n = std::get<std::int64_t> (rows[0][0]);
+    if (testDuringCount) testDuringCount();
+    if (revision() != before) { out.state = ExactCount::Stale; return out; }   // the data changed while counting: not exact
+    out.state = ExactCount::Exact;
+    std::lock_guard<std::mutex> g (exactMu_);
+    if (before == exactVer_) { if (exactCache_.size() >= 64) exactCache_.clear(); exactCache_[h] = { h2, out.n }; }
+    return out;
 }
 
 std::int64_t AppModel::discoverCount (const DiscoverFilter& f, std::string* error)

@@ -253,6 +253,17 @@ struct Staging
     }
 };
 
+// SLD-G2a-001: a long copy observes the cancel per chunk (the writer discards the partial file on -1)
+fs::Producer cancellable (fs::Producer p, const std::atomic<bool>* cancel, std::shared_ptr<std::string> err)
+{
+    if (! cancel) return p;
+    return [p = std::move (p), cancel, err] (std::uint8_t* buf, size_t cap) -> long long
+    {
+        if (cancel->load()) { if (err) *err = "cancelled"; return -1; }
+        return p (buf, cap);
+    };
+}
+
 fs::Producer beneathProducer (const fs::RootRegistry& reg, const std::string& path, std::shared_ptr<std::string> err)
 {
     mj::Value ref = mj::Value::object(); std::string e;
@@ -350,7 +361,7 @@ void Exporter::collectedImpl (const sd::Kit& kit, const std::string& exportRootI
                     if (lowerNames.insert (low).second) break;
                 }
                 auto err = std::make_shared<std::string>();
-                const auto wr = w_.createNewStream (exportRootId, stageRel + "/" + rel, beneathProducer (reg_, u (s.absPath), err), hash);
+                const auto wr = w_.createNewStream (exportRootId, stageRel + "/" + rel, cancellable (beneathProducer (reg_, u (s.absPath), err), wait.cancel, err), hash);
                 if (! wr.status.ok) { res.issues.push_back ({ where (p, l), wr.status.error, *err + wr.status.detail }); return; }
                 byHash[hash] = rel; ++res.copied;
             }
@@ -614,7 +625,7 @@ void Exporter::monolithImpl (const sd::Kit& kit, const std::string& exportRootId
     if (! planArchive (kit, reg_, *plan, res.issues)) return;
     const std::string stagedRel = st.rel + "/kit.dudukitz";
     auto perr = std::make_shared<std::string>();
-    const auto wr = w_.createNewStream (exportRootId, stagedRel, archiveProducer (plan, reg_, perr));
+    const auto wr = w_.createNewStream (exportRootId, stagedRel, cancellable (archiveProducer (plan, reg_, perr), wait.cancel, perr));
     if (! wr.status.ok) { res.issues.push_back ({ "monolith", wr.status.error, *perr + " " + wr.status.detail }); return; }
     if (! lock->stillValid()) { res.issues.push_back ({ "staging", "containment_changed", st.rel }); return; }
     if (testHook) testHook ("staged", st.d.absPath);

@@ -80,11 +80,19 @@ public:
     // Re-checks the database files and their directory (no links, single link, same location). Fail closed on error.
     DbResult verifyFiles() const;
     void close();
+    // SLD-G2a-001: for a DERIVED cache only (the index): the closing connection does not checkpoint, so close() never
+    // waits for a large WAL; SQLite recovers the committed WAL at the next open. Never used for user data.
+    void setNoCheckpointOnClose();
+    // bytes of the -wal and -shm files of this database now (0 when absent)
+    std::uint64_t walShmBytes() const;
     bool isOpen() const { return db_ != nullptr; }
 
     DbResult exec (const std::string& sql);                                            // no parameters, any number of statements
     DbResult run (const std::string& sql, const Row& params);                         // one statement with parameters
     DbResult query (const std::string& sql, const Row& params, std::vector<Row>& out, std::vector<std::string>* columns = nullptr);
+    // SLD-G2a async count: query() that `stop` can interrupt (polled by SQLite's progress handler every ~1000 VM steps);
+    // an interrupted statement returns SQLITE_INTERRUPT and nothing else. For READ connections used by one thread.
+    DbResult queryInterruptible (const std::string& sql, const Row& params, std::vector<Row>& out, const std::function<bool()>& stop);
     std::int64_t lastInsertId() const;
     std::int64_t totalChanges() const;          // L0c C9: rows changed through this connection since it opened
     std::optional<std::int64_t> scalarInt (const std::string& sql, const Row& params = {});

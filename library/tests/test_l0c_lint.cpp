@@ -22,7 +22,7 @@ TEST (L0cLint, SourceFilesAreOpenedOnlyThroughTheReviewedPrimitives)
     // every file under app/ and src/ is scanned; every site below was reviewed.
     // "name only" entries are member functions / declarations / text that share a C function's name (no file call).
     const std::map<std::string, std::pair<int, const char*>> allowed {
-        { "app/AppModel.cpp",       { 25, "the DATA root only (existence/emptiness checks at open; backups/ listing, dates and reading); path helpers; the fsys alias; 'link (' in a message (name only); <fstream> include" } },
+        { "app/AppModel.cpp",       { 27, "the DATA root only (existence/emptiness checks at open; backups/ listing, dates and reading; the index file's size for the removal WAL bound, SLD-G2a-001); path helpers; the fsys alias; 'link (' in a message (name only); <fstream> include" } },
         { "app/AppModel.h",         {  1, "AppModel::open declaration (name only)" } },
         { "app/Diagnose.cpp",       { 31, "the DATA root and an owner-chosen restore TARGET (never a source); data-file headers; path helpers; the fsys alias; 'link (' in messages (name only)" } },
         { "app/Main.cpp",           {  9, "console handles (freopen_s of stdout/stderr for --diagnose/--selftest on Windows); TextEditor::setReadOnly and KitView::open (UI, name only)" } },
@@ -31,7 +31,7 @@ TEST (L0cLint, SourceFilesAreOpenedOnlyThroughTheReviewedPrimitives)
         { "src/kit/Draft.h",        {  1, "Draft::remove declaration (name only)" } },
         { "src/kit/Export.cpp",     {  7, "own scratch/exported files (hashOwnFile/fileProducer), STAGED export files; path joining; sources via beneathProducer; the fsys alias" } },
         { "src/scan/Follow.cpp",    {  4, "Follow's remove(db, loc) - a user-data row helper (SQL), not a file call" } },
-        { "src/store/Db.cpp",       { 41, "the library's own SQLite files and WAL/intent sidecars in the DATA root (link/reparse checks; WriteFile on the intent sidecar handle); path helpers" } },
+        { "src/store/Db.cpp",       { 43, "the library's own SQLite files and WAL/intent sidecars in the DATA root (link/reparse checks; WriteFile on the intent sidecar handle; WAL+SHM sizes, SLD-G2a-001); path helpers" } },
         { "src/store/Db.h",         {  1, "Db::open declaration (DATA root only)" } },
         { "src/store/Stores.cpp",   {  2, "UserData/Index open (SQLite files in the DATA root)" } },
         { "src/store/Stores.h",     {  2, "UserData/Index open declarations (DATA root only)" } },
