@@ -41,7 +41,10 @@ function NewPkg([string]$name) { $d = Join-Path $Work "$name\pkg"; New-Item -Ite
 function RunOwner([string]$pkg, [string[]]$a, [string]$name) {
     $log = Join-Path $Out "$name.txt"
     $args2 = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $pkg 'P1a-Check.ps1')) + $a
-    $p = Start-Process -FilePath powershell.exe -ArgumentList ($args2 | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -PassThru -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+    # as on the owner's PC: Windows PowerShell's own module path (a pwsh 7 parent would otherwise pass its own down)
+    $keep = $env:PSModulePath; $env:PSModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'Machine')
+    try { $p = Start-Process -FilePath powershell.exe -ArgumentList ($args2 | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -PassThru -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError "$log.err" }
+    finally { $env:PSModulePath = $keep }
     $null = $p.Handle; $p.WaitForExit()
     $t = [string](Get-Content $log -Raw) + [string](Get-Content "$log.err" -Raw -ErrorAction SilentlyContinue)
     Write-Host "----- owner script output ($name, exit $($p.ExitCode)) -----"; ($t -split "`r?`n" | Where-Object { $_ -match '^\[|RESULT|STOP|error|Error|kept|removed|Nothing|Rollback|refus' } | Select-Object -First 40) | ForEach-Object { Write-Host "  | $_" }

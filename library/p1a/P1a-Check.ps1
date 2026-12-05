@@ -155,6 +155,10 @@ function HashText([string]$t) {
     $sha = [Security.Cryptography.SHA256]::Create()
     return ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($script:Salt + $t.ToLowerInvariant()))) -replace '-', '').Substring(0, 16).ToLowerInvariant()
 }
+function Sha256File([string]$path) {
+    $sha = [Security.Cryptography.SHA256]::Create(); $fs = [IO.File]::Open($path, 'Open', 'Read', 'Read')
+    try { return ([BitConverter]::ToString($sha.ComputeHash($fs)) -replace '-', '') } finally { $fs.Dispose() }
+}
 function Q([string]$s) { return '"' + $s + '"' }
 function MiBs([int64]$b) { return [math]::Round($b / $MiB, 1) }
 
@@ -164,13 +168,13 @@ function RunMonitored([string]$file, [string[]]$argList, [string]$stdout, [strin
     if ($stdout) { $sp.RedirectStandardOutput = $stdout; $sp.NoNewWindow = $true }
     $p = Start-Process @sp
     $null = $p.Handle
-    $r = [pscustomobject]@{ Label = $label; Exit = $null; Seconds = 0; UiPeak = [int64]0; WorkerPeak = [int64]0; WorkersMax = 0; WorkersSeen = 0; Samples = 0; TimedOut = $false; CloseSent = $false }
+    $r = [pscustomobject]@{ WmiErrors = 0; Label = $label; Exit = $null; Seconds = 0; UiPeak = [int64]0; WorkerPeak = [int64]0; WorkersMax = 0; WorkersSeen = 0; Samples = 0; TimedOut = $false; CloseSent = $false }
     $seen = @{}; $t0 = Get-Date; $closeAt = $null; if ($autoClose -gt 0) { $closeAt = $t0.AddSeconds($autoClose) }
     $first = $true
     while (-not $p.WaitForExit(1000)) {
         $r.Samples++
         try { $p.Refresh(); if ($p.PeakWorkingSet64 -gt $r.UiPeak) { $r.UiPeak = $p.PeakWorkingSet64 } } catch {}
-        $kids = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($p.Id)" -ErrorAction SilentlyContinue | Where-Object { $_.Name -ieq 'SampleLibraryDudu.exe' })
+        $kids = @(); try { $kids = @(([wmisearcher]"SELECT ProcessId, Name, PeakWorkingSetSize FROM Win32_Process WHERE ParentProcessId = $($p.Id)").Get() | Where-Object { $_.Name -ieq 'SampleLibraryDudu.exe' }) } catch { $r.WmiErrors++ }
         if ($kids.Count -gt $r.WorkersMax) { $r.WorkersMax = $kids.Count }
         foreach ($k in $kids) { $seen[[string]$k.ProcessId] = 1; $pk = [int64]$k.PeakWorkingSetSize * 1024; if ($pk -gt $r.WorkerPeak) { $r.WorkerPeak = $pk } }
         if ($first -and $onFirstSample) { & $onFirstSample }
@@ -190,6 +194,7 @@ function RunMonitored([string]$file, [string[]]$argList, [string]$stdout, [strin
 function ResourceCheck($r) {
     $d = "app peak $(MiBs $r.UiPeak) MiB (budget $(MiBs $Budget.ui)); workers: max $($r.WorkersMax) at once (budget $($Budget.workers)), $($r.WorkersSeen) seen, peak $(MiBs $r.WorkerPeak) MiB (budget $(MiBs $Budget.worker)); $($r.Samples) samples at 1 s"
     if ($r.Samples -eq 0) { Check "resources: $($r.Label)" 'SKIPPED' "ended within 1 s, nothing sampled; $d" $false; return }
+    if ($r.WmiErrors -gt 0) { Check "resources: $($r.Label)" 'FAIL' "worker processes could not be listed in $($r.WmiErrors) of $($r.Samples) samples; $d"; return }
     $bad = @()
     if ($r.UiPeak -gt $Budget.ui) { $bad += 'app memory' }
     if ($r.WorkerPeak -gt $Budget.worker) { $bad += 'worker memory' }
@@ -288,12 +293,12 @@ try {
     else {
         $pl = @(Get-Content -LiteralPath $prov)
         $want = ([string](($pl | Where-Object { $_ -match '^exe_sha256:' }) -replace '^exe_sha256:\s*', '')).Trim().ToUpperInvariant()
-        $got = (Get-FileHash -LiteralPath $Exe -Algorithm SHA256).Hash
+        $got = Sha256File $Exe
         if ($want -and $want -eq $got) { Check 'executable verified' 'PASS' "SHA-256 $got = PROVENANCE.txt" } else { Check 'executable verified' 'FAIL' "SHA-256 $got differs from PROVENANCE.txt ($want): not the approved file, do not run it" }
         Copy-Item -LiteralPath $prov (Join-Path $Ev 'PROVENANCE.txt')
         if (Test-Path -LiteralPath $Bench) {
             $bw = ([string](($pl | Where-Object { $_ -match '^sld_bench_sha256:' }) -replace '^sld_bench_sha256:\s*', '')).Trim().ToUpperInvariant()
-            $bg = (Get-FileHash -LiteralPath $Bench -Algorithm SHA256).Hash
+            $bg = Sha256File $Bench
             if ($bw -and $bw -eq $bg) { Check 'benchmark tool verified' 'PASS' "SHA-256 $bg = PROVENANCE.txt" $false } else { Check 'benchmark tool verified' 'FAIL' "sld_bench.exe SHA-256 $bg differs from PROVENANCE.txt ($bw)" }
         }
     }
@@ -363,10 +368,11 @@ try {
 
     # ---------------------------------------------------------------------------------------------- 5. the PC
     if (-not (Stopped)) {
-        $os = Get-CimInstance Win32_OperatingSystem; $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+        $os = @(([wmisearcher]'SELECT Caption, Version, BuildNumber, TotalVisibleMemorySize FROM Win32_OperatingSystem').Get())[0]
+        $cpu = @(([wmisearcher]'SELECT Name, NumberOfCores, NumberOfLogicalProcessors FROM Win32_Processor').Get())[0]
         $envLines = @("windows: $($os.Caption) $($os.Version) build $($os.BuildNumber)", "cpu: $($cpu.Name) cores $($cpu.NumberOfCores) threads $($cpu.NumberOfLogicalProcessors)",
                       "ram_gib: $([math]::Round($os.TotalVisibleMemorySize / 1MB, 1))", "powershell: $($PSVersionTable.PSVersion) $($ExecutionContext.SessionState.LanguageMode)")
-        try { foreach ($v in Get-Volume -ErrorAction Stop | Where-Object { $_.DriveLetter }) { $envLines += "volume $($v.DriveLetter): $($v.FileSystemType) $($v.DriveType) size_gib $([math]::Round($v.Size / 1GB, 1)) free_gib $([math]::Round($v.SizeRemaining / 1GB, 1))" } } catch { $envLines += 'volumes: unavailable' }
+        foreach ($v in [IO.DriveInfo]::GetDrives()) { try { if ($v.IsReady) { $envLines += "volume $($v.Name.Substring(0, 1)): $($v.DriveFormat) $($v.DriveType) size_gib $([math]::Round($v.TotalSize / 1GB, 1)) free_gib $([math]::Round($v.AvailableFreeSpace / 1GB, 1))" } } catch {} }
         try { $envLines += "display_scale_percent: $([math]::Round((Get-ItemProperty 'HKCU:\Control Panel\Desktop\WindowMetrics' -Name AppliedDPI -ErrorAction Stop).AppliedDPI / 96 * 100))" } catch { $envLines += 'display_scale_percent: unknown' }
         try { $envLines += "defender_realtime: $((Get-MpComputerStatus -ErrorAction Stop).RealTimeProtectionEnabled)" } catch { $envLines += 'defender_realtime: unknown' }
         $envLines += "folders: copy $($samplesId.Fs), original $($fromId.Fs), package $($pk.Fs)"
@@ -578,7 +584,9 @@ if ($leaks.Count) {
     exit 1
 }
 $zip = Join-Path $Trial "Evidence\P1a-evidence-$Stamp.zip"
-Compress-Archive -Path @(Get-ChildItem -LiteralPath $Ev -File | ForEach-Object { $_.FullName }) -DestinationPath $zip -Force
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
+[IO.Compression.ZipFile]::CreateFromDirectory($Ev, $zip, [IO.Compression.CompressionLevel]::Optimal, $false)
 Write-Host ""
 $col = 'Green'; if ($script:Verdict -like 'STOP*') { $col = 'Red' } elseif ($script:Verdict -like 'INCOMPLETE*') { $col = 'Yellow' }
 Write-Host "RESULT: $($script:Verdict)" -ForegroundColor $col
