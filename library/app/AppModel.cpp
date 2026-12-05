@@ -593,7 +593,13 @@ fs::Status AppModel::removeSourceImpl (const std::string& rootId)
     // nothing of it visible (Health, "Duplicates only")
     auto phase = [] (const char* p) { if (testRemovalPhase) testRemovalPhase (p); };
     phase ("marked");
-    if (auto st = deleteRootQuarantine (rootId); ! st.ok) return st;
+    auto cutShort = [&]
+    {   // a quit interrupted an index statement (the index is a cache; the root is already marked removed and hidden)
+        fs::Status st; st.detail = "interrupted: the source is removed; the rest of its index rows are cleared at the next indexing";
+        phase ("rows_interrupted");
+        return st;
+    };
+    if (auto st = deleteRootQuarantine (rootId); ! st.ok) return (quitting_.load() || closed_.load()) ? cutShort() : st;
     phase ("quarantine");
     dropRootFromDuplicates (rootId);                              // bounded by the existing duplicate groups (not a full rebuild)
     phase ("duplicates");

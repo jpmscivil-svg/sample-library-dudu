@@ -125,16 +125,23 @@ TEST (G2a001, CloseMeetsItsDeadlineDuringALargeRemoval)
         CHECK (row.size() == 1);
         CHECK (startRemovalAndWaitForBatches (B, batches));
         // owner edits in flight while the close runs: every one acknowledged (ok) must survive the reopen
-        std::vector<std::string> acknowledged; std::atomic<bool> editing { true };
+        std::vector<std::string> acknowledged; std::mutex ackMu; std::atomic<bool> editing { true };
         std::thread editor ([&]
         {
             for (int i = 0; editing.load() && i < 1000; ++i)
             {
                 const auto tag = "close-edit-" + std::to_string (i);
-                if (row.size() == 1 && B.m.tagItems (row, tag, true).ok == 1) acknowledged.push_back (tag);
+                if (row.size() == 1 && B.m.tagItems (row, tag, true).ok == 1) { std::lock_guard<std::mutex> g (ackMu); acknowledged.push_back (tag); }
             }
         });
-        std::this_thread::sleep_for (std::chrono::milliseconds (5));
+        std::atomic<int> acked { 0 };
+        {   // the close starts once at least one edit has been acknowledged (edits are really in flight)
+            for (int i = 0; i < 1000 && acked.load() == 0; ++i)
+            {
+                std::this_thread::sleep_for (std::chrono::milliseconds (5));
+                std::lock_guard<std::mutex> g (ackMu); acked = (int) acknowledged.size();
+            }
+        }
         const auto t0 = Clock::now();
         const bool ok = B.m.close (deadline);
         const auto ms = msSince (t0);
