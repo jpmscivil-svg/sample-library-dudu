@@ -28,6 +28,7 @@
 #include <functional>
 #include <deque>
 #include <map>
+#include <optional>
 #include <mutex>
 #include <thread>
 
@@ -163,19 +164,20 @@ public:
         show();
         juce::Timer::startTimer (100);
     }
-    // SLD-G2a-001: a quit's bounded step - the job is cancelled and waited for at most `ms`; only when it has ended is it
-    // joined and the draft saved. false = still running: nothing is destroyed, the caller ends the process truthfully.
-    bool quiesce (int ms)
+    // SLD-G2a-001: a quit's bounded step. The draft is saved FIRST (G2S-04: the job works on copies and its result can
+    // only arrive on this thread, so nothing can change the draft afterwards); then the job is cancelled and waited for
+    // at most `ms`. "" = done; otherwise what is still running (nothing destroyed; the caller ends the process).
+    std::string quiesce (int ms)
     {
         juce::HighResolutionTimer::stopTimer();
         juce::Timer::stopTimer();
         cancel.store (true);
+        saveAtClose();
         const auto until = juce::Time::getMillisecondCounterHiRes() + (double) std::max (0, ms);
         while (jobRunning.load() && juce::Time::getMillisecondCounterHiRes() < until) std::this_thread::sleep_for (std::chrono::milliseconds (5));
-        if (jobRunning.load()) return false;
+        if (jobRunning.load()) return "Kit Builder job still running (the draft was saved)";
         if (loader.joinable()) loader.join();
-        saveAtClose();
-        return true;
+        return {};
     }
     ~KitView() override
     {
@@ -596,18 +598,20 @@ public:
         startTimerHz (10);
     }
     ~MainView() override { stopTimer(); likeCancel.store (true); if (likeJob.joinable()) likeJob.join(); devices.removeMidiInputDeviceCallback ({}, &midiIn); devices.removeAudioCallback (&out); player.stop(); model.cancelScan(); }
-    // SLD-G2a-001: the UI's part of a quit, bounded by `ms`: audio stops, the "Like a file..." job and the Kit Builder job
-    // are cancelled and waited for, the draft is saved. false = a job is still running (nothing destroyed).
-    bool quiesce (int ms)
+    // SLD-G2a-001: the UI's part of a quit, bounded by `ms`: audio stops, the Kit draft is saved first (G2S-04 / G2N-11),
+    // then the background count, the "Like a file..." job and the Kit Builder job are cancelled and waited for.
+    // "" = done; otherwise what is still running (nothing destroyed).
+    std::string quiesce (int ms)
     {
         const auto t0 = juce::Time::getMillisecondCounterHiRes();
         auto left = [&] { return std::max (0, ms - (int) (juce::Time::getMillisecondCounterHiRes() - t0)); };
         stopTimer();
         devices.removeMidiInputDeviceCallback ({}, &midiIn); devices.removeAudioCallback (&out); player.stop();
-        if (! counter.quiesce (left())) return false;           // SLD-G2a: the background count stops (interrupted)
+        kitView.saveAtClose();
         likeCancel.store (true);
+        if (! counter.quiesce (left())) return "background count still running";
         while (likeRunning.load() && left() > 0) std::this_thread::sleep_for (std::chrono::milliseconds (5));
-        if (likeRunning.load()) return false;
+        if (likeRunning.load()) return "similarity job still running";
         if (likeJob.joinable()) likeJob.join();
         return kitView.quiesce (left());
     }
@@ -666,31 +670,65 @@ public:
         filter.showArchived = showArch.getToggleState();
         pages.clear(); simMode = false; ++simGen;                 // B4-07: a pending 'Like a file...' result no longer applies
         // SLD-G2a (N25): the first page now; the exact count in the background (never on this thread). A first page that
-        // is not full IS the exact count. Until the count arrives only the first page is offered and the label says so.
-        auto first = model.discoverPage (filter, 0, 200);
+        // is not full IS the exact count. While counting: a NEW view offers its first page and says "counting"; the SAME
+        // view again (after an edit, a scan, a move - G2N-01) keeps its previous number of rows, labelled as recounting,
+        // so the selection and the scroll position are kept.
+        const bool sameView = shownFilter && sameFilter (*shownFilter, filter) && shownTotal > 0;
+        std::string pageError;
+        auto first = model.discoverPage (filter, 0, 200, &pageError);
+        shownFilter = filter;
+        lastCountAt = juce::Time::getMillisecondCounter();
+        if (! pageError.empty())
+        {   // G2N-03: an error is never shown as "0 files"
+            counter.cancel(); countGen = 0; total = 0; shownTotal = 0; countState = CountState::Failed; shownFilter.reset();
+            count.setText ("query not run: " + juce::String (pageError), juce::dontSendNotification);
+            table.updateContent(); table.repaint();
+            return;
+        }
         const bool complete = first.size() < 200;
         total = (std::int64_t) first.size();
         pages.emplace (0, std::move (first));
-        if (complete) { counter.cancel(); countGen = 0; showCount (app::AppModel::ExactCount::Exact, total, {}); }
+        if (complete) { counter.cancel(); countGen = 0; shownTotal = total; showCount (app::AppModel::ExactCount::Exact, total, {}); }
         else
         {
-            countGen = counter.request (filter);
-            count.setText (juce::String (total) + "+ files (counting...)", juce::dontSendNotification);
+            countGen = counter.request (filter); countState = CountState::Counting;
+            if (sameView && shownTotal >= total) { total = shownTotal; count.setText ("about " + juce::String (total) + " files (recounting...)", juce::dontSendNotification); }
+            else count.setText (juce::String (total) + "+ files (counting...)", juce::dontSendNotification);
         }
         table.updateContent(); table.repaint();
+    }
+    static bool sameFilter (const app::AppModel::DiscoverFilter& a, const app::AppModel::DiscoverFilter& b)
+    {
+        return a.text == b.text && a.format == b.format && a.rootId == b.rootId && a.duplicatesOnly == b.duplicatesOnly && a.fact == b.fact
+            && a.rule == b.rule && a.showArchived == b.showArchived;
+    }
+    // G2N-05 / G2N-02: an exact number is re-checked in the background every 2 s (a cache hit while nothing changed);
+    // a failed count is retried the same way. Called from the view's timer.
+    void recheckCount()
+    {
+        if (simMode || countGen != 0 || ! shownFilter || countState == CountState::Counting) return;
+        const auto now = juce::Time::getMillisecondCounter();
+        if (now - lastCountAt < 2000) return;
+        lastCountAt = now;
+        countGen = counter.request (*shownFilter); recheck = true;
     }
     void showCount (app::AppModel::ExactCount::State st, std::int64_t n, const std::string& error)
     {
         using S = app::AppModel::ExactCount;
+        countState = st == S::Exact ? CountState::Exact : st == S::Stale ? CountState::Stale : CountState::Failed;
         if (st == S::Exact) count.setText (juce::String (n) + (n == 1 ? " file" : " files"), juce::dontSendNotification);
         else if (st == S::Stale) count.setText ("about " + juce::String (n) + " files (the library changed while counting)", juce::dontSendNotification);
-        else count.setText (juce::String (total) + "+ files (count unavailable: " + juce::String (error) + ")", juce::dontSendNotification);
+        else count.setText (juce::String (total) + "+ files (count unavailable: " + juce::String (error) + "; retrying)", juce::dontSendNotification);
     }
     void countArrived (const app::AsyncCounter::Result& r)
     {   // message thread; a result for an older view (or after the view changed to similar results) is dropped
         if (r.gen != countGen || simMode) return;
         countGen = 0;
-        if (r.count.state == app::AppModel::ExactCount::Exact || r.count.state == app::AppModel::ExactCount::Stale) total = std::max<std::int64_t> (r.count.n, 0);
+        const bool silent = recheck; recheck = false;
+        lastCountAt = juce::Time::getMillisecondCounter();
+        if (r.count.state == app::AppModel::ExactCount::Cancelled) { countState = CountState::Failed; return; }
+        if (silent && r.count.state == app::AppModel::ExactCount::Exact && r.count.n == total && countState == CountState::Exact) return;   // unchanged
+        if (r.count.state == app::AppModel::ExactCount::Exact || r.count.state == app::AppModel::ExactCount::Stale) { total = std::max<std::int64_t> (r.count.n, 0); shownTotal = total; }
         showCount (r.count.state, r.count.n, r.count.error);
         table.updateContent(); table.repaint();
     }
@@ -729,7 +767,7 @@ public:
         {
             flow (r, { { &addSource, 150 }, { &setAssets, 150 }, { &addExport, 150 }, { &backup, 140 }, { &scan, 120 }, { &cancel, 130 }, { &studioB, 110 }, { &reportB, 120 }, { &gainS, 140 } });
             rootsBox.setBounds (r.removeFromTop (64)); r.removeFromTop (4);
-            flow (r, { { &search, 320 }, { &formatBox, 110 }, { &factBox, 170 }, { &sameAudio, 130 }, { &count, 220 } });
+            flow (r, { { &search, 320 }, { &formatBox, 110 }, { &factBox, 170 }, { &sameAudio, 130 }, { &count, 340 } });
             flow (r, { { &ratingBox, 80 }, { &favB, 84 }, { &archB, 80 }, { &protB, 80 }, { &tagText, 100 }, { &tagB, 44 }, { &collText, 100 }, { &collB, 44 }, { &thisFile, 120 }, { &showArch, 126 } });
             flow (r, { { &simB, 110 }, { &likeB, 110 }, { &backB, 60 }, { &aspectBox, 110 }, { &sameFam, 120 }, { &kitB, 100 }, { &healthB, 80 }, { &removeB, 120 }, { &restoreB, 120 } });
         }
@@ -874,6 +912,7 @@ private:
     }
     void timerCallback() override
     {
+        recheckCount();                                          // SLD-G2a: background re-check of the shown count
         if (status.getText() != lastStatus) { lastStatus = status.getText(); messages.push_back (lastStatus.toStdString()); if (messages.size() > 200) messages.pop_front(); }
         if (model.scanning()) { std::lock_guard<std::mutex> g (progressBox->mu); status.setText ("indexing: " + progressBox->text, juce::dontSendNotification); return; }
         {   // N20 bounded saves: index changes in progress (or not applied), then the result of the run once
@@ -937,7 +976,7 @@ private:
             simWhy.push_back ("timbre " + juce::String (juce::roundToInt (100 * h.share[0])) + "%  envelope " + juce::String (juce::roundToInt (100 * h.share[1]))
                               + "%  pitch " + juce::String (juce::roundToInt (100 * h.share[2])) + "%  (d " + juce::String (h.distance, 2) + ")");
         }
-        simMode = true; counter.cancel(); countGen = 0;
+        simMode = true; counter.cancel(); countGen = 0; recheck = false;
         count.setText (juce::String ((int) simRows.size()) + " similar " + what, juce::dontSendNotification);
         table.updateContent(); table.deselectAllRows(); table.repaint();
         status.setText ("similar sounds: closest first; 'Why' shows each aspect's share of the difference. Backspace returns.", juce::dontSendNotification);
@@ -1066,6 +1105,11 @@ private:
     // SLD-G2a: the view's exact count, in the background. Declared LAST: destroyed (cancelled and joined) first, while
     // everything its callback could reach still exists; the callback only posts to the message thread.
     std::uint64_t countGen = 0;
+    enum class CountState { Counting, Exact, Stale, Failed } countState = CountState::Failed;
+    std::optional<app::AppModel::DiscoverFilter> shownFilter;      // the view whose count is shown
+    std::int64_t shownTotal = 0;
+    juce::uint32 lastCountAt = 0;
+    bool recheck = false;
     juce::Component::SafePointer<MainView> self { this };
     app::AsyncCounter counter { model, [s = self] (const app::AsyncCounter::Result& r)
     {
@@ -1085,7 +1129,7 @@ public:
         setVisible (true);
     }
     void closeButtonPressed() override { juce::JUCEApplication::getInstance()->systemRequestedQuit(); }
-    bool quiesce (int ms) { auto* v = dynamic_cast<MainView*> (getContentComponent()); return v == nullptr || v->quiesce (ms); }
+    std::string quiesce (int ms) { auto* v = dynamic_cast<MainView*> (getContentComponent()); return v == nullptr ? std::string() : v->quiesce (ms); }
 };
 
 // SLD-G2a-001: the whole quit under ONE deadline (the shell's 10 s hard limit). 1) every background activity is told to
@@ -1093,15 +1137,20 @@ public:
 // closes on a helper thread, waited for with what is left. Nothing active is ever destroyed: if a step does not end in
 // time the result says which, and the caller ends the process (equivalent to a kill: user data is covered by its
 // commit-intent rules, the index is a cache).
-struct QuitResult { bool complete = false; int ms = 0; std::string phase; };
-QuitResult quitSequence (app::AppModel& model, const std::function<bool (int)>& quiesceUi, const std::function<void()>& releaseUi, int hardMs)
+// G2S-07: the stop signal (L-P12) and the quiescence are reported apart: signalMs = every background activity told to
+// stop; quiescedMs = the UI's jobs ended and the draft saved; ms = the stores closed (the whole sequence)
+struct QuitResult { bool complete = false; int ms = 0, signalMs = -1, quiescedMs = -1; std::string phase; };
+QuitResult quitSequence (app::AppModel& model, const std::function<std::string (int)>& quiesceUi, const std::function<void()>& releaseUi, int hardMs)
 {
     const auto t0 = juce::Time::getMillisecondCounterHiRes();
     auto elapsed = [&] { return (int) (juce::Time::getMillisecondCounterHiRes() - t0); };
     auto left = [&] { return std::max (0, hardMs - elapsed()); };
     QuitResult q;
     model.requestStop();
-    if (quiesceUi && ! quiesceUi (left())) { q.ms = elapsed(); q.phase = "kit or similarity job still running"; return q; }
+    q.signalMs = elapsed();
+    if (quiesceUi)
+        if (auto still = quiesceUi (left()); ! still.empty()) { q.ms = elapsed(); q.phase = still; return q; }
+    q.quiescedMs = elapsed();
     if (releaseUi) releaseUi();
     auto done = std::make_shared<std::atomic<bool>> (false);
     std::thread closer ([&model, done, ms = left()] { (void) model.close (ms); done->store (true); });
@@ -1111,6 +1160,50 @@ QuitResult quitSequence (app::AppModel& model, const std::function<bool (int)>& 
     const auto o = model.lastClose();
     q.complete = o.complete; q.ms = elapsed(); q.phase = o.phase;
     return q;
+}
+
+// SLD-G2a-001 (G2S-07/08): the shell's quit sequence, measured in its own process and data folder (never the regular
+// selftest's): a 300 000-row source removal (rows with real keys) runs on the model's thread and a "Like a file..."
+// analysis on the UI's job thread when the quit starts. Printed: stop signal, quiescence and total times, whether the
+// removal was still running at the quit and was interrupted by it, the phase. Exit 3 if the quit did not complete.
+int selftestQuit (const juce::StringArray& args)
+{
+    juce::ScopedJuceInitialiser_GUI gui;
+    app::AppModel m; std::string err;
+    const auto exe = u8 (juce::File::getSpecialLocation (juce::File::currentExecutableFile).getFullPathName());
+    if (args.size() < 2 || ! m.open (args[0].toStdString(), exe, err)) { std::printf ("{\"quit\":null,\"error\":\"open\"}\n"); return 1; }
+    if (! m.addSource (args[1].toStdString()).ok) { std::printf ("{\"quit\":null,\"error\":\"source\"}\n"); return 1; }
+    std::string root; for (auto& r : m.roots()) if (r.kind == "source" && r.state == "ok") root = r.id;
+    (void) m.scanSource (root); m.applyIndexEvents();
+    std::string likePath;
+    if (const auto first = m.discoverPage ({}, 0, 1); ! first.empty()) likePath = kit::absPathIn (m.registry(), first[0].rootId, first[0].rel);
+    if (! m.index().db().run ("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 300000)"
+                              " INSERT INTO files (root_id, rel_path, generation, state, content_hash, pcm_id, size, format)"
+                              " SELECT ?, 'selftest-syn/' || x || '.wav', 1, 'present', lower (hex (randomblob (32))), lower (hex (randomblob (16))), 1000 + x, 'wav' FROM c", { root }).ok)
+    { std::printf ("{\"quit\":null,\"error\":\"rows\"}\n"); return 1; }
+    (void) m.index().db().exec ("PRAGMA wal_checkpoint(TRUNCATE)");
+    auto view = std::make_unique<MainView> (m, false);
+    std::atomic<long long> batches { 0 }; std::atomic<bool> interrupted { false }, finished { false };
+    app::AppModel::testRemovalPhase = [&] (const char* p)
+    {
+        if (std::strcmp (p, "batch") == 0) ++batches;
+        else if (std::strcmp (p, "rows_interrupted") == 0) interrupted = true;
+        else if (std::strcmp (p, "rows") == 0) finished = true;
+    };
+    const bool started = m.startRemoveSource (root, {});
+    for (int i = 0; started && i < 4000 && batches.load() < 3; ++i) std::this_thread::sleep_for (std::chrono::milliseconds (2));
+    const long long atQuit = batches.load();
+    if (! likePath.empty()) view->likeFileForSelftest (juce::File (juce::String::fromUTF8 (likePath.c_str())));
+    const auto q = quitSequence (m, [&] (int ms) { return view->quiesce (ms); }, [&] { view.reset(); }, 9500);
+    const bool stillRunningAtQuit = started && atQuit >= 3 && ! finished.load();
+    std::printf ("{\"quit\":{\"ms\":%d,\"signal_ms\":%d,\"quiesced_ms\":%d,\"complete\":%s,\"phase\":\"%s\",\"removal_batches_before_quit\":%lld,"
+                 "\"removal_running_at_quit\":%s,\"removal_interrupted_by_quit\":%s,\"removal_wal_peak_bytes\":%llu}}\n",
+                 q.ms, q.signalMs, q.quiescedMs, q.complete ? "true" : "false", q.phase.c_str(), atQuit, stillRunningAtQuit ? "true" : "false",
+                 interrupted.load() ? "true" : "false", (unsigned long long) m.removalWalPeak());
+    std::fflush (stdout);
+    if (! q.complete) std::_Exit (3);                           // something may still use the model: never destroy it
+    app::AppModel::testRemovalPhase = nullptr;
+    return 0;
 }
 
 std::string defaultDataDir()
@@ -1159,36 +1252,9 @@ int selftest (const juce::StringArray& args)
     v.setSize (640, 360); (void) shot ("selftest/main-view-640x360.png");
     std::string be; const auto bk = m.backup (be);
     const auto workerStatus = m.workerStatus(); const int rootCount = (int) m.roots().size();   // read before the quit closes the model
-    // SLD-G2a-001: the shell's quit sequence under its 10 s hard limit, while a large source removal (300 000 index rows)
-    // runs on the model's thread and a "Like a file..." analysis runs on the UI's job thread
-    QuitResult quit; long long removalBatches = 0;
-    {
-        std::string root; for (auto& r : m.roots()) if (r.kind == "source" && r.state == "ok") root = r.id;
-        if (! root.empty()
-            && m.index().db().run ("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 300000)"
-                                   " INSERT INTO files (root_id, rel_path, generation, state) SELECT ?, 'selftest-syn/' || x || '.wav', 1, 'present' FROM c", { root }).ok)
-        {
-            (void) m.index().db().exec ("PRAGMA wal_checkpoint(TRUNCATE)");
-            std::string likePath;                                       // chosen before the removal hides the root's rows
-            if (const auto first = m.discoverPage ({}, 0, 1); ! first.empty()) likePath = kit::absPathIn (m.registry(), first[0].rootId, first[0].rel);
-            std::atomic<long long> batches { 0 };
-            app::AppModel::testRemovalPhase = [&] (const char* p) { if (std::strcmp (p, "batch") == 0) ++batches; };
-            if (m.startRemoveSource (root, {}))
-                for (int i = 0; i < 2000 && batches.load() < 3; ++i) std::this_thread::sleep_for (std::chrono::milliseconds (2));
-            if (! likePath.empty()) v.likeFileForSelftest (juce::File (juce::String::fromUTF8 (likePath.c_str())));
-            quit = quitSequence (m, [&] (int ms) { return v.quiesce (ms); }, [&] { view.reset(); }, 10000);
-            app::AppModel::testRemovalPhase = nullptr;
-            removalBatches = batches.load();
-        }
-        else quit.phase = "not run (no source)";
-    }
-    std::printf ("{\"quit\":{\"ms\":%d,\"complete\":%s,\"phase\":\"%s\",\"removal_batches_before_quit\":%lld},",
-                 quit.ms, quit.complete ? "true" : "false", quit.phase.c_str(), removalBatches);
-    std::printf ("\"ok\":true,\"source\":\"%s\",\"assets_inside_data_refused\":%s,\"screenshot\":%s,\"backup\":\"%s\",\"worker\":\"%s\",\"roots\":%d,\"indexed\":%lld,\"discover\":%lld,\"audition\":\"%s\",\"keys\":\"%s\"}\n",
+    std::printf ("{\"ok\":true,\"source\":\"%s\",\"assets_inside_data_refused\":%s,\"screenshot\":%s,\"backup\":\"%s\",\"worker\":\"%s\",\"roots\":%d,\"indexed\":%lld,\"discover\":%lld,\"audition\":\"%s\",\"keys\":\"%s\"}\n",
                  srcResult.c_str(), assetsInData.ok ? "false" : "true", wr.status.ok ? "true" : "false", bk.c_str(), workerStatus.c_str(), rootCount,
                  (long long) indexed, (long long) listed, auditionResult.c_str(), keys.c_str());
-    std::fflush (stdout);
-    if (quit.phase == "stores still closing (storage)") std::_Exit (3);   // the closer thread still uses the model: never destroy it
     return 0;
 }
 } // namespace
@@ -1225,11 +1291,26 @@ public:
     {
         // SLD-G2a-001: one end-to-end 10 s limit (quitSequence). If it is not met, the reason is printed and the process
         // ends with code 3 - truthfully, never by destroying something still running
-        const auto q = quitSequence (model, [this] (int ms) { return ! window || window->quiesce (ms); }, [this] { window.reset(); }, 10000);
+        // G2S-05: a watchdog holds the 10 s hard limit for every step on this thread too (UI teardown, the draft save on
+        // slow storage); the sequence itself is bounded at 9.5 s and reports what it waited for
+        std::atomic<bool> quitDone { false };
+        std::thread watchdog ([&quitDone]
+        {
+            for (int i = 0; i < 1000 && ! quitDone.load(); ++i) std::this_thread::sleep_for (std::chrono::milliseconds (10));
+            if (quitDone.load()) return;
+            std::fprintf (stderr, "Sample Library Dudu: quit not complete within the 10 s hard limit (a step on the UI thread is "
+                                  "waiting for storage); the process ends now. Acknowledged edits are kept (commit-intent rules); "
+                                  "the index is rebuilt where needed.\n");
+            std::fflush (stderr);
+            std::_Exit (3);
+        });
+        const auto q = quitSequence (model, [this] (int ms) { return window ? window->quiesce (ms) : std::string(); }, [this] { window.reset(); }, 9500);
+        quitDone.store (true);
+        watchdog.join();
         if (! q.complete)
         {
             std::fprintf (stderr, "Sample Library Dudu: quit not complete within 10 s (%s, %d ms); the process ends now. "
-                                  "Your saved edits are kept; the index is rebuilt where needed.\n", q.phase.c_str(), q.ms);
+                                  "Acknowledged edits are kept (commit-intent rules); the index is rebuilt where needed.\n", q.phase.c_str(), q.ms);
             std::fflush (stderr);
             std::_Exit (3);
         }
@@ -1271,10 +1352,10 @@ static juce::JUCEApplicationBase* createApp() { return new SampleLibraryDuduApp(
     if (worker::isWorkerInvocation (argc, argv)) return worker::workerMain (argc, argv);   // no JUCE, no GUI in workers
     if (argc >= 2 && std::string (argv[1]) == "--version") { std::printf ("Sample Library Dudu 0.0.2\n"); return 0; }
     { std::vector<std::string> a (argv, argv + argc); if (const int rc = maintenance (a); rc >= 0) return rc; }
-    if (argc >= 3 && std::string (argv[1]) == "--selftest")
+    if (argc >= 3 && (std::string (argv[1]) == "--selftest" || std::string (argv[1]) == "--selftest-quit"))
     {
         juce::StringArray a; for (int i = 2; i < argc; ++i) a.add (juce::String::fromUTF8 (argv[i]));
-        return selftest (a);
+        return std::string (argv[1]) == "--selftest" ? selftest (a) : selftestQuit (a);
     }
     juce::JUCEApplicationBase::createInstance = &createApp;
     return juce::JUCEApplicationBase::main (argc, (const char**) argv);
@@ -1296,11 +1377,11 @@ int WINAPI WinMain (HINSTANCE, HINSTANCE, LPSTR, int)
         if (GetStdHandle (STD_OUTPUT_HANDLE) == nullptr && AttachConsole (ATTACH_PARENT_PROCESS)) { FILE* f = nullptr; freopen_s (&f, "CONOUT$", "w", stdout); freopen_s (&f, "CONOUT$", "w", stderr); }
         if (const int rc = maintenance (store); rc >= 0) return rc;
     }
-    if (n >= 3 && store[1] == "--selftest")
+    if (n >= 3 && (store[1] == "--selftest" || store[1] == "--selftest-quit"))
     {
         if (GetStdHandle (STD_OUTPUT_HANDLE) == nullptr && AttachConsole (ATTACH_PARENT_PROCESS)) { FILE* f = nullptr; freopen_s (&f, "CONOUT$", "w", stdout); }
         juce::StringArray a; for (int i = 2; i < n; ++i) a.add (juce::String::fromUTF8 (store[(size_t) i].c_str()));
-        return selftest (a);
+        return store[1] == "--selftest" ? selftest (a) : selftestQuit (a);
     }
     juce::JUCEApplicationBase::createInstance = &createApp;
     return juce::JUCEApplicationBase::main();

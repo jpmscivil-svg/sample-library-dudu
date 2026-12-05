@@ -44,6 +44,7 @@ bool AsyncCounter::quiesce (int ms)
 }
 
 AsyncCounter::Stats AsyncCounter::stats() const { std::lock_guard<std::mutex> g (mu_); return stats_; }
+bool AsyncCounter::busy() const { std::lock_guard<std::mutex> g (mu_); return busy_; }
 
 void AsyncCounter::loop()
 {
@@ -64,7 +65,9 @@ void AsyncCounter::loop()
             ++r.attempts;
             r.count = m_.countExact (f, &cancelRunning_);
             if (r.count.state != AppModel::ExactCount::Stale || r.attempts >= kMaxAttempts || gen != gen_.load()) break;
-            std::lock_guard<std::mutex> s (mu_); ++stats_.retried;
+            { std::lock_guard<std::mutex> s (mu_); ++stats_.retried; }
+            // G2N-06: a short, cancellable pause before counting again (the data is changing; 50, 100 ms)
+            for (int w = 0; w < 10 * r.attempts && ! cancelRunning_.load(); ++w) std::this_thread::sleep_for (std::chrono::milliseconds (5));
         }
         r.ms = std::chrono::duration<double, std::milli> (std::chrono::steady_clock::now() - t0).count();
         const bool wanted = gen == gen_.load() && r.count.state != AppModel::ExactCount::Cancelled;
@@ -72,6 +75,7 @@ void AsyncCounter::loop()
         g.lock();
         busy_ = false;
         if (wanted) ++stats_.delivered; else ++stats_.dropped;
+        if (r.count.state == AppModel::ExactCount::Cancelled) ++stats_.interrupted;
         cv_.notify_all();
     }
 }

@@ -134,7 +134,10 @@ jobs:
           grep -q '"ok":true' out/shell-selftest-linux.json && grep -q '"screenshot":true' out/shell-selftest-linux.json
           grep -q '"indexed":1' out/shell-selftest-linux.json && grep -q '"discover":1' out/shell-selftest-linux.json && grep -q '"audition":"ok"' out/shell-selftest-linux.json
           grep -q '"keys":"ok"' out/shell-selftest-linux.json          # L0d L-P10: scripted keyboard flow + accessible names
-          python3 library/tools/check_quit.py out/shell-selftest-linux.json   # SLD-G2a-001: shell quit during a large removal + like job
+          # SLD-G2a-001: the shell's quit sequence in its own process and data folder (large removal + like job running)
+          mkdir -p "$RUNNER_TEMP/quit/src"; python3 library/tools/make_selftest_wav.py "$RUNNER_TEMP/quit/src"
+          xvfb-run -a "$P" --selftest-quit "$RUNNER_TEMP/quit/data" "$RUNNER_TEMP/quit/src" > out/shell-quit-linux.json || { cat out/shell-quit-linux.json; exit 1; }
+          python3 library/tools/check_quit.py out/shell-quit-linux.json | tee out/shell-quit-linux.txt
           python3 library/tools/test_n19b_check.py > out/n19b-controls-synthetic-linux.txt || { cat out/n19b-controls-synthetic-linux.txt; exit 1; }   # SLD-G2a-002
           cat out/n19b-controls-synthetic-linux.txt
           # L0b WP6: CC0 public corpus (pinned commit, SHA-256-verified) through index, Discover, audition; sources untouched
@@ -255,7 +258,12 @@ jobs:
           if (-not (Select-String -Path out\shell-selftest-windows.json -Pattern '"screenshot":true' -Quiet)) { throw "shell self-test failed" }
           if (-not (Select-String -Path out\shell-selftest-windows.json -Pattern '"keys":"ok"' -Quiet)) { throw "shell keyboard flow failed" }
           if (-not (Select-String -Path out\shell-selftest-windows.json -Pattern '"audition":"ok"' -Quiet)) { throw "shell self-test: index/Discover/audition chain failed" }
-          python library\tools\check_quit.py out\shell-selftest-windows.json
+          # SLD-G2a-001: the shell's quit sequence in its own process and data folder (large removal + like job running)
+          $qd = Join-Path $env:GITHUB_WORKSPACE "quit"; New-Item -ItemType Directory -Force "$qd\src" | Out-Null
+          python library/tools/make_selftest_wav.py "$qd\src"
+          Start-Process $P -ArgumentList '--selftest-quit',"$qd\data","$qd\src" -Wait -NoNewWindow -RedirectStandardOutput out\shell-quit-windows.json
+          Get-Content out\shell-quit-windows.json
+          python library\tools\check_quit.py out\shell-quit-windows.json | Tee-Object out\shell-quit-windows.txt
           if ($LASTEXITCODE -ne 0) { throw "shell quit sequence failed (SLD-G2a-001)" }
           python library\tools\test_n19b_check.py | Tee-Object out\n19b-controls-synthetic-windows.txt
           if ($LASTEXITCODE -ne 0) { throw "N19 B checker controls failed (SLD-G2a-002)" }
@@ -361,15 +369,19 @@ jobs:
           # SLD-G2a-002: fail-closed decision (PASS only on complete evidence of THIS run)
           python library\tools\n19b_check.py $base $csv "$o\digest-before.json" "$o\digest-after.json" "$o\usn-start.json" "$o\usn.json" "$o\manifest.json" $o "$o\env.txt" | Out-Host
           $chk = $LASTEXITCODE
-          # positive control = this real read-only run; negative controls = the same evidence, mutated (each must be caught)
-          python library\tools\test_n19b_check.py --real $base $csv "$o\digest-before.json" "$o\digest-after.json" "$o\usn-start.json" "$o\usn.json" "$o\manifest.json" | Tee-Object "$o\controls-real.txt" | Out-Host
+          python library\tools\n19b_evidence.py $base $csv "$o\n19b-evidence.zip" "$o\manifest.json" "$o\digest-before.json" "$o\digest-after.json" "$o\usn-start.json" "$o\usn.json" "$o\n19b-report.json" "$o\n19b-report.txt" "$o\session.txt" "$o\env.txt" | Out-Host
+          $bun = $LASTEXITCODE
+          # positive control = this real read-only run; negative controls = the same evidence, mutated (each must be caught).
+          # They run on the bundle's capture (every record the checker decides on; the bundle reproduces the verdict above)
+          python library\tools\test_n19b_check.py --real $base "$o\procmon-filtered.csv" "$o\digest-before.json" "$o\digest-after.json" "$o\usn-start.json" "$o\usn.json" "$o\manifest.json" | Tee-Object "$o\controls-real.txt" | Out-Host
           $ctl = $LASTEXITCODE
-          python library\tools\n19b_evidence.py $base $csv "$o\n19b-evidence.zip" "$o\manifest.json" "$o\digest-before.json" "$o\digest-after.json" "$o\usn-start.json" "$o\usn.json" "$o\n19b-report.json" "$o\n19b-report.txt" "$o\controls-real.txt" "$o\session.txt" "$o\env.txt" | Out-Host
+          Remove-Item "$o\procmon-filtered.csv"
           python library\tools\n19b_evidence.py --print "$o\n19b-evidence.zip"
           Compress-Archive $csv "$csv.zip"; Remove-Item $csv
           if ($rc -ne 0) { throw "N19 B session failed ($rc)" }
           if ($chk -ne 0) { throw "N19 B verdict not PASS ($chk)" }
           if ($ctl -ne 0) { throw "N19 B controls on the real evidence: a control was not caught" }
+          if ($bun -ne 0) { throw "N19 B evidence bundle does not reproduce the verdict" }
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: results-windows, path: out }

@@ -759,12 +759,8 @@ TEST (N25G2a001, SlowStorageCloseIsTruthfulAndLosesNothing)
     sldt::note ("stalls", std::to_string (stalls.load()));
     CHECK (stalls.load() >= 1);
     CHECK (ok == o.complete);
-    if (ok) CHECK (ms <= 1000 + 250);                                         // complete means: within the deadline
-    else
-    {   // not complete: the reason is named, and the time is either the bounded wait or the stores closing late - stated
-        CHECK (! o.phase.empty());
-        CHECK (ms <= 1000 + 250 || o.phase.find ("past the deadline") != std::string::npos);
-    }
+    CHECK (ms <= 1000 + 250);                                                 // G2S-09: the deadline holds either way
+    if (! ok) CHECK (o.phase.find ("still stopping") != std::string::npos);   // and an incomplete close names what still runs
     {
         app::AppModel m; m.backgroundApply = true; std::string e;
         CHECK (m.open (s8 (d), SLD_TEST_WORKER_EXE, e));

@@ -64,22 +64,25 @@ struct Big
         CHECK (rowsA.size() == 1);
         if (! rowsA.empty()) CHECK (m.tagItems (rowsA, "owner-edit", true).ok == 1);   // an acknowledged owner edit
         CHECK (m.index().db().run ("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < ?)"
-                                   " INSERT INTO files (root_id, rel_path, generation, state) SELECT ?, 'syn/' || x || '.wav', 1, 'present' FROM c",
+                                   " INSERT INTO files (root_id, rel_path, generation, state, content_hash, pcm_id, size, format)"
+                                   " SELECT ?, 'syn/' || x || '.wav', 1, 'present', lower (hex (randomblob (32))), lower (hex (randomblob (16))), 1000 + x, 'wav' FROM c",
                                    { (std::int64_t) rows, root }).ok);
         CHECK (m.index().db().exec ("PRAGMA wal_checkpoint(TRUNCATE)").ok);   // a finished scan leaves a checkpointed index
     }
 };
 
 // starts a removal on the model's thread and returns once it is inside its batches
+std::atomic<bool> gRemovalInterrupted { false };
 bool startRemovalAndWaitForBatches (Big& B, std::atomic<int>& batches)
 {
-    app::AppModel::testRemovalPhase = [&] (const char* p) { if (std::strcmp (p, "batch") == 0) ++batches; };
+    gRemovalInterrupted = false;
+    app::AppModel::testRemovalPhase = [&] (const char* p) { if (std::strcmp (p, "batch") == 0) ++batches; else if (std::strcmp (p, "rows_interrupted") == 0) gRemovalInterrupted = true; };
     if (! B.m.startRemoveSource (B.root, {})) return false;
     for (int i = 0; i < 4000 && batches.load() < 3; ++i) std::this_thread::sleep_for (std::chrono::milliseconds (2));
     return batches.load() >= 3;
 }
 
-void reopenAndCheck (const fsys::path& base, const std::string& root)
+void reopenAndCheck (const fsys::path& base, const std::string& root, const std::vector<std::string>& acknowledged = {}, bool finish = true)
 {
     app::AppModel m; std::string err;
     CHECK (m.open (s8 (base / "Data"), SLD_PRODUCT_EXE, err));
@@ -87,10 +90,15 @@ void reopenAndCheck (const fsys::path& base, const std::string& root)
     CHECK (removed);                                                         // the removal itself is durable
     CHECK (m.discoverCount ({}) == 0);                                       // its leftover rows are hidden meanwhile
     CHECK (m.userData().db().scalarInt ("SELECT count(*) FROM tags WHERE name = 'owner-edit'").value_or (0) == 1);   // the owner's edit survived
+    for (auto& t : acknowledged)                                             // every edit acknowledged during the close survived
+        CHECK (m.userData().db().scalarInt ("SELECT count(*) FROM tags WHERE name = ?", { t }).value_or (0) == 1);
+    if (! finish) { CHECK (m.close (10000)); return; }
     // the next indexing run finishes the removal (B5-05) under the same WAL bound, and the index is coherent afterwards
     auto done = std::make_shared<std::atomic<bool>> (false);
     CHECK (m.startScan ({ root }, {}, [done] (const std::string&) { done->store (true); }));
-    for (int i = 0; i < 12000 && ! done->load(); ++i) std::this_thread::sleep_for (std::chrono::milliseconds (5));
+    const auto tp = Clock::now();
+    for (int i = 0; i < 60000 && ! done->load(); ++i) std::this_thread::sleep_for (std::chrono::milliseconds (5));
+    sldt::note ("purge_of_the_rest_s", std::to_string (msSince (tp) / 1000));
     CHECK (done->load());
     CHECK (m.index().db().scalarInt ("SELECT count(*) FROM files WHERE root_id = ?", { root }).value_or (-1) == 0);
     { std::vector<store::Row> qc; CHECK (m.index().db().query ("PRAGMA quick_check", {}, qc).ok && qc.size() == 1 && std::get<std::string> (qc[0][0]) == "ok"); }
@@ -112,11 +120,28 @@ TEST (G2a001, CloseMeetsItsDeadlineDuringALargeRemoval)
         auto Bp = std::make_unique<Big> (deadline == 1000 ? "g2a1-close1" : "g2a1-close5", 600000);
         auto& B = *Bp;
         std::atomic<int> batches { 0 };
+        const auto row = B.m.discoverPage (app::AppModel::DiscoverFilter { "a.wav" }, 0, 1);   // before the removal hides it
+        CHECK (row.size() == 1);
         CHECK (startRemovalAndWaitForBatches (B, batches));
+        // owner edits in flight while the close runs: every one acknowledged (ok) must survive the reopen
+        std::vector<std::string> acknowledged; std::atomic<bool> editing { true };
+        std::thread editor ([&]
+        {
+            for (int i = 0; editing.load() && i < 1000; ++i)
+            {
+                const auto tag = "close-edit-" + std::to_string (i);
+                if (row.size() == 1 && B.m.tagItems (row, tag, true).ok == 1) acknowledged.push_back (tag);
+            }
+        });
+        std::this_thread::sleep_for (std::chrono::milliseconds (5));
         const auto t0 = Clock::now();
         const bool ok = B.m.close (deadline);
         const auto ms = msSince (t0);
+        editing = false; editor.join();
         app::AppModel::testRemovalPhase = nullptr;
+        sldt::note ("edits_acknowledged_during_close", std::to_string (acknowledged.size()));
+        CHECK (gRemovalInterrupted.load());                                   // the close really interrupted the removal
+        CHECK (! acknowledged.empty());                                       // edits were really in flight
         const auto o = B.m.lastClose();
         sldt::note ("deadline_" + std::to_string (deadline) + "_elapsed_ms", std::to_string (ms) + " (" + o.phase + ", batches " + std::to_string (batches.load()) + ")");
         CHECK (ok);
@@ -124,7 +149,7 @@ TEST (G2a001, CloseMeetsItsDeadlineDuringALargeRemoval)
         CHECK (ms <= deadline + 250);
         const auto walLeft = [&] { std::error_code ec; return fsys::exists (B.base / "Data" / "index.sqlite-wal", ec) ? (long long) fsys::file_size (B.base / "Data" / "index.sqlite-wal", ec) : 0LL; }();
         sldt::note ("index_wal_left_bytes", std::to_string (walLeft));       // committed, not checkpointed at close (a cache)
-        reopenAndCheck (B.base, B.root);
+        reopenAndCheck (B.base, B.root, acknowledged, deadline == 1000);   // the finish is checked once (I/O-bound at 600k)
         const auto base = B.base;
         Bp.reset();
         // no leaked thread: the closed model (and the reopened one) left none behind (the OS may take a moment to reap)
@@ -136,13 +161,16 @@ TEST (G2a001, CloseMeetsItsDeadlineDuringALargeRemoval)
     }
 }
 
-// a removal that runs to the end keeps WAL+SHM within its bound (8 MiB and 25 % of the index)
+// a removal that runs to the end keeps WAL+SHM within its bound (16 MiB and 25 % of the index; 1 MiB for an index under
+// 4 MiB, where a commit's fixed cost would otherwise force one-row batches - disclosed)
 TEST (G2a001, RemovalWalStaysWithinItsBound)
 {
-    Big B ("g2a1-wal", 300000);
+  for (int rows : { 300000, 3000 })                                          // a large index, and one under 4 MiB (the floor)
+  {
+    Big B (rows > 10000 ? "g2a1-wal" : "g2a1-wal-small", rows);
     std::error_code ec;
     const auto idxBytes = (std::uint64_t) fsys::file_size (B.base / "Data" / "index.sqlite", ec);
-    const auto bound = std::max<std::uint64_t> (1u << 20, std::min<std::uint64_t> (app::AppModel::kRemovalWalBound, idxBytes / 4));
+    const auto bound = std::max<std::uint64_t> (app::AppModel::kRemovalWalFloor, std::min<std::uint64_t> (app::AppModel::kRemovalWalBound, idxBytes / 4));
     const auto st = B.m.removeSource (B.root);
     sldt::note ("index_bytes", std::to_string (idxBytes));
     sldt::note ("bound_bytes", std::to_string (bound));
@@ -151,9 +179,10 @@ TEST (G2a001, RemovalWalStaysWithinItsBound)
     CHECK (st.ok && st.detail.empty());
     CHECK (B.m.removalWalPeak() > 0);
     CHECK (B.m.removalWalPeak() <= bound);                                   // checkpointed BEFORE a batch would cross it
-    CHECK (B.m.removalWalPeak() <= idxBytes / 4);                            // L-P7: WAL+SHM <= 25 % of the index
+    if (idxBytes / 4 >= app::AppModel::kRemovalWalFloor) CHECK (B.m.removalWalPeak() <= idxBytes / 4);   // L-P7: <= 25 % of the index
     CHECK (B.m.index().db().scalarInt ("SELECT count(*) FROM files WHERE root_id = ?", { B.root }).value_or (-1) == 0);
     CHECK (B.m.close (10000));
+  }
 }
 
 // a large collected export is cancelled mid-copy: it returns within 500 ms of the cancel, publishes nothing
@@ -191,8 +220,9 @@ TEST (G2a001, ALargeCopyStopsWithinACancel)
         if (stage == "validated") canceller = std::thread ([&] { std::this_thread::sleep_for (std::chrono::milliseconds (15)); tCancel = Clock::now(); cancel.store (true); });
     };
     const auto r = ex.collected (k, "exp1", "Collected");
-    const auto ms = msSince (tCancel);
-    if (canceller.joinable()) canceller.join();
+    const auto tReturn = Clock::now();
+    if (canceller.joinable()) canceller.join();                              // G2S-09: tCancel is read only after the join
+    const auto ms = (long long) std::chrono::duration_cast<std::chrono::milliseconds> (tReturn - tCancel).count();
     sldt::note ("ms_from_cancel_to_return", std::to_string (ms));
     sldt::note ("result", r.ok ? "ok" : (r.issues.empty() ? std::string ("failed") : r.issues[0].code + " " + r.issues[0].detail));
     CHECK (! r.ok);

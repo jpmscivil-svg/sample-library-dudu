@@ -463,27 +463,53 @@ fs::Status AppModel::deleteRootRows (const std::string& rootId, bool& interrupte
     // bound (kRemovalWalBound, within L-P7's 25 % of the index), after a cancel check. If a checkpoint cannot bring it
     // back under the bound (a reader holds the WAL), the removal stops truthfully and is finished by the next indexing.
     interrupted = false; walStop_ = false;
-    struct Restore { store::Db& d; ~Restore() { (void) d.exec ("PRAGMA wal_autocheckpoint = 1000"); } } restore { idx_.db() };
+    const auto prevAuto = idx_.db().scalarInt ("PRAGMA wal_autocheckpoint").value_or (1000);
+    struct Restore { store::Db& d; std::int64_t v; ~Restore() { (void) d.exec ("PRAGMA wal_autocheckpoint = " + std::to_string (v)); } } restore { idx_.db(), prevAuto };
     (void) idx_.db().exec ("PRAGMA wal_autocheckpoint = 0");
     const auto idxBytes = [&] { std::error_code ec; const auto n = std::filesystem::file_size (std::filesystem::u8path (idx_.db().path()), ec); return ec ? (std::uint64_t) 0 : (std::uint64_t) n; }();
-    const std::uint64_t bound = std::max<std::uint64_t> (1u << 20, std::min<std::uint64_t> (kRemovalWalBound, idxBytes / 4));
-    std::uint64_t lastGrowth = 0;
-    for (int guard = 0; guard < 100000; ++guard)
+    // the bound: 16 MiB and 25 % of the index (L-P7); a floor of 1 MiB for indexes under 4 MiB (a commit has a fixed
+    // cost of a few dozen pages: below that floor the batches would be one row each)
+    const std::uint64_t bound = std::max<std::uint64_t> (kRemovalWalFloor, std::min<std::uint64_t> (kRemovalWalBound, idxBytes / 4));
+    // batches are sized against a target below the bound: the SHM grows in 32 KiB steps and a batch's page count varies
+    const double target = std::max (64.0 * 1024, 0.85 * (double) bound - 128.0 * 1024);
+    auto peak = [&] (std::uint64_t v) { auto p = removalWalPeak_.load(); while (v > p && ! removalWalPeak_.compare_exchange_weak (p, v)) {} };
+    auto stop = [&] { return closed_.load() || cancelRequested_.load() || quitting_.load(); };
+    // G2S-01: the batch size adapts to the MEASURED WAL growth per row (rows with real keys cost far more than bare
+    // ones), so that WAL + the next batch stays under the bound: the first batch is the minimum, later ones are sized from it
+    constexpr std::int64_t kMinBatch = 20;                       // the per-row estimate comes from batches of >= 20 rows
+    std::int64_t batch = kMinBatch; double perRow = 0;          // the first batch is the minimum (unmeasured)
+    for (int guard = 0; guard < 1000000; ++guard)
     {
-        if (closed_.load() || cancelRequested_.load()) { interrupted = true; return {}; }
-        const auto before = idx_.db().walShmBytes();
-        if (auto d = idx_.db().run ("DELETE FROM files WHERE id IN (SELECT id FROM files WHERE root_id = ? LIMIT 2000)", { rootId }); ! d.ok) return fs::Status::fail ("index", d.message);
-        const auto wal = idx_.db().walShmBytes();
-        removalWalPeak_ = std::max (removalWalPeak_.load(), wal);
-        lastGrowth = std::max (lastGrowth, wal > before ? wal - before : 0);
-        if (wal + lastGrowth >= bound)                              // the NEXT batch would cross the bound: checkpoint first
-        {
-            if (closed_.load() || cancelRequested_.load()) { interrupted = true; return {}; }
-            (void) idx_.db().exec ("PRAGMA wal_checkpoint(TRUNCATE)");    // bounded: at most `bound` bytes to copy
-            if (idx_.db().walShmBytes() >= bound) { interrupted = true; walStop_ = true; return {}; }
+        if (stop()) { interrupted = true; return {}; }
+        auto wal = idx_.db().walShmBytes();
+        if (perRow > 0 && (double) wal + perRow * (double) batch > target)
+        {   // the next batch would cross the bound: checkpoint first - bounded wait for readers, a few tries, cancellable
+            bool ok = false;
+            for (int t = 0; t < 4 && ! ok; ++t)
+            {
+                if (stop()) { interrupted = true; return {}; }
+                (void) idx_.db().checkpointBounded (100);
+                wal = idx_.db().walShmBytes();
+                ok = (double) wal + perRow * (double) kMinBatch <= target;   // a minimum batch fits; sized below
+            }
+            if (! ok) { interrupted = true; walStop_ = true; return {}; }   // paused and reported; finished later
+            batch = std::max<std::int64_t> (kMinBatch, std::min<std::int64_t> (2000, (std::int64_t) ((target - (double) wal) / perRow)));
         }
+        const auto before = wal;
+        std::int64_t changed = 0;
+        {   // the statement and its changes() under the connection's ownership (no other thread's statement between)
+            std::lock_guard<std::recursive_mutex> own (idx_.db().ownership());
+            const auto d = idx_.db().run ("DELETE FROM files WHERE id IN (SELECT id FROM files WHERE root_id = ? LIMIT ?)", { rootId, batch });
+            if (! d.ok) return fs::Status::fail ("index", d.message);
+            changed = idx_.db().scalarInt ("SELECT changes()").value_or (batch);
+        }
+        const auto after = idx_.db().walShmBytes();
+        peak (after);
+        removalBatchRows_ = batch;
+        if (changed >= kMinBatch && after > before) perRow = std::max (perRow, (double) (after - before) / (double) changed);
+        if (perRow > 0) batch = std::max<std::int64_t> (kMinBatch, std::min<std::int64_t> (2000, (std::int64_t) (std::max (0.0, target - (double) after) / perRow)));
         if (testRemovalPhase) testRemovalPhase ("batch");
-        if (! idx_.db().scalarInt ("SELECT 1 FROM files WHERE root_id = ? LIMIT 1", { rootId })) break;
+        if (changed <= 0 || ! idx_.db().scalarInt ("SELECT 1 FROM files WHERE root_id = ? LIMIT 1", { rootId })) break;
     }
     return {};
 }
@@ -495,16 +521,26 @@ void AppModel::dropRootFromDuplicates (const std::string& rootId)
     if (! ok) return;
     // cost: one pcm-index probe per existing duplicate group (dup_pcm is small next to the files)
     (void) rootId;
-    (void) idx_.db().run ("DELETE FROM dup_pcm WHERE (SELECT count(*) FROM files f WHERE f.pcm_id = dup_pcm.pcm_id AND f.state = 'present'"
-                          " AND f.root_id NOT IN (SELECT value FROM json_each (?))) <= 1", { removed });
+    if (! idx_.db().run ("DELETE FROM dup_pcm WHERE (SELECT count(*) FROM files f WHERE f.pcm_id = dup_pcm.pcm_id AND f.state = 'present'"
+                         " AND f.root_id NOT IN (SELECT value FROM json_each (?))) <= 1", { removed }).ok)
+        (void) idx_.db().run ("INSERT OR REPLACE INTO meta (key, value) VALUES ('duplicates_stale', '1')", {});   // G2S-10: rebuilt later
 }
 
 store::DbResult AppModel::rebuildDuplicatesSafe()
 {   // B7-01: duplicates are rebuilt only with a READ list of removed sources (after close, or if the user data cannot be
     // read, the previous groups stay - never rebuilt as if nothing were removed)
+    // G2S-02: a full rebuild cannot be stopped - never started once a quit began; the index records that the groups
+    // are stale and the next indexing run rebuilds them (a cache: nothing of the owner's is lost)
+    if (quitting_.load())
+    {
+        (void) idx_.db().run ("INSERT OR REPLACE INTO meta (key, value) VALUES ('duplicates_stale', '1')", {});
+        return { false, 0, "skipped: quitting (rebuilt at the next indexing)" };
+    }
     bool ok = false; const auto removed = removedRootsJson (&ok);
     if (! ok) return { false, 0, "removed sources unreadable: duplicates not rebuilt" };
-    return idx_.rebuildDuplicates (removed);
+    auto r = idx_.rebuildDuplicates (removed);
+    if (r.ok) (void) idx_.db().run ("DELETE FROM meta WHERE key = 'duplicates_stale'", {});
+    return r;
 }
 
 std::string AppModel::removedRootsJson (bool* ok)
@@ -522,6 +558,7 @@ void AppModel::purgeRemovedLeftovers()
 {   // B5-05: a removal cut short (quit, Cancel, a crash) leaves rows of a root marked removed; they are finished here,
     // on the indexing thread, before anything is scanned (cancellable like the scan itself)
     std::vector<store::Row> rr;
+    purgePaused_ = false;
     if (! ud_.db().query ("SELECT id FROM roots WHERE removed_at IS NOT NULL AND kind = 'source'", {}, rr).ok) return;
     bool any = false;
     for (auto& x : rr)
@@ -531,9 +568,10 @@ void AppModel::purgeRemovedLeftovers()
         (void) deleteRootQuarantine (id);                        // B6-01: never left behind
         if (! idx_.db().scalarInt ("SELECT 1 FROM files WHERE root_id = ? LIMIT 1", { id })) continue;
         bool interrupted = false; any = true;
-        if (! deleteRootRows (id, interrupted).ok || interrupted) break;
+        if (! deleteRootRows (id, interrupted).ok || interrupted) { purgePaused_ = true; break; }   // G2S-10: reported
     }
-    if (any) { rebuildDuplicatesSafe(); std::lock_guard<std::mutex> g (simMu_); simDirty_ = true; }
+    if (any && ! purgePaused_) rebuildDuplicatesSafe();             // an interrupted purge never starts a full rebuild
+    if (any) { std::lock_guard<std::mutex> g (simMu_); simDirty_ = true; }
 }
 
 fs::Status AppModel::removeSourceImpl (const std::string& rootId)
@@ -698,14 +736,16 @@ bool AppModel::joinScan (int deadlineMs)
 void AppModel::requestStop()
 {   // SLD-G2a-001: the first step of a quit - every background activity is told to stop now, in parallel with the UI's
     // own teardown; nothing is closed yet
+    quitting_.store (true);                                     // G2S-02: sticky - no unbounded step starts after this
     cancelScan();                                               // scan, describe/facts passes, source removal (slot owner)
     if (applier_) applier_->cancel();
 }
 
 bool AppModel::close (int deadlineMs)
 {
-    // SLD-G2a-001: an end-to-end deadline. Every wait is bounded by it; the index (a cache) closes without a checkpoint,
-    // so no large WAL is paid at close. What cannot be bounded is reported: lastClose() names the phase and the time.
+    // SLD-G2a-001: an end-to-end deadline. Every wait for background work is bounded by it; the index (a cache) closes
+    // without a checkpoint, so no large WAL is paid at close. Releasing threads that have already stopped and closing the
+    // stores cannot be interrupted (G2S-06): it is measured, and lastClose() says "closed, past the deadline" if it ran late.
     const auto t0 = std::chrono::steady_clock::now();
     auto elapsed = [&] { return (int) std::chrono::duration_cast<std::chrono::milliseconds> (std::chrono::steady_clock::now() - t0).count(); };
     auto left = [&] { if (deadlineMs < 0) return -1; return std::max (0, deadlineMs - elapsed()); };
@@ -715,6 +755,7 @@ bool AppModel::close (int deadlineMs)
         lastClose_.complete = complete; lastClose_.phase = phase; lastClose_.elapsedMs = elapsed(); lastClose_.deadlineMs = deadlineMs;
         return complete;
     };
+    quitting_.store (true);
     closed_.store (true);
     requestStop();                                              // signalled at once (L-P12)
     if (! joinScan (left())) return outcome (false, "indexing / source removal still stopping");
@@ -741,7 +782,11 @@ bool AppModel::close (int deadlineMs)
     ud_.db().close();                                           // user data: full durability rules (Db gate, intent) unchanged
     storeLock_.reset();
     writer_.reset();
-    return outcome (deadlineMs < 0 || elapsed() <= deadlineMs, deadlineMs >= 0 && elapsed() > deadlineMs ? "closed, past the deadline (storage)" : "closed");
+    const int took = elapsed();                                 // G2S-06: one reading for the result and its phase
+    const bool late = deadlineMs >= 0 && took > deadlineMs;
+    std::lock_guard<std::mutex> g (closeMu_);
+    lastClose_.complete = ! late; lastClose_.phase = late ? "closed, past the deadline (storage)" : "closed"; lastClose_.elapsedMs = took; lastClose_.deadlineMs = deadlineMs;
+    return ! late;
 }
 
 AppModel::CloseOutcome AppModel::lastClose() const { std::lock_guard<std::mutex> g (closeMu_); return lastClose_; }
@@ -757,6 +802,9 @@ bool AppModel::startScan (const std::vector<std::string>& rootIds, std::function
     {
         std::string summary;
         purgeRemovedLeftovers();                                // B5-05: finishes a removal a quit cut short
+        if (purgePaused_) summary += "removed sources: clearing their index rows paused (" + std::string (walStop_ ? "the index journal is in use" : "stopped") + "); continued at the next indexing  ";
+        if (! closed_.load() && ! cancelRequested_.load() && idx_.db().scalarInt ("SELECT 1 FROM meta WHERE key = 'duplicates_stale'").value_or (0))
+            (void) rebuildDuplicatesSafe();                     // G2S-02: groups a quit left stale
         for (auto& id : rootIds)
         {
             if (closed_.load()) break;

@@ -46,6 +46,21 @@ if "LP3_similar_ms" in b:
     gate("50k items tagged for the rule queries", b["organise_tagged"], ">= 50000", int(b["organise_tagged"]) >= 50000)
     gate("L-P2 rule query p95 with 50k tagged, same view again (ms)", b["LP2_rule_query_50k_tagged_ms"]["p95"], "<= 100", b["LP2_rule_query_50k_tagged_ms"]["p95"] <= 100 and b["LP2_rule_query_50k_tagged_ms"]["n"] >= 100)
     report("L-P2 rule query, first after a user-data change (cold; max of 4 rules, ms) - NOT gated, disclosed", b["LP2_rule_query_cold_ms"]["max"] if "max" in b["LP2_rule_query_cold_ms"] else b["LP2_rule_query_cold_ms"])
+    # SLD-G2a (N25): the shell shows the first page at once and counts in the background - the response is the first page
+    gate("L-P2 first page, cold (first after a user-data change), count in the background: p95 (ms)", b["LP2_async_first_page_cold_ms"]["p95"], "<= 100",
+         b["LP2_async_first_page_cold_ms"]["p95"] <= 100 and b["LP2_async_first_page_cold_ms"]["n"] >= 8)
+    gate("background counts exact and correct (cold views)", (b["LP2_async_count_exact"], b["LP2_async_count_wrong"]), "8 exact, 0 wrong",
+         int(b["LP2_async_count_exact"]) == 8 and int(b["LP2_async_count_wrong"]) == 0)
+    gate("rapid view changes: newest count delivered, never an older one after it", (b["LP2_async_rapid_newest_delivered"], b["LP2_async_rapid_in_order"]), "true, true",
+         b["LP2_async_rapid_newest_delivered"] is True and b["LP2_async_rapid_in_order"] is True)
+    gate("L-P2 page p95 during rapid view changes (ms)", b["LP2_async_rapid_page_ms"]["p95"], "<= 100", b["LP2_async_rapid_page_ms"]["p95"] <= 100)
+    gate("L-P2 page p95 while editing + indexing with counts running (ms)", b["LP2_async_busy_page_ms"]["p95"], "<= 200",
+         b["LP2_async_busy_page_ms"]["p95"] <= 200 and b["LP2_async_busy_page_ms"]["n"] >= 10)
+    gate("count exact and correct once the data is still", b["LP2_async_after_busy_exact_correct"], "true", b["LP2_async_after_busy_exact_correct"] is True)
+    gate("L-P8 UI process peak incl. the background count (MB)", b["LP8_ui_peak_rss_after_async_mb"], "<= 800", b["LP8_ui_peak_rss_after_async_mb"] <= 800)
+    report("pages measured while the source was being indexed", b["LP2_async_busy_pages_while_indexing"])
+    report("background count completion, cold views (ms) - reported (the page does not wait for it)", b["LP2_async_count_completion_cold_ms"])
+    report("counts delivered while editing + indexing: exact / labelled stale", (b["LP2_async_busy_exact"], b["LP2_async_busy_stale"]))
     report("similarity analysis rate (files/s)", b.get("describe_per_s"))
     report("facts upgrade rate (rows/s)", b.get("facts_upgrade_per_s"))
 report("scale", b.get("scale_note"))

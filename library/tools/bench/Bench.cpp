@@ -259,25 +259,43 @@ int main (int argc, char** argv)
                 std::this_thread::sleep_for (std::chrono::milliseconds (200));
                 const auto st1 = counter.stats();
                 put ("LP2_async_rapid_page_ms", pct (pagesRapid));
-                { std::lock_guard<std::mutex> g (mu); put ("LP2_async_rapid_delivered", std::to_string (got.size())); put ("LP2_async_rapid_newest_delivered", (got.size() == 1 && got[0].gen == lastGen) ? "true" : "false"); }
+                {   // a result is delivered only while it is the newest request (older ones are dropped); the last one arrives
+                    std::lock_guard<std::mutex> g (mu);
+                    bool newest = false, increasing = true; std::uint64_t prev = 0;
+                    for (auto& r : got) { newest |= r.gen == lastGen; increasing &= r.gen > prev; prev = r.gen; }
+                    put ("LP2_async_rapid_delivered", std::to_string (got.size()));
+                    put ("LP2_async_rapid_newest_delivered", newest ? "true" : "false");
+                    put ("LP2_async_rapid_in_order", increasing ? "true" : "false");
+                }
                 put ("LP2_async_rapid_started", std::to_string (st1.started - st0.started));
                 // owner edits and indexing while counting: pages stay responsive; a count is delivered exact or labelled stale
                 { std::lock_guard<std::mutex> g (mu); got.clear(); }
                 std::atomic<bool> busyDone { false };
                 std::thread editor ([&] { for (int i = 0; i < 40; ++i) { (void) m.tagItems (edit, "bench-busy-" + std::to_string (i), true); std::this_thread::sleep_for (std::chrono::milliseconds (15)); } busyDone = true; });
-                std::thread indexer ([&] { (void) m.scanSource (src2); m.applyIndexEvents(); });
-                std::vector<double> pagesBusy; int delivered = 0, stale = 0, exactBusy = 0;
-                for (int i = 0; ! busyDone.load() && i < 400; ++i)
-                {
+                std::atomic<bool> indexing { true };
+                std::thread indexer ([&] { (void) m.scanSource (src2); m.applyIndexEvents(); indexing = false; });
+                std::vector<double> pagesBusy; int pagesWhileIndexing = 0;
+                for (int i = 0; ! busyDone.load() && i < 2000; ++i)
+                {   // the view changes every ~20 ms while the owner edits and a source is indexed; pages are measured
                     app::AppModel::DiscoverFilter f; f.rule = rules[i % 4];
+                    const bool idxNow = indexing.load();
                     const auto t0 = Clock::now(); (void) m.discoverPage (f, 0, 200); pagesBusy.push_back (msSince (t0));
-                    const auto gen = counter.request (f);
-                    const auto r = waitResult (gen, 30000);
-                    if (r.gen == gen) { ++delivered; stale += r.count.state == app::AppModel::ExactCount::Stale; exactBusy += r.count.state == app::AppModel::ExactCount::Exact; }
+                    pagesWhileIndexing += idxNow && indexing.load();      // G2N-10: the sample really overlapped indexing
+                    (void) counter.request (f);
+                    std::this_thread::sleep_for (std::chrono::milliseconds (20));
                 }
                 editor.join(); indexer.join();
+                int delivered = 0, stale = 0, exactBusy = 0;
+                { std::lock_guard<std::mutex> g (mu); for (auto& r : got) { ++delivered; stale += r.count.state == app::AppModel::ExactCount::Stale; exactBusy += r.count.state == app::AppModel::ExactCount::Exact; } }
                 put ("LP2_async_busy_page_ms", pct (pagesBusy));
+                put ("LP2_async_busy_pages_while_indexing", std::to_string (pagesWhileIndexing));
                 put ("LP2_async_busy_delivered", std::to_string (delivered)); put ("LP2_async_busy_exact", std::to_string (exactBusy)); put ("LP2_async_busy_stale", std::to_string (stale));
+                // once the data is still, the count of the view is exact and equals the synchronous count
+                app::AppModel::DiscoverFilter fin; fin.rule = rules[0];
+                const auto gen = counter.request (fin);
+                const auto r = waitResult (gen, 60000);
+                put ("LP8_ui_peak_rss_after_async_mb", num ((double) peakRssBytes() / 1048576.0));   // G2N-10: incl. the count connection
+                put ("LP2_async_after_busy_exact_correct", (r.gen == gen && r.count.state == app::AppModel::ExactCount::Exact && r.count.n == m.discoverCount (fin)) ? "true" : "false");
             }
             auto& idb = m.index().db();
             const auto pc0 = idb.scalarInt ("PRAGMA page_count").value_or (0), fl0 = idb.scalarInt ("PRAGMA freelist_count").value_or (0);

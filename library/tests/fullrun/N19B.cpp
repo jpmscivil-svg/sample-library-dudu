@@ -50,11 +50,15 @@ bool writeText (const std::string& path, const std::string& text) { std::ofstrea
 bool readText (const std::string& path, std::string& out) { std::ifstream in (u8 (path), std::ios::binary); if (! in) return false; out.assign ((std::istreambuf_iterator<char> (in)), {}); return true; }
 int fail (const std::string& m) { std::fprintf (stderr, "N19B FAIL: %s\n", m.c_str()); return 1; }
 
+// G2C-11: an enumeration that fails part-way is a failure (never a partial inventory presented as complete)
+bool gObjectsFailed = false;
 std::vector<fsys::path> objects (const fsys::path& root)
 {
     std::vector<fsys::path> all { root }; std::error_code ec;
-    for (auto it = fsys::recursive_directory_iterator (root, fsys::directory_options::none, ec); ! ec && it != fsys::recursive_directory_iterator(); it.increment (ec))
+    auto it = fsys::recursive_directory_iterator (root, fsys::directory_options::none, ec);
+    for (; ! ec && it != fsys::recursive_directory_iterator(); it.increment (ec))
         all.push_back (it->path());
+    if (ec) { gObjectsFailed = true; std::fprintf (stderr, "N19B: enumeration of %s failed: %s\n", s8 (root).c_str(), ec.message().c_str()); }
     std::sort (all.begin(), all.end());
     return all;
 }
@@ -92,7 +96,7 @@ std::string streamDigests (const fsys::path& p)
 {
     WIN32_FIND_STREAM_DATA d {}; std::string s;
     HANDLE h = FindFirstStreamW (p.wstring().c_str(), FindStreamInfoStandard, &d, 0);
-    if (h == INVALID_HANDLE_VALUE) return "-";
+    if (h == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_HANDLE_EOF ? std::string() : std::string ("-");   // no stream / failed
     do
     {
         const std::wstring name (d.cStreamName);
@@ -146,7 +150,9 @@ mj::Value digestOne (const fsys::path& p, bool dir, std::string& lastAccess)
     {   // extended attributes: their total size (FileEaInformation)
         static auto q = (NtQueryInformationFile_t) (void*) GetProcAddress (GetModuleHandleW (L"ntdll.dll"), "NtQueryInformationFile");
         ULONG ea = 0; unsigned char iosb[16] {};
-        v.set ("ea_size", mj::Value::integer (q && q (h, iosb, &ea, sizeof ea, 7 /* FileEaInformation */) == 0 ? (std::int64_t) ea : -1));
+        const bool eaOk = q && q (h, iosb, &ea, sizeof ea, 7 /* FileEaInformation */) == 0;
+        if (! eaOk) errs += "ea;";                                   // G2C-11: a failed read is a failure, not a value
+        v.set ("ea_size", mj::Value::integer (eaOk ? (std::int64_t) ea : -1));
     }
     if (! dir)
     {
@@ -155,14 +161,15 @@ mj::Value digestOne (const fsys::path& p, bool dir, std::string& lastAccess)
         v.set ("sha256", mj::Value::string (sha));
     }
     CloseHandle (h);
-    const auto streams = dir ? std::string ("-") : streamDigests (p);
-    if (! dir && streams == "-") errs += "streams;";
+    const auto streams = streamDigests (p);                       // G2C-01: named streams of directories too
+    if (streams == "-") errs += "streams;";
     v.set ("streams", mj::Value::string (streams));
     const auto sec = sdHash (p);
     if (sec == "-") errs += "security;";
     v.set ("security", mj::Value::string (sec));
     {
-        wchar_t sn[1024] {}; const DWORD n = GetShortPathNameW (p.wstring().c_str(), sn, 1024);
+        wchar_t sn[1024] {}; DWORD n = GetShortPathNameW (p.wstring().c_str(), sn, 1024);
+        if (n >= 1024) n = 0;                                         // G2C-11: a result that does not fit is a failure
         if (! n) errs += "short_name;";
         v.set ("short_name", mj::Value::string (n ? s8 (fsys::path (std::wstring (sn, n)).filename()) : std::string ("-")));
     }
@@ -197,6 +204,7 @@ int digest (const std::string& dir, const std::string& out)
         objs.set (relOf (p, root), digestOne (p, isDir, la));
         access.set (relOf (p, root), mj::Value::string (la));
     }
+    if (gObjectsFailed) return fail ("enumeration failed: the inventory would be partial");
     mj::Value top = mj::Value::object();
     top.set ("root", mj::Value::string (dir));
     top.set ("run_id", mj::Value::string (runIdOf (root)));
@@ -281,7 +289,9 @@ int usnStart (const std::string& dir, const std::string& out)
     mj::Value top = mj::Value::object();
     if (! j.ok) { top.set ("error", mj::Value::string (j.error)); writeText (out, mj::write (top)); return fail (j.error); }
     mj::Value frns = mj::Value::object(); int n = 0;
-    for (auto& p : objects (root))
+    const auto objs = objects (root);
+    if (gObjectsFailed) { CloseHandle (j.vol); return fail ("enumeration failed: the reference set would be partial"); }
+    for (auto& p : objs)
     {
         const auto frn = frnOf (p);
         if (frn.empty()) { top.set ("error", mj::Value::string ("no file reference for " + relOf (p, root))); writeText (out, mj::write (top)); CloseHandle (j.vol); return fail ("frn " + relOf (p, root)); }
@@ -326,6 +336,7 @@ int usnEnd (const std::string& startFile, const std::string& dir, const std::str
     }
     top.set ("run_id", st.get ("run_id"));
     top.set ("journal_id", st.get ("journal_id")); top.set ("start_usn", st.get ("start_usn"));
+    top.set ("journal_id_now", mj::Value::string (std::to_string (j.data.UsnJournalID)));   // G2C-15: measured here, not copied
     top.set ("end_usn", mj::Value::string (std::to_string (j.data.NextUsn)));
     top.set ("records_read", mj::Value::integer ((std::int64_t) recs.size()));
     top.set ("records_touching_sources", hits);
@@ -407,6 +418,7 @@ int setup (const std::string& baseText)
         for (int i = 0; i < 4; ++i) { const std::uint32_t x = rd() ^ (std::uint32_t) std::chrono::steady_clock::now().time_since_epoch().count(); id += hex (&x, 4); }
         mj::Value man = mj::Value::object(), list = mj::Value::array();
         for (auto& p : objects (src)) list.a.push_back (mj::Value::string (relOf (p, src)));
+        if (gObjectsFailed) return fail ("enumeration failed: the manifest would be partial");
         man.set ("run_id", mj::Value::string (id));
         man.set ("source_root", mj::Value::string (s8 (fsys::absolute (src))));
         man.set ("object_count", mj::Value::integer ((std::int64_t) list.a.size()));
@@ -423,6 +435,10 @@ int run (const std::string& baseText, const std::string& exe)
     const auto base = u8 (baseText);
     const auto runId = runIdOf (base / "Samples");
     if (runId.empty()) return fail ("no run identity (n19b-manifest.json from --n19b-setup)");
+    {   // G2C-07: one session per setup - a run identity is never reused
+        std::error_code ec;
+        if (fsys::exists (base / ("zz-n19b-start-" + runId + ".txt"), ec)) return fail ("this setup's run identity was already used: run --n19b-setup again");
+    }
     auto sentinel = [&] (const char* which)
     {   // SLD-G2a-002: the session's first and last acts, named with the run identity (the capture must contain both)
         std::FILE* f = std::fopen (s8 (base / ("zz-n19b-" + std::string (which) + "-" + runId + ".txt")).c_str(), "wb");   // beside the data root (an open needs it empty)
@@ -534,8 +550,8 @@ int run (const std::string& baseText, const std::string& exe)
     {   // source removal and restore (the index rows of the source go, the source is untouched; restore re-reads it)
         const auto rm = m.removeSource (src);
         const auto rs = m.restoreSource (src);
-        std::printf ("source removal: %s, restore: %s\n", rm.ok ? "ok" : rm.error.c_str(), rs.ok ? "ok" : rs.error.c_str());
-        if (! rm.ok || ! rs.ok) return fail ("remove / restore");
+        std::printf ("source removal: %s%s, restore: %s\n", rm.ok ? "ok" : rm.error.c_str(), rm.detail.empty() ? "" : (" (" + rm.detail + ")").c_str(), rs.ok ? "ok" : rs.error.c_str());
+        if (! rm.ok || ! rs.ok || ! rm.detail.empty()) return fail ("remove / restore");   // a complete removal: nothing paused
     }
     if (! indexOnce ("re-index")) return fail ("re-index");
     if (! m.close (60000)) return fail ("close");

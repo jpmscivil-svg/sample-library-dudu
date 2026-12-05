@@ -27,8 +27,9 @@ public:
     bool quiesce (int ms);                                   // cancel + wait (bounded) until idle; false = still busy
     std::uint64_t latest() const { return gen_.load(); }
     // counters for tests and the bench
-    struct Stats { std::uint64_t requested = 0, started = 0, delivered = 0, dropped = 0, retried = 0; };
+    struct Stats { std::uint64_t requested = 0, started = 0, delivered = 0, dropped = 0, retried = 0, interrupted = 0; };
     Stats stats() const;
+    bool busy() const;                                       // a count is running now
     AsyncCounter (const AsyncCounter&) = delete;
     AsyncCounter& operator= (const AsyncCounter&) = delete;
 private:

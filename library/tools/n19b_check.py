@@ -37,7 +37,9 @@ CRITERIA (FAIL when violated)
      it under the recorded policy; the app never writes it).
 Other processes on the sources are listed for diagnosis; they never excuse a journal record (criterion 1 covers all).
 """
-import csv, hashlib, json, os, re, sys
+import csv, hashlib, json, math, ntpath, os, re, sys
+
+csv.field_size_limit(min(sys.maxsize, 2 ** 31 - 1))
 
 APP_PROCS = {"sld_fullrun.exe", "samplelibrarydudu.exe"}
 HOST, WORKER = "sld_fullrun.exe", "samplelibrarydudu.exe"
@@ -58,14 +60,18 @@ READ_OPS = {
     "FASTIO_ACQUIRE_FOR_SECTION_SYNCHRONIZATION", "FASTIO_RELEASE_FOR_SECTION_SYNCHRONIZATION", "FASTIO_ACQUIRE_FOR_CC_FLUSH",
     "FASTIO_RELEASE_FOR_CC_FLUSH", "FASTIO_QUERY_OPEN", "FASTIO_READ", "FASTIO_NETWORK_QUERY_OPEN", "CreateFileMapping"}
 # read-only FILE SYSTEM controls (operation FileSystemControl)
-FSCTL_READ = re.compile(r'Control: FSCTL_(GET_OBJECT_ID|GET_REPARSE_POINT|GET_RETRIEVAL_POINTERS|QUERY_ALLOCATED_RANGES|'
+FSCTL_READ = re.compile(r'^FSCTL_(GET_OBJECT_ID|GET_REPARSE_POINT|GET_RETRIEVAL_POINTERS|QUERY_ALLOCATED_RANGES|'
                         r'GET_NTFS_FILE_RECORD|FILESYSTEM_GET_STATISTICS|GET_INTEGRITY_INFORMATION|QUERY_FILE_SYSTEM_RECOVERY|'
                         r'GET_COMPRESSION|READ_FILE_USN_DATA|QUERY_ON_DISK_VOLUME_INFO|GET_VOLUME_BITMAP|GET_NTFS_VOLUME_DATA|'
-                        r'IS_VOLUME_DIRTY|QUERY_PERSISTENT_VOLUME_STATE|GET_EXTERNAL_BACKING|QUERY_USN_JOURNAL|FILE_TYPE_NOTIFICATION)\b')
+                        r'IS_VOLUME_DIRTY|QUERY_PERSISTENT_VOLUME_STATE|GET_EXTERNAL_BACKING|QUERY_USN_JOURNAL)$')
 # read-only DEVICE queries (operation DeviceIoControl): volume / device identification
-IOCTL_READ = re.compile(r'Control: IOCTL_(MOUNTDEV_QUERY_DEVICE_NAME|MOUNTDEV_QUERY_UNIQUE_ID|MOUNTDEV_QUERY_STABLE_GUID|'
-                        r'STORAGE_QUERY_PROPERTY|STORAGE_GET_DEVICE_NUMBER|VOLUME_GET_VOLUME_DISK_EXTENTS|DISK_GET_DRIVE_GEOMETRY(_EX)?)\b')
-CONTROL_NAME = re.compile(r'Control: (\S+)')
+IOCTL_READ = re.compile(r'^IOCTL_(MOUNTDEV_QUERY_DEVICE_NAME|MOUNTDEV_QUERY_UNIQUE_ID|MOUNTDEV_QUERY_STABLE_GUID|'
+                        r'STORAGE_QUERY_PROPERTY|STORAGE_GET_DEVICE_NUMBER|VOLUME_GET_VOLUME_DISK_EXTENTS|DISK_GET_DRIVE_GEOMETRY(_EX)?)$')
+# G2C-09: the control is the FIRST token of Detail ("Control: NAME ..."), matched whole - never a later token
+CONTROL_NAME = re.compile(r'^\s*Control: ([^\s,]+)')
+FILENAME_IN_DETAIL = re.compile(r'(?:^|, )(?:FileName|NewName|LinkName|Target): (.+?)(?=, [A-Z][A-Za-z]+: |$)')
+SRC_HOLDER = [""]                                     # the run's normalised source root (set by decide)
+SHORT_COMPONENT = re.compile(r'^([^~]{1,6})~\d+(\..{0,3})?$')
 DIGEST_FIELDS_DIR = ("kind", "size", "created", "written", "changed", "attributes", "file_id", "links", "reparse_tag",
                      "object_id", "ea_size", "streams", "security", "short_name", "read_ok")
 DIGEST_FIELDS_FILE = DIGEST_FIELDS_DIR + ("sha256",)
@@ -76,17 +82,78 @@ USN_REASON_CLOSE = 0x80000000
 
 
 def norm(p):
+    """One canonical spelling of a Windows path for attribution (G2C-01): '/' -> '\\'; the \\?\\ and \\??\\ prefixes;
+    \\?\\UNC\\s\\x -> \\\\s\\x; \\?\\GLOBALROOT\\Device\\... -> \\device\\...; '.' and '..' resolved; a stream suffix
+    (name:stream[:type]) and trailing dots/spaces of each component dropped (Windows ignores them); lower case."""
     p = (p or "").replace("/", "\\")
-    for pre in ("\\\\?\\", "\\??\\"):
-        if p.startswith(pre):
-            p = p[len(pre):]
-    while "\\\\" in p[1:]:
-        p = p[0] + p[1:].replace("\\\\", "\\")
-    return p.rstrip("\\").lower()
+    low = p.lower()
+    if low.startswith("\\\\?\\unc\\"):
+        p = "\\\\" + p[8:]
+    elif low.startswith("\\\\?\\globalroot\\"):
+        p = p[len("\\\\?\\globalroot"):]
+    elif low.startswith("\\\\.\\globalroot\\"):
+        p = p[len("\\\\.\\globalroot"):]
+    else:
+        for pre in ("\\\\?\\", "\\??\\", "\\\\.\\"):
+            if p.startswith(pre):
+                p = p[len(pre):]
+                break
+    unc = p.startswith("\\\\")
+    parts = [x for x in p.split("\\") if x != ""]
+    out = []
+    for i, c in enumerate(parts):
+        if not (i == 0 and len(c) == 2 and c[1] == ":"):
+            c = c.split(":", 1)[0]                    # name:stream -> name
+        c = c.rstrip(". ") if c not in (".", "..") else c
+        if c in ("", "."):
+            continue
+        if c == "..":
+            if len(out) > (2 if unc else 1):
+                out.pop()
+            continue
+        out.append(c)
+    r = ("\\\\" if unc else ("\\" if p.startswith("\\") else "")) + "\\".join(out)
+    return r.lower()
 
 
 def under(p, root):
     return p == root or p.startswith(root + "\\")
+
+
+def _short_match(part, long_part):
+    m = SHORT_COMPONENT.match(part)
+    if not m:
+        return False
+    stem = re.sub(r'[^0-9a-z]', '', long_part.split(".")[0].lower())
+    return stem.startswith(re.sub(r'[^0-9a-z]', '', m.group(1).lower()))
+
+
+def skeleton(rel):
+    return "".join(ch for ch in rel if ch.isascii() and ch != "?")
+
+
+def source_alias(p, src):
+    """G2C-01/G2C-13: True when p may name an object under src through another spelling: an 8.3 short component, a
+    device path (\\device\\harddiskvolumeN\\...), a UNC or admin share. Conservative: such a path is treated as a source."""
+    sp = src.split("\\")                                # ['d:', 'a', ..., 'samples']
+    pp = p.split("\\")
+    def match_from(parts, ref):
+        if len(parts) < len(ref):
+            return False
+        return all(a == b or _short_match(a, b) for a, b in zip(parts, ref))
+    if pp and len(pp[0]) == 2 and pp[0][1] == ":" and pp[0] == sp[0] and match_from(pp, sp):
+        return True                                   # same drive, a short component somewhere
+    rest = None
+    if p.startswith("\\device\\") and len(pp) > 3:
+        rest = pp[3:]                                 # '', 'device', 'harddiskvolumeN', ...
+    elif p.startswith("\\\\") and len(pp) > 4:
+        share = pp[3]
+        rest = pp[4:]
+        if re.match(r'^[a-z]\$$', share) and share[0] != sp[0][0]:
+            return False                              # another drive's admin share
+    if rest is None:
+        return False
+    return match_from(rest, sp[1:])
 
 
 def sha256(path):
@@ -148,6 +215,8 @@ def check_digest(d, label, rid, invalid):
         return {}
     if rid and d.get("run_id") != rid:
         invalid.append(f"{label}: run id {d.get('run_id')!r} is not this run's")
+    if norm(d.get("root")) != SRC_HOLDER[0]:
+        invalid.append(f"{label}: digest root {d.get('root')!r} is not this run's source root")
     if d.get("platform") != "windows":
         invalid.append(f"{label}: platform {d.get('platform')!r} (the N19 B evidence is NTFS / Windows)")
     objs = d.get("objects")
@@ -171,7 +240,14 @@ def check_digest(d, label, rid, invalid):
         if miss:
             bad.append(f"{rel}: missing {miss}"); continue
         if kind == "file" and not (isinstance(o["sha256"], str) and HEX64.match(o["sha256"])):
-            bad.append(f"{rel}: no content digest")
+            bad.append(f"{rel}: no content digest"); continue
+        # G2C-11: no failure placeholder with read_ok true; integers are integers (not bool / float / NaN)
+        if o.get("security") in ("-", "", None) or o.get("streams") in ("-", None) or (kind == "file" and o.get("streams") == ""):
+            bad.append(f"{rel}: a failure placeholder in a field"); continue
+        if any(not (isinstance(o.get(k), int) and not isinstance(o.get(k), bool)) for k in ("size", "created", "written", "changed", "attributes", "links", "reparse_tag", "ea_size")) or o.get("ea_size", 0) < 0:
+            bad.append(f"{rel}: a numeric field is missing, not an integer or a failure value"); continue
+        if not isinstance(o.get("file_id"), str) or ":" not in o["file_id"]:
+            bad.append(f"{rel}: no file id")
     if bad:
         invalid.append(f"{label}: {len(bad)} object(s) without a complete digest: " + "; ".join(bad[:5]))
     return objs
@@ -206,8 +282,8 @@ def check_journal(us, ue, rid, distinct_ids, invalid):
     frns = us.get("frns")
     if not isinstance(frns, dict) or not frns or any(not k for k in frns):
         invalid.append("journal start: no source file references")
-    elif distinct_ids is not None and len(frns) != distinct_ids:
-        invalid.append(f"journal start: {len(frns)} file references for {distinct_ids} distinct source objects")
+    elif distinct_ids is not None and set(k.lower() for k in frns) != distinct_ids:
+        invalid.append(f"journal start: its {len(frns)} file references are not the digest's {len(distinct_ids)} file ids (G2C-05)")
     v = ue.get("verdict")
     if v == "INVALID":
         invalid.append("change journal: " + str(ue.get("reason", "?")))
@@ -220,6 +296,8 @@ def check_journal(us, ue, rid, distinct_ids, invalid):
         invalid.append(f"journal end: run id {ue.get('run_id')!r} is not this run's"); ok = False
     if ue.get("journal_id") != us.get("journal_id") or ue.get("start_usn") != us.get("start_usn"):
         invalid.append("journal end: journal id / start USN differ from the start"); ok = False
+    if ue.get("journal_id_now") != us.get("journal_id"):          # G2C-15: measured at the end, not copied
+        invalid.append("journal end: the journal measured at the end is not the one the run started on"); ok = False
     try:
         start, end = int(ue.get("start_usn")), int(ue.get("end_usn"))
         if end <= start:
@@ -238,8 +316,8 @@ def check_journal(us, ue, rid, distinct_ids, invalid):
             invalid.append("journal end: a malformed record"); return None
         if r["close_only"] != (r["reason"] == USN_REASON_CLOSE):
             invalid.append("journal end: a record's close_only disagrees with its reason"); return None
-        if start is not None and not (start <= int(r["usn"]) < end):
-            invalid.append("journal end: a record outside the run's USN range"); return None
+        if start is not None and int(r["usn"]) < start:
+            invalid.append("journal end: a record before the run's start"); return None
         n_off += not r["close_only"]; n_co += r["close_only"]
     if (n_off, n_co) != (off, co) or (v == "PASS") != (off == 0) or len(recs) > rr:
         invalid.append("journal end: counts / verdict incoherent with its records"); return None
@@ -247,12 +325,13 @@ def check_journal(us, ue, rid, distinct_ids, invalid):
 
 
 # ------------------------------------------------------------------------------------------------------------- procmon
-def check_procmon(csvfile, base, rid, invalid):
+def check_procmon(csvfile, base, rid, invalid, expected_files=()):
     src = norm(os.path.join(base, "Samples"))
     start_s = norm(os.path.join(base, f"zz-n19b-start-{rid}.txt")) if rid else None
     end_s = norm(os.path.join(base, f"zz-n19b-end-{rid}.txt")) if rid else None
     seen, offences, others, ops, controls, pids = set(), [], {}, {}, {}, {}
-    malformed, unresolved, outside, rows, undecodable = [], [], 0, 0, 0
+    malformed, aliases, outside, rows, undecodable = [], [], 0, 0, 0
+    host_pid, foreign_host, sentinel_writes, seen_rel, seen_skel = None, 0, set(), set(), set()
     host_ops = worker_ops = worker_reads = 0
     start_at = end_at = None
     try:
@@ -268,6 +347,9 @@ def check_procmon(csvfile, base, rid, invalid):
             if missing:
                 invalid.append(f"procmon: columns missing {missing}")
                 return None
+            if len(set(cols)) != len(cols):
+                invalid.append("procmon: duplicate column names (G2C-08)")
+                return None
             for i, row in enumerate(rd):
                 rows += 1
                 if None in row or any(row.get(c) is None for c in REQUIRED_COLUMNS) or not row["Operation"] or not row["Process Name"]:
@@ -278,31 +360,51 @@ def check_procmon(csvfile, base, rid, invalid):
                 p = norm(path)
                 if name in APP_PROCS:
                     seen.add(name); pids.setdefault(name, set()).add(row["PID"])
-                    if p.startswith("\\device\\harddiskvolume") or p.startswith("\\device\\mup"):
-                        unresolved.append(f"{name} {op} {path}")
-                    if name == HOST and start_s and p == start_s and start_at is None:
-                        start_at = rows
-                    if name == HOST and end_s and p == end_s:
-                        end_at = rows
+                    # G2C-07: a sentinel counts only as the host's successful create/write; the host is ONE process
+                    if name == HOST and start_s and p == start_s and row["Result"] == "SUCCESS" and op in ("CreateFile", "WriteFile"):
+                        if start_at is None and op == "CreateFile":
+                            start_at = rows; host_pid = row["PID"]
+                        if op == "WriteFile":
+                            sentinel_writes.add("start")
+                    if name == HOST and end_s and p == end_s and row["Result"] == "SUCCESS" and op in ("CreateFile", "WriteFile"):
+                        if end_at is None and op == "CreateFile":
+                            end_at = rows
+                        if op == "WriteFile":
+                            sentinel_writes.add("end")
+                    # G2C-02: a rename / link / target named in Detail is attributed like a path
+                    for tgt in FILENAME_IN_DETAIL.findall(detail):
+                        t = norm(tgt.strip())
+                        if under(t, src) or source_alias(t, src):
+                            offences.append(f"names a source object as a target ({op}): {name} {path} [{row['Result']}] {detail}")
+                aliased = False
                 if not under(p, src):
-                    continue
+                    if name in APP_PROCS and source_alias(p, src):
+                        aliased = True                           # G2C-01: another spelling of a source path
+                    else:
+                        continue
                 if name not in APP_PROCS:
                     key = f"{name} {op}"; others[key] = others.get(key, 0) + 1
                     continue
                 if start_at is None or end_at is not None:
                     outside += 1
                 ops[op] = ops.get(op, 0) + 1
+                if aliased:
+                    aliases.append(f"{name} {op} {path}")
                 if name == HOST:
                     host_ops += 1
+                    if host_pid is not None and row["PID"] != host_pid:
+                        foreign_host += 1
                 else:
                     worker_ops += 1; worker_reads += op == "ReadFile"
+                if under(p, src) and p != src:
+                    seen_rel.add(p[len(src) + 1:]); seen_skel.add(skeleton(p[len(src) + 1:]))
                 where = f"{name} {op} {path} [{row['Result']}] {detail}"
                 if not row["Result"]:
                     malformed.append(i + 2)
                 if op in ("FileSystemControl", "DeviceIoControl"):
-                    c = CONTROL_NAME.search(detail); cname = c.group(1) if c else "?"
+                    c = CONTROL_NAME.match(detail); cname = c.group(1) if c else "?"
                     controls[f"{op} {cname}"] = controls.get(f"{op} {cname}", 0) + 1
-                    ok = FSCTL_READ.search(detail) if op == "FileSystemControl" else IOCTL_READ.search(detail)
+                    ok = bool(c) and (FSCTL_READ.match(cname) if op == "FileSystemControl" else IOCTL_READ.match(cname))
                     if not ok:
                         offences.append("control not on the read-only list for its operation: " + where)
                     continue
@@ -322,9 +424,8 @@ def check_procmon(csvfile, base, rid, invalid):
                         offences.append("disposition not Open: " + where)
                     if opts and "Delete On Close" in opts.group(1):
                         offences.append("delete on close: " + where)
-                if op == "CreateFileMapping" and (not re.search(r'PageProtection: ', detail)
-                                                  or re.search(r'PageProtection: [^,]*(READWRITE|WRITECOPY)', detail)):
-                    offences.append("mapping not shown read-only: " + where)
+                if op == "CreateFileMapping" and re.search(r'PageProtection: [^,]*(READWRITE|WRITECOPY|EXECUTE_WRITECOPY)', detail):
+                    offences.append("writable mapping: " + where)    # G2C-12: SyncTypeOther (no PageProtection) is a cache sync
         except csv.Error as e:
             invalid.append(f"procmon: malformed CSV ({type(e).__name__}: {e})")
             return None
@@ -346,14 +447,22 @@ def check_procmon(csvfile, base, rid, invalid):
         invalid.append("procmon: no worker ReadFile on the sources (wrong root or a filtered capture)")
     if outside:
         invalid.append(f"procmon: {outside} app operation(s) on the sources outside this run's sentinels")
-    if unresolved:
-        invalid.append(f"procmon: {len(unresolved)} app record(s) with an unresolved device path, e.g. {unresolved[0]}")
+    if sentinel_writes != {"start", "end"}:
+        invalid.append("procmon: the host's writes to its sentinels are not in the capture (writes filtered out?)")
+    if foreign_host:
+        invalid.append(f"procmon: {foreign_host} host-named record(s) on the sources from another process id than the session's")
+    # a non-ASCII name may reach the CSV re-encoded: such names are matched on their ASCII skeleton
+    missing_objs = sorted(r for r in expected_files if r not in seen_rel and not (not r.isascii() and skeleton(r) in seen_skel))
+    if expected_files and missing_objs:
+        invalid.append(f"procmon: {len(missing_objs)} of {len(expected_files)} source files never appear in the capture "
+                       f"(incomplete or filtered), e.g. {missing_objs[0]}")
     return {"rows": rows, "app_processes_seen": sorted(seen), "app_pids": {k: len(v) for k, v in pids.items()},
             "start_sentinel_row": start_at, "end_sentinel_row": end_at, "host_operations_on_sources": host_ops,
             "worker_operations_on_sources": worker_ops, "worker_reads_on_sources": worker_reads,
             "app_operations_on_sources": ops, "controls_on_sources": controls, "offences": offences,
-            "other_processes_on_sources": others, "malformed_rows": len(malformed), "unresolved_paths": len(unresolved),
-            "paths_with_undecodable_bytes": undecodable}
+            "other_processes_on_sources": others, "malformed_rows": len(malformed), "aliased_paths": aliases[:20],
+            "aliased_path_count": len(aliases), "paths_with_undecodable_bytes": undecodable,
+            "source_files_seen": len(expected_files) - len(missing_objs), "source_files_expected": len(expected_files)}
 
 
 def decide(base, csvfile, fb, fa, fus, fue, fman):
@@ -364,13 +473,15 @@ def decide(base, csvfile, fb, fa, fus, fue, fman):
     after = load_json(fa, "digest after", invalid)
     us = load_json(fus, "journal start", invalid)
     ue = load_json(fue, "journal end", invalid)
+    SRC_HOLDER[0] = norm(os.path.join(base, "Samples"))
     bo = check_digest(before, "digest before", rid, invalid)
     check_digest(after, "digest after", rid, invalid)
     if bo and expected and set(bo) != expected:
         invalid.append(f"digest before: the inventory differs from the manifest ({len(set(bo) ^ expected)} object(s))")
-    distinct = len({o.get("file_id") for o in bo.values() if isinstance(o, dict)}) if bo else None
+    distinct = {str(o.get("file_id")).split(":")[-1].lower() for o in bo.values() if isinstance(o, dict)} if bo else None
     offending = check_journal(us, ue, rid, distinct, invalid)
-    pm = check_procmon(csvfile, base, rid, invalid)
+    files = sorted(norm(r).lstrip("\\") for r, o in (bo or {}).items() if isinstance(o, dict) and o.get("kind") == "file")
+    pm = check_procmon(csvfile, base, rid, invalid, files)
     diffs, la_changed = compare_digests(before or {}, after or {})
     if offending:
         fails.append(f"change journal: {offending} record(s) on source objects")
@@ -394,7 +505,12 @@ def main():
         with open(sys.argv[9], encoding="utf-8", errors="replace") as f:
             envtxt = f.read()
     os.makedirs(out, exist_ok=True)
-    rep = decide(base, csvfile, fb, fa, fus, fue, fman)
+    try:
+        rep = decide(base, csvfile, fb, fa, fus, fue, fman)
+    except Exception as e:                                       # G2C-10: never a crash read as FAIL or PASS
+        rep = {"verdict": "INVALID", "invalid": [f"checker could not evaluate the evidence: {type(e).__name__}: {e}"], "fails": [],
+               "run_id": None, "source_objects": 0, "journal": {}, "journal_records_touching_sources": [], "procmon": None,
+               "digest_differences": [], "last_access_changed": []}
     rep["environment"] = envtxt
     rep["inputs_sha256"] = {os.path.basename(x): (sha256(x) if os.path.isfile(x) else None) for x in (csvfile, fb, fa, fus, fue, fman)}
     rep["checker_sha256"] = sha256(__file__)

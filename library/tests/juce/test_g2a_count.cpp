@@ -77,21 +77,24 @@ TEST (G2aCount, RapidChangesDeliverOnlyTheNewest)
     std::uint64_t last = 0;
     const char* words[] = { "take 1", "take 2", "keys take 3", "drums", "take 4", "keys", "take 5", "drums take 6", "take 7", "keys take 8" };
     for (int i = 0; i < 20; ++i) { last = c.request (text (words[i % 10])); std::this_thread::sleep_for (std::chrono::milliseconds (5)); }
-    CHECK (sink.waitFor (1, 30000));
+    for (int i = 0; i < 6000; ++i) { { std::lock_guard<std::mutex> g (sink.mu); bool have = false; for (auto& r : sink.got) have |= r.gen == last; if (have) break; } std::this_thread::sleep_for (std::chrono::milliseconds (5)); }
     std::this_thread::sleep_for (std::chrono::milliseconds (200));            // nothing older arrives later
     std::lock_guard<std::mutex> g (sink.mu);
-    CHECK_EQ (sink.got.size(), (size_t) 1);
+    // G2N-08: on a fast machine some counts finish before the next request - each delivered one was the newest at its
+    // delivery: generations strictly increase, and the LAST delivered is the newest request, exact for ITS filter
+    CHECK (! sink.got.empty());
+    std::uint64_t prev = 0; for (auto& r : sink.got) { CHECK (r.gen > prev); prev = r.gen; }
     if (! sink.got.empty())
     {
-        CHECK_EQ (sink.got[0].gen, last);
-        CHECK (sink.got[0].count.state == app::AppModel::ExactCount::Exact);
-        CHECK_EQ (sink.got[0].count.n, L.m.discoverCount (text (words[19 % 10])));
+        CHECK_EQ (sink.got.back().gen, last);
+        CHECK (sink.got.back().count.state == app::AppModel::ExactCount::Exact);
+        CHECK_EQ (sink.got.back().count.n, L.m.discoverCount (text (words[19 % 10])));
     }
     const auto st = c.stats();
-    sldt::note ("requests / started / delivered / dropped", std::to_string (st.requested) + " / " + std::to_string (st.started) + " / " + std::to_string (st.delivered) + " / " + std::to_string (st.dropped));
+    sldt::note ("requests / started / delivered / dropped / interrupted", std::to_string (st.requested) + " / " + std::to_string (st.started) + " / " + std::to_string (st.delivered) + " / " + std::to_string (st.dropped) + " / " + std::to_string (st.interrupted));
     CHECK_EQ (st.requested, (std::uint64_t) 20);
-    CHECK_EQ (st.delivered, (std::uint64_t) 1);
-    CHECK_EQ (st.started + (st.dropped - (st.started - st.delivered)), (std::uint64_t) 20);   // every request started or was superseded waiting
+    CHECK (st.delivered < 20);                                                 // superseded requests were dropped or interrupted
+    CHECK_EQ (st.delivered, (std::uint64_t) sink.got.size());
 }
 
 // the page connection never waits for a count: page latency while a long count runs stays at its idle level, and a
@@ -111,21 +114,28 @@ TEST (G2aCount, PagesDoNotWaitAndCancelStopsTheCount)
     const auto slow = text ("drums take");
     c.request (slow);
     std::this_thread::sleep_for (std::chrono::milliseconds (5));
+    const bool busyBefore = c.busy();
     const auto during = pageMs();
+    const bool busyAfter = c.busy();
+    CHECK (busyBefore && busyAfter);                                            // G2N-07: the pages really overlapped a count
     sldt::note ("page_p95_idle_ms / during_count_ms / full_count_ms", std::to_string (idle) + " / " + std::to_string (during) + " / " + std::to_string (countMs));
     CHECK (during <= std::max (3 * idle, idle + 50));                           // the page does not wait for the count
     // a long count is interrupted by cancel: quiesce returns promptly, nothing is delivered
+    CHECK (c.quiesce (5000));
     { std::lock_guard<std::mutex> g (sink.mu); sink.got.clear(); }
-    app::AppModel::DiscoverFilter other = text ("keys take"); c.request (other);
+    const auto int0 = c.stats().interrupted;
+    app::AppModel::DiscoverFilter other = text ("keys take"); const auto gen = c.request (other);
     std::this_thread::sleep_for (std::chrono::milliseconds (10));
+    CHECK (c.busy());                                                          // the count is running when it is cancelled
     const auto tq = Clock::now();
     CHECK (c.quiesce (2000));
     const auto qms = msSince (tq);
     sldt::note ("cancel_to_idle_ms", std::to_string (qms));
     CHECK (qms <= 250);
+    CHECK (c.stats().interrupted > int0);                                      // it was interrupted, not finished
     std::this_thread::sleep_for (std::chrono::milliseconds (100));
     std::lock_guard<std::mutex> g (sink.mu);
-    for (auto& r : sink.got) CHECK (r.gen != c.latest());                     // nothing for the cancelled request
+    for (auto& r : sink.got) CHECK (r.gen != gen);                             // nothing for the cancelled request
 }
 
 // the data changes while counting (an owner edit, then an index commit): the number is never delivered as exact; the
@@ -176,13 +186,15 @@ TEST (G2aCount, CloseWithACountInFlightKeepsItsDeadline)
         app::AsyncCounter c (L->m, [&] (const app::AsyncCounter::Result& r) { sink (r); });
         c.request (text ("drums take 7"));
         std::this_thread::sleep_for (std::chrono::milliseconds (10));
+        CHECK (c.busy());                                                      // a count is in flight at the close
         const auto t0 = Clock::now();
         const bool ok = L->m.close (1000);
         const auto ms = msSince (t0);
         sldt::note ("close_ms_with_count_in_flight", std::to_string (ms));
         CHECK (ok); CHECK (ms <= 1000 + 250);
         CHECK (c.quiesce (1000));
+        CHECK (c.stats().interrupted >= 1);                                    // the close interrupted it
     }
     std::lock_guard<std::mutex> g (sink.mu);
-    for (auto& r : sink.got) CHECK (r.count.state != app::AppModel::ExactCount::Exact || r.count.n >= 0);   // no crash, no torn result
+    CHECK (sink.got.empty());                                                  // nothing delivered for it
 }

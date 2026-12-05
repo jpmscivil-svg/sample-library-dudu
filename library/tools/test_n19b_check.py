@@ -20,7 +20,7 @@ RD = "Desired Access: Generic Read, Disposition: Open, Options: Synchronous IO N
 
 def digest_obj(kind, sha=None):
     o = {"kind": kind, "size": 100 if kind == "file" else 0, "created": 1, "written": 2, "changed": 3, "attributes": 32,
-         "file_id": None, "links": 1, "reparse_tag": 0, "object_id": "none", "ea_size": 0, "streams": "::$DATA:100;" if kind == "file" else "-",
+         "file_id": None, "links": 1, "reparse_tag": 0, "object_id": "none", "ea_size": 0, "streams": "::$DATA:100;" if kind == "file" else "",
          "security": "ab" * 32, "short_name": "-", "read_ok": True}
     if kind == "file":
         o["sha256"] = sha or "cd" * 32
@@ -37,12 +37,13 @@ def synthetic(base):
         dig["objects"][r] = o; dig["last_access"][r] = "5"
     us = {"run_id": RID, "journal_id": "77", "start_usn": "1000", "lowest_valid_usn": "10", "objects": 4,
           "frns": {"%032x" % (i + 1): r for i, r in enumerate(objs)}}
-    ue = {"run_id": RID, "journal_id": "77", "start_usn": "1000", "end_usn": "5000", "records_read": 40,
+    ue = {"run_id": RID, "journal_id": "77", "journal_id_now": "77", "start_usn": "1000", "end_usn": "5000", "records_read": 40,
           "records_touching_sources": [{"usn": "1200", "frn": "%032x" % 2, "parent": "%032x" % 1, "name": "a.wav", "reason": 0x80000000, "close_only": True}],
           "offending": 0, "close_only": 1, "verdict": "PASS"}
     S, A = base + "\\Samples", base + "\\AppData"
     rows = [
         ["1", "sld_fullrun.exe", "10", "CreateFile", base + "\\zz-n19b-start-" + RID + ".txt", "SUCCESS", "Desired Access: Generic Write, Disposition: OverwriteIf"],
+        ["1b", "sld_fullrun.exe", "10", "WriteFile", base + "\\zz-n19b-start-" + RID + ".txt", "SUCCESS", "Offset: 0, Length: 5"],
         ["2", "sld_fullrun.exe", "10", "CreateFile", S, "SUCCESS", "Desired Access: Read Data/List Directory, Synchronize, Disposition: Open, Options: Directory, Synchronous IO Non-Alert, Attributes: n/a, ShareMode: Read, Write"],
         ["3", "sld_fullrun.exe", "10", "QueryDirectory", S, "SUCCESS", "Filter: *"],
         ["4", "SampleLibraryDudu.exe", "20", "CreateFile", S + "\\a.wav", "SUCCESS", RD],
@@ -50,9 +51,13 @@ def synthetic(base):
         ["6", "SampleLibraryDudu.exe", "20", "DeviceIoControl", S + "\\a.wav", "SUCCESS", "Control: IOCTL_MOUNTDEV_QUERY_DEVICE_NAME"],
         ["7", "SampleLibraryDudu.exe", "20", "FileSystemControl", S + "\\a.wav", "SUCCESS", "Control: FSCTL_GET_REPARSE_POINT"],
         ["8", "SampleLibraryDudu.exe", "20", "CloseFile", S + "\\a.wav", "SUCCESS", ""],
+        ["8b", "SampleLibraryDudu.exe", "21", "CreateFile", S + "\\d\\b.wav", "SUCCESS", RD],
+        ["8c", "SampleLibraryDudu.exe", "21", "ReadFile", S + "\\d\\b.wav", "SUCCESS", "Offset: 0, Length: 100"],
         ["9", "MsMpEng.exe", "4", "ReadFile", S + "\\d\\b.wav", "SUCCESS", "Offset: 0"],
         ["10", "sld_fullrun.exe", "10", "WriteFile", base + "\\AppData\\index.sqlite-wal", "SUCCESS", "Offset: 0"],
         ["11", "sld_fullrun.exe", "10", "CreateFile", base + "\\zz-n19b-end-" + RID + ".txt", "SUCCESS", "Desired Access: Generic Write, Disposition: OverwriteIf"],
+        ["12", "sld_fullrun.exe", "10", "WriteFile", base + "\\zz-n19b-end-" + RID + ".txt", "SUCCESS", "Offset: 0, Length: 3"],
+        ["13", "sld_fullrun.exe", "10", "CloseFile", base + "\\zz-n19b-end-" + RID + ".txt", "SUCCESS", ""],
     ]
     return {"man": man, "before": dig, "after": copy.deepcopy(dig), "us": us, "ue": ue, "rows": rows, "cols": COLS, "base": base}
 
@@ -66,7 +71,7 @@ def read_real(base, fcsv, fb, fa, fus, fue, fman):
     return {"man": lj(fman), "before": lj(fb), "after": lj(fa), "us": lj(fus), "ue": lj(fue), "rows": r[1:], "cols": r[0], "base": base}
 
 
-def run(ev, tmp, csv_text=None, base=None, drop=None):
+def run(ev, tmp, csv_text=None, base=None, drop=None, raw_after=None):
     os.makedirs(tmp, exist_ok=True)
     paths = {}
     for k in ("man", "before", "after", "us", "ue"):
@@ -74,7 +79,10 @@ def run(ev, tmp, csv_text=None, base=None, drop=None):
         if drop == k:
             continue
         with open(paths[k], "w", encoding="utf-8") as f:
-            json.dump(ev[k], f)
+            if k == "after" and raw_after is not None:
+                f.write(raw_after)
+            else:
+                json.dump(ev[k], f)
     paths["csv"] = os.path.join(tmp, "procmon.csv")
     if drop != "csv":
         if csv_text is None:
@@ -86,6 +94,8 @@ def run(ev, tmp, csv_text=None, base=None, drop=None):
     p = subprocess.run([sys.executable, "-I", CHECKER, base or ev["base"], paths["csv"], paths["before"], paths["after"],
                         paths["us"], paths["ue"], paths["man"], out], capture_output=True, text=True)
     verdict = {0: "PASS", 1: "FAIL", 2: "INVALID"}.get(p.returncode, f"rc{p.returncode}")
+    if p.returncode == 1 and "Traceback" in p.stderr:
+        verdict = "CRASH"                                # G2C-10: a crash is never counted as a caught FAIL
     reasons = [l for l in p.stdout.splitlines() if l.startswith(("INVALID:", "FAIL:"))]
     return verdict, reasons
 
@@ -105,7 +115,7 @@ def sentinel_row(ev, which):
     pa = ci(ev, "Path")
     tag = f"zz-n19b-{which}-"
     hits = [i for i, r in enumerate(ev["rows"]) if len(r) > pa and tag in r[pa].lower()]
-    return hits[0] if which == "start" else hits[-1]
+    return hits[0]                                   # G2C-03: the first row naming it (a real write logs several)
 
 
 def inject(ev, op, detail, proc="SampleLibraryDudu.exe", after_start=True):
@@ -173,7 +183,7 @@ def controls(ev):
     add("procmon no worker records", mut(ev, lambda e: e.__setitem__("rows", [r for r in e["rows"] if r[pn].lower() != "samplelibrarydudu.exe"])), "INVALID")
     add("procmon no worker reads", mut(ev, lambda e: e.__setitem__("rows", [r for r in e["rows"] if not (r[pn].lower() == "samplelibrarydudu.exe" and r[ci(e, "Operation")] == "ReadFile")])), "INVALID")
     add("procmon app operation after the end sentinel", inject(ev, "ReadFile", "Offset: 0", after_start=False), "INVALID")
-    add("procmon unresolved device path", mut(ev, lambda e: e["rows"].insert(s + 1, [r if j != ci(e, "Path") else "\\Device\\HarddiskVolume3\\x" for j, r in enumerate(e["rows"][s])])), "INVALID")
+    add("procmon: an app record on an unrelated device path is not a source", mut(ev, lambda e: e["rows"].insert(s + 1, [r if j != ci(e, "Path") else "\\Device\\HarddiskVolume3\\Windows\\x.dll" for j, r in enumerate(e["rows"][s])])), "PASS")
     add("absent procmon capture", (ev, {"drop": "csv"}), "INVALID")
     add("absent journal end", (ev, {"drop": "ue"}), "INVALID")
     add("injected WriteFile", inject(ev, "WriteFile", "Offset: 0, Length: 4"), "FAIL")
@@ -187,6 +197,44 @@ def controls(ev):
     add("injected unknown control code", inject(ev, "DeviceIoControl", "Control: 0x2d1400"), "FAIL")
     add("injected writable mapping", inject(ev, "CreateFileMapping", "SyncType: SyncTypeCreateSection, PageProtection: PAGE_READWRITE"), "FAIL")
     add("injected write by the host", inject(ev, "WriteFile", "Offset: 0", proc="sld_fullrun.exe"), "FAIL")
+    # SLD-G2a-002 review (G2C-01..17): aliases of the source root, targets in Detail, binding, coverage, robustness
+    src = ev["base"] + "\\Samples"
+    drive, rest = src[:2], src[2:]
+    def write_at(path, op="WriteFile", detail="Offset: 0, Length: 4", proc="SampleLibraryDudu.exe"):
+        e = copy.deepcopy(ev); i = sentinel_row(e, "start") + 1
+        r = list(e["rows"][i - 1]); r[ci(e, "Process Name")] = proc; r[ci(e, "Operation")] = op; r[ci(e, "Path")] = path; r[ci(e, "Detail")] = detail
+        r[ci(e, "PID")] = "20"; r[ci(e, "Result")] = "SUCCESS"
+        e["rows"].insert(i + 1, r); return e
+    parts = rest.strip("\\").split("\\")
+    short = drive + "\\" + "\\".join(parts[:-1] + [parts[-1][:6].upper() + "~1"]) + "\\a.wav"
+    add("alias: stream on the source root", write_at(src + ":evil"), "FAIL")
+    add("alias: index stream of the source root", write_at(src + ":$I30:$INDEX_ALLOCATION", op="SetBasicInformationFile", detail="CreationTime: 0"), "FAIL")
+    add("alias: 8.3 short name", write_at(short), "FAIL")
+    add("alias: UNC admin share", write_at("\\\\localhost\\" + drive[0] + "$" + rest + "\\a.wav"), "FAIL")
+    add("alias: \\\\?\\UNC", write_at("\\\\?\\UNC\\localhost\\" + drive[0] + "$" + rest + "\\a.wav"), "FAIL")
+    add("alias: GLOBALROOT device path", write_at("\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3" + rest + "\\a.wav"), "FAIL")
+    add("alias: device path", write_at("\\Device\\HarddiskVolume3" + rest + "\\a.wav"), "FAIL")
+    add("alias: '..' into the sources", write_at(ev["base"] + "\\AppData\\..\\Samples\\a.wav"), "FAIL")
+    add("alias: trailing dot", write_at(src + ".\\a.wav"), "FAIL")
+    add("rename into the sources (target in Detail)", write_at(ev["base"] + "\\AppData\\x.tmp", op="SetRenameInformationFile", detail="ReplaceIfExists: True, FileName: " + src + "\\a.wav"), "FAIL")
+    add("hard link into the sources (target in Detail)", write_at(ev["base"] + "\\AppData\\x.tmp", op="SetLinkInformationFile", detail="ReplaceIfExists: False, FileName: " + src + "\\new.wav"), "FAIL")
+    add("two controls in Detail (the first is a write)", write_at(src + "\\a.wav", op="FileSystemControl", detail="Control: FSCTL_SET_ZERO_DATA, Note: Control: FSCTL_GET_REPARSE_POINT"), "FAIL")
+    add("read-only mapping without PageProtection (cache sync)", write_at(src + "\\a.wav", op="CreateFileMapping", detail="SyncType: SyncTypeOther"), "PASS")
+    add("duplicate column names", mut(ev, lambda e: (e.__setitem__("cols", e["cols"] + ["Operation"]), e.__setitem__("rows", [r + [r[ci(e, "Operation")]] for r in e["rows"]]))), "INVALID")
+    leaf = ff.replace("/", "\\").split("\\")[-1].lower()
+    add("a source file never in the capture (filtered)", mut(ev, lambda e: e.__setitem__("rows", [r for r in e["rows"] if not r[ci(e, "Path")].replace("/", "\\").lower().endswith("\\" + ff.replace("/", "\\").lower())])), "INVALID")
+    add("writes filtered out (no sentinel WriteFile)", mut(ev, lambda e: e.__setitem__("rows", [r for r in e["rows"] if r[ci(e, "Operation")] != "WriteFile"])), "INVALID")
+    def foreign_host(e):
+        r = list(e["rows"][app_source_rows(e)[0]]); r[ci(e, "PID")] = "999999"; r[ci(e, "Process Name")] = "sld_fullrun.exe"
+        r[ci(e, "Operation")] = "QueryBasicInformationFile"; r[ci(e, "Detail")] = ""
+        e["rows"].insert(sentinel_row(e, "start") + 2, r)
+    add("host-named records from another process", mut(ev, foreign_host), "INVALID")
+    add("digest of another root", mut(ev, lambda e: e["before"].__setitem__("root", e["base"] + "\\Copy")), "INVALID")
+    add("journal references not the digest's file ids", mut(ev, lambda e: e["us"].__setitem__("frns", {("%032x" % (900 + i)): r for i, r in enumerate(e["us"]["frns"].values())})), "INVALID")
+    add("journal measured at the end differs", mut(ev, lambda e: e["ue"].__setitem__("journal_id_now", "78")), "INVALID")
+    add("digest placeholder value with read_ok", mut(ev, lambda e: e["after"]["objects"][ff].__setitem__("security", "-")), "INVALID")
+    add("digest bool as integer", mut(ev, lambda e: e["after"]["objects"][ff].__setitem__("size", True)), "INVALID")
+    add("checker input that crashes a parser (Infinity)", (ev, {"raw_after": '{"objects": {"x": Infinity}}'}), "INVALID")
     return c
 
 

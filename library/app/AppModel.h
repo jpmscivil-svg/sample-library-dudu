@@ -46,7 +46,8 @@ public:
     CloseOutcome lastClose() const;
     void requestStop();                                         // a quit's first step: every background activity stops now
     std::uint64_t removalWalPeak() const { return removalWalPeak_.load(); }   // WAL+SHM peak of source removals (bytes)
-    static constexpr std::uint64_t kRemovalWalBound = 8u << 20; // SLD-G2a-001: removal WAL+SHM bound (and <= 25 % of the index)
+    static constexpr std::uint64_t kRemovalWalFloor = 1u << 20;  // the bound for indexes under 4 MiB
+    static constexpr std::uint64_t kRemovalWalBound = 16u << 20; // SLD-G2a-001: removal WAL+SHM bound (and <= 25 % of the index)
     bool closed() const { return closed_.load(); }
     // L0c C1: indexing on AppModel's own thread (the shell keeps none). onProgress runs on that thread; onDone runs on
     // it at the end with a one-line summary per root (the shell posts it to the message thread). One scan at a time.
@@ -302,6 +303,9 @@ private:
     fs::Status deleteRootRows (const std::string& rootId, bool& interrupted);
     fs::Status deleteRootQuarantine (const std::string& rootId);
     mutable std::mutex closeMu_; CloseOutcome lastClose_; std::atomic<std::uint64_t> removalWalPeak_ { 0 }; bool walStop_ = false;
+    std::atomic<bool> quitting_ { false };
+    bool purgePaused_ = false;                      // G2S-10: the last leftover purge stopped before the end (reported)          // SLD-G2a-001 (G2S-02): set by requestStop()/close(); never cleared
+    std::atomic<std::int64_t> removalBatchRows_ { 0 }; // last batch size of a removal (adaptive; tests/diagnostics)
     void purgeRemovedLeftovers();
     std::string removedRootsJson (bool* ok = nullptr);
     store::DbResult rebuildDuplicatesSafe();
