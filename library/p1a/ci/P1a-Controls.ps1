@@ -37,7 +37,11 @@ function TreeSums([string]$root) {
     foreach ($f in Get-ChildItem -LiteralPath $root -Recurse -Force -Attributes !ReparsePoint) { if (-not $f.PSIsContainer) { $h[$f.FullName.Substring($root.Length)] = (Get-FileHash -LiteralPath $f.FullName).Hash + "|" + $f.LastWriteTimeUtc.Ticks } }
     return (($h.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join "`n")
 }
-function NewPkg([string]$name) { $d = Join-Path $Work "$name\pkg"; New-Item -ItemType Directory -Force (Split-Path $d) | Out-Null; Copy-Item -Recurse $Pkg $d; return $d }
+function NewPkg([string]$name) {   # $script:Pkg: a control's own $pkg would otherwise shadow it (names are case-insensitive)
+    $d = Join-Path $Work "$name\pkg"; New-Item -ItemType Directory -Force (Split-Path $d) | Out-Null; Copy-Item -Recurse $script:Pkg $d
+    if (Test-Path "$d\Trial") { throw "the package copy already has a Trial folder" }
+    return $d
+}
 function RunOwner([string]$pkg, [string[]]$a, [string]$name, [int]$limitMin = 12) {
     $log = Join-Path $Out "$name.txt"
     $args2 = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $pkg 'P1a-Check.ps1')) + $a
@@ -117,7 +121,7 @@ Neg 'N08 incomplete fingerprint: a copied file cannot be read' @('-CiLockFile') 
 Neg 'N09 a file of the copy changes during the session' @('-CiAutoCloseSeconds', '10', '-CiReopenAnswer', 'y', '-CiMutate', 'change') 'the disposable copy CHANGED: 1 changed'
 Neg 'N09b a file is added to the copy during the session' @('-CiAutoCloseSeconds', '10', '-CiReopenAnswer', 'y', '-CiMutate', 'add') 'CHANGED: 0 changed, 1 added'
 Neg 'N10 a junction appears in the copy during the session' @('-CiAutoCloseSeconds', '10', '-CiReopenAnswer', 'y', '-CiMutate', 'junction') 'fingerprint after: incomplete: link or junction inside'
-Neg 'N11 resource budget breached (budgets scaled to 0.1%)' @('-CiBudgetScale', '0.001') 'resources: self-test: budget exceeded'
+Neg 'N11 resource budget breached (budgets scaled to 0.1%)' @('-CiBudgetScale', '0.001') 'resources: (quit )?self-test: budget exceeded'
 Neg 'N11b the owner reports the edits missing on reopen' @('-CiAutoCloseSeconds', '10', '-CiReopenAnswer', 'n') 'reopen check: the owner reports'
 Neg 'N12 -Samples reached through a junction' @() 'reached through a link, junction' { param($c) $real = Join-Path $Work 'N12\real'; New-Item -ItemType Directory -Force $real | Out-Null; New-Item -ItemType Junction -Path (Join-Path $Work 'N12\jn') -Target $real | Out-Null; $c.Args = @('-CopyFrom', $c.Orig, '-Samples', (Join-Path $Work 'N12\jn\copy'), '-SkipBench'); $c.After = { param($c, $r) Expect 'N12 nothing created behind the junction' (@(Get-ChildItem (Join-Path $Work 'N12\real') -Force).Count -eq 0) 'side effects'
         $z = ZipText $c.Pkg; $lk = ZipLeaks $z
@@ -143,7 +147,8 @@ Control 'N15 FAT32 volume is refused' {
     $r = RunOwner $pkg @('-CopyFrom', 'R:\orig', '-Samples', (Join-Path $Work 'N15\copy'), '-SkipBench') 'N15'
     Expect 'N15 FAT32 -CopyFrom refused' ((Result $r.Text) -eq 'STOP' -and $r.Text -match "'FAT32' volume") "exit $($r.Exit)"
     $pkg2 = NewPkg 'N15b'; $o2 = Join-Path $Work 'N15b\orig'; Originals $o2 10
-    $r2 = RunOwner $pkg2 @('-CopyFrom', $o2, '-Samples', 'R:\copy', '-SkipBench') 'N15b'
+    New-Item -ItemType Directory -Force 'R:\copies' | Out-Null
+    $r2 = RunOwner $pkg2 @('-CopyFrom', $o2, '-Samples', 'R:\copies\copy', '-SkipBench') 'N15b'
     Expect 'N15b FAT32 -Samples refused' ((Result $r2.Text) -eq 'STOP' -and $r2.Text -match "'FAT32' volume") "exit $($r2.Exit)"
     Expect 'N15 originals unchanged' ((TreeSums 'R:\orig') -eq $s0) 'originals'
 }
@@ -183,10 +188,10 @@ Control 'P1 full owner path (real benchmark, app opened and closed twice, rollba
     Expect 'P1 verdict CLEAN, exit 0' ((Result $r.Text) -eq 'CLEAN' -and $r.Exit -eq 0) "exit $($r.Exit), result $(Result $r.Text)"
     Expect 'P1 exactly 300 copied, the junction not followed' ($r.Text -match '300 sounds' -and $r.Text -match 'links/junctions not followed: 1' -and @(Get-ChildItem $copy -Recurse -File).Count -eq 300 -and -not (Test-Path (Join-Path $copy 'aaa-junction'))) 'copy count and junction'
     Expect 'P1 benchmark ran and passed its gates' ($r.Text -match '\[PASS   \] benchmark: all 31 budget gates passed') 'bench'
-    Expect 'P1 resources measured against budgets (app sessions, self-tests)' ($r.Text -match '\[PASS   \] resources: app session 1' -and $r.Text -match '\[PASS   \] resources: self-test') 'resources'
+    Expect 'P1 resources measured against budgets (both app sessions, quit self-test)' ($r.Text -match '\[PASS   \] resources: app session 1' -and $r.Text -match '\[PASS   \] resources: app session 2' -and $r.Text -match '\[PASS   \] resources: quit self-test') 'resources'
     $res = if ($z) { $z['resources.txt'] } else { '' }
-    $wseen = 0; if ($res -match 'self-test\|0\|[\d.]+\|\d+\|[\d.]+\|\d+\|(\d+)\|') { $wseen = [int]$Matches[1] }
-    Expect 'P1 worker processes are seen by the monitor (self-test audition worker)' ($wseen -ge 1) "workers seen in self-test: $wseen"
+    $wseen = 0; if ($res -match '(?m)^quit self-test\|0\|[\d.]+\|\d+\|[\d.]+\|\d+\|(\d+)\|') { $wseen = [int]$Matches[1] }
+    Expect 'P1 worker processes are seen by the monitor (quit self-test worker)' ($wseen -ge 1) "workers seen in quit self-test: $wseen"
     $leak = ZipLeaks $z
     Expect 'P1 evidence zip has summary.txt and no work, package or profile path in any file' ($z -and $z.ContainsKey('summary.txt') -and $leak -eq '' -and (($z.Values | Out-String) -match '<PACKAGE>')) "leaks: $leak"
     Expect 'P1 summary lists every required check as PASS and the CI options used' ($z -and $z['summary.txt'] -match 'ci_controls_used: .*CiAutoCloseSeconds' -and $z['summary.txt'] -match 'ci_controls_used: .*CiReopenAnswer' -and $z['summary.txt'] -notmatch '(?m)^(FAIL|SKIPPED) ') 'summary'

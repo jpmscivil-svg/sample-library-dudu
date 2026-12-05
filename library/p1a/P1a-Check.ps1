@@ -12,7 +12,7 @@
 #   4 fingerprint the copy BEFORE (every file hashed; empty/incomplete = STOP)   10 diagnose the app's data folder
 #   5 record the PC                                                              11 fingerprint AFTER; any change = STOP
 #   6 app self-tests (index/audition/keys; quit sequence)                        12 redacted evidence zip
-# Memory of the app and of every worker is sampled once a second in 6, 8 and 9 and compared with the budgets
+# Memory of the app and of every worker is sampled 4 times a second in 6, 8 and 9 and compared with the budgets
 # (app 800 MiB, each worker 512 MiB, at most 2 workers). Every check ends PASS, FAIL or SKIPPED in summary.txt.
 #
 # -Ci* options exist only for the CI control suite (they are recorded in the evidence; never use them in the trial).
@@ -90,6 +90,20 @@ public static class DuduFs {
       return b.ToString() + "|" + fs.ToString() + "|" + serial.ToString("X8") + "-" + i.idxHi.ToString("X8") + i.idxLo.ToString("X8");
     }
   }
+  // CI controls only: what the window X does - WM_CLOSE to the process's top-level window titled exactly <title>
+  public delegate bool EnumProc(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, IntPtr l);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
+  public static int CloseWindowTitled(int pid, string title) {
+    int n = 0;
+    EnumWindows(delegate (IntPtr h, IntPtr l) {
+      uint p; GetWindowThreadProcessId(h, out p);
+      if (p == (uint)pid) { StringBuilder t = new StringBuilder(256); GetWindowTextW(h, t, 256); if (t.ToString() == title) { PostMessageW(h, 0x0010, IntPtr.Zero, IntPtr.Zero); n++; } }
+      return true; }, IntPtr.Zero);
+    return n;
+  }
 }
 '@
 $script:FsOk = $true
@@ -136,7 +150,8 @@ function Fingerprint([string]$root) {
     $rows = @{}; $files = 0; $bytes = [int64]0
     foreach ($e in (Walk $root)) {
         $rel = $e.FullName.Substring($root.Length).TrimStart('\')
-        if ($e.Attributes -band [IO.FileAttributes]::Directory) { $rows[$rel] = "dir|$([int]$e.Attributes)|$($e.CreationTimeUtc.Ticks)|$($e.LastWriteTimeUtc.Ticks)"; continue }
+        $e.Refresh()   # metadata from the object itself: a directory listing can show NTFS's lazily updated copy
+        if ($e.Attributes -band [IO.FileAttributes]::Directory) { $rows[$rel] = "dir|$([int]$e.Attributes)|$($e.CreationTimeUtc.Ticks)"; continue }   # content changes show as added/removed entries
         $sha = [Security.Cryptography.SHA256]::Create()
         $fs = [IO.File]::Open($e.FullName, 'Open', 'Read', 'ReadWrite')
         try { $h = ([BitConverter]::ToString($sha.ComputeHash($fs)) -replace '-', '') } finally { $fs.Dispose() }
@@ -171,7 +186,7 @@ function RunMonitored([string]$file, [string[]]$argList, [string]$stdout, [strin
     $r = [pscustomobject]@{ WmiErrors = 0; Label = $label; Exit = $null; Seconds = 0; UiPeak = [int64]0; WorkerPeak = [int64]0; WorkersMax = 0; WorkersSeen = 0; Samples = 0; TimedOut = $false; CloseSent = $false; CloseSentAt = $null }
     $seen = @{}; $t0 = Get-Date; $closeAt = $null; if ($autoClose -gt 0) { $closeAt = $t0.AddSeconds($autoClose) }
     $first = $true
-    while (-not $p.WaitForExit(1000)) {
+    while (-not $p.WaitForExit(250)) {
         $r.Samples++
         try { $p.Refresh(); if ($p.PeakWorkingSet64 -gt $r.UiPeak) { $r.UiPeak = $p.PeakWorkingSet64 } } catch {}
         $kids = @(); try { $kids = @(([wmisearcher]"SELECT ProcessId, Name, PeakWorkingSetSize FROM Win32_Process WHERE ParentProcessId = $($p.Id)").Get() | Where-Object { $_.Name -ieq 'SampleLibraryDudu.exe' }) } catch { $r.WmiErrors++ }
@@ -181,7 +196,7 @@ function RunMonitored([string]$file, [string[]]$argList, [string]$stdout, [strin
         $first = $false
         if ($closeAt -and (Get-Date) -gt $closeAt) {
             $p.Refresh()
-            if (-not $r.CloseSent -and $p.CloseMainWindow()) { $r.CloseSent = $true; $r.CloseSentAt = Get-Date }
+            if (-not $r.CloseSent -and [DuduFs]::CloseWindowTitled($p.Id, 'Sample Library Dudu') -gt 0) { $r.CloseSent = $true; $r.CloseSentAt = Get-Date }
             if ((-not $r.CloseSent -and (Get-Date) -gt $closeAt.AddSeconds(60)) -or ($r.CloseSent -and (Get-Date) -gt $r.CloseSentAt.AddSeconds(60))) {
                 $r.TimedOut = $true; try { $p.Kill() } catch {}; break                     # CI: no window, or the close was not honoured
             }
@@ -194,8 +209,8 @@ function RunMonitored([string]$file, [string[]]$argList, [string]$stdout, [strin
     return $r
 }
 function ResourceCheck($r) {
-    $d = "app peak $(MiBs $r.UiPeak) MiB (budget $(MiBs $Budget.ui)); workers: max $($r.WorkersMax) at once (budget $($Budget.workers)), $($r.WorkersSeen) seen, peak $(MiBs $r.WorkerPeak) MiB (budget $(MiBs $Budget.worker)); $($r.Samples) samples at 1 s"
-    if ($r.Samples -eq 0) { Check "resources: $($r.Label)" 'SKIPPED' "ended within 1 s, nothing sampled; $d" $false; return }
+    $d = "app peak $(MiBs $r.UiPeak) MiB (budget $(MiBs $Budget.ui)); workers: max $($r.WorkersMax) at once (budget $($Budget.workers)), $($r.WorkersSeen) seen, peak $(MiBs $r.WorkerPeak) MiB (budget $(MiBs $Budget.worker)); $($r.Samples) samples at 0.25 s"
+    if ($r.Samples -eq 0) { Check "resources: $($r.Label)" 'SKIPPED' "ended within 0.25 s, nothing sampled (not passed); $d" $false; return }
     if ($r.WmiErrors -gt 0) { Check "resources: $($r.Label)" 'FAIL' "worker processes could not be listed in $($r.WmiErrors) of $($r.Samples) samples; $d"; return }
     $bad = @()
     if ($r.UiPeak -gt $Budget.ui) { $bad += 'app memory' }
@@ -536,7 +551,7 @@ if ($before) {
 
 # --------------------------------------------------------------------------------------------- 12. evidence zip
 if ($script:Resources.Count) {
-    $rl = @("budgets: app $(MiBs $Budget.ui) MiB, each worker $(MiBs $Budget.worker) MiB, at most $($Budget.workers) workers at once (peak working set; sampled every 1 s - a worker living under 1 s can be missed; the 256 MiB audition cache is inside the app and gated by the benchmark)",
+    $rl = @("budgets: app $(MiBs $Budget.ui) MiB, each worker $(MiBs $Budget.worker) MiB, at most $($Budget.workers) workers at once (peak working set; sampled every 0.25 s - a worker living under 0.25 s can be missed; the 256 MiB audition cache is inside the app and gated by the benchmark)",
             'label|exit|seconds|samples|app_peak_mib|workers_max_at_once|workers_seen|worker_peak_mib')
     foreach ($r in $script:Resources) { $rl += "$($r.Label)|$($r.Exit)|$($r.Seconds)|$($r.Samples)|$(MiBs $r.UiPeak)|$($r.WorkersMax)|$($r.WorkersSeen)|$(MiBs $r.WorkerPeak)" }
     $rl | Set-Content -LiteralPath (Join-Path $Ev 'resources.txt')
