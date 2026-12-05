@@ -3,7 +3,7 @@ rem Sample Library Dudu - P-1a launcher (wrapper revision 2). Opens the app on t
 rem created (Trial\Data). It does not create that folder itself: run the check first.
 setlocal
 set "HERE=%~dp0"
-if not exist "%HERE%Trial\Data\.dudu-trial-created" (
+if not exist "%HERE%Trial\.dudu-trial-Data" (
   echo The trial data folder does not exist yet. Run "Run P-1a check.cmd" first - see P1a-INSTRUCTIONS.txt.
   pause
   exit /b 1

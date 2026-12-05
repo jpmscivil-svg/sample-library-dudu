@@ -161,9 +161,8 @@ Control 'R1 rollback refuses what it cannot positively identify' {
     $sentinel = Join-Path $Work 'R1\sentinel'; New-Item -ItemType Directory -Force $sentinel | Out-Null; Set-Content "$sentinel\precious.txt" 'precious'
     New-Item -ItemType Junction -Path "$pkg\Trial\Data\link-to-sentinel" -Target $sentinel | Out-Null                       # a link inside Data
     $other = Join-Path $Work 'R1\other-assets'; New-Item -ItemType Directory -Force $other | Out-Null; Set-Content "$other\asset.txt" 'asset'
-    Copy-Item "$pkg\Trial\Assets\.dudu-trial-created" "$other\.dudu-trial-created"
     Rename-Item "$pkg\Trial\Assets" 'Assets-moved'; New-Item -ItemType Junction -Path "$pkg\Trial\Assets" -Target $other | Out-Null   # Assets swapped for a link
-    Set-Content "$pkg\Trial\Exports\.dudu-trial-created" 'tampered'                                                          # Exports marker tampered
+    Set-Content "$pkg\Trial\.dudu-trial-Exports" 'tampered'                                                          # Exports marker tampered
     $rb = RunOwner $pkg @('-Rollback') 'R1-rollback'
     Expect 'R1 all three kept, exit 2' ($rb.Exit -eq 2 -and (Test-Path "$pkg\Trial\Data") -and (Test-Path "$pkg\Trial\Exports") -and ($rb.Text -match 'kept Trial\\Data : link or junction inside') -and ($rb.Text -match 'kept Trial\\Assets') -and ($rb.Text -match 'kept Trial\\Exports : marker does not match')) "exit $($rb.Exit)"
     Expect 'R1 link targets untouched' ((Get-Content "$sentinel\precious.txt" -Raw).Trim() -eq 'precious' -and (Get-Content "$other\asset.txt" -Raw).Trim() -eq 'asset') 'targets'

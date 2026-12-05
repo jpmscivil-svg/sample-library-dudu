@@ -41,7 +41,7 @@ $Exe = Join-Path $Here 'SampleLibraryDudu.exe'
 $Bench = Join-Path $Here 'sld_bench.exe'
 $Trial = Join-Path $Here 'Trial'
 $Registry = Join-Path $Trial 'trial-registry.txt'
-$Marker = '.dudu-trial-created'
+function MarkerOf([string]$name) { return (Join-Path $Trial ".dudu-trial-$name") }   # beside the folder: the app refuses a data folder holding anything but its own files
 $Stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $MaxCopy = 300
 $MiB = 1048576
@@ -279,10 +279,10 @@ if ($Rollback) {
         if ($di.Err) { $why = $di.Err }
         elseif (-not (Inside $di.Path $tr.Path)) { $why = 'not inside the Trial folder' }
         elseif ($di.Id -ne $id) { $why = 'not the folder this script created (its identity differs)' }
-        elseif (-not (Test-Path -LiteralPath (Join-Path $d $Marker))) { $why = 'marker missing' }
-        elseif ((Get-Content -LiteralPath (Join-Path $d $Marker) -Raw).Trim() -ne $token) { $why = 'marker does not match' }
+        elseif (-not (Test-Path -LiteralPath (MarkerOf $name))) { $why = 'marker missing' }
+        elseif ((Get-Content -LiteralPath (MarkerOf $name) -Raw).Trim() -ne $token) { $why = 'marker does not match' }
         if ($why) { Write-Host "kept Trial\$name : $why" -ForegroundColor Yellow; $bad++; continue }
-        try { SafeDelete $d; Write-Host "removed Trial\$name" -ForegroundColor Green }
+        try { SafeDelete $d; Remove-Item -LiteralPath (MarkerOf $name) -Force; Write-Host "removed Trial\$name" -ForegroundColor Green }
         catch { Write-Host "kept Trial\$name : $($_.Exception.Message)" -ForegroundColor Yellow; $bad++ }
     }
     Write-Host "Rollback done. Your original sample folder was only read; delete the disposable copy yourself when you no longer need it."
@@ -469,7 +469,7 @@ try {
                 if ($di.Err -or $reg.Count -eq 0 -or $reg[-1].Split('|')[2] -ne $di.Id) { Check 'trial folders' 'FAIL' "Trial\$name exists but was not created by this script (or is a link); move it out of the package folder first"; break }
             } else {
                 New-Item -ItemType Directory -Path $d | Out-Null; $tok = [guid]::NewGuid().ToString('N')
-                Set-Content -LiteralPath (Join-Path $d $Marker) -Value $tok
+                Set-Content -LiteralPath (MarkerOf $name) -Value $tok
                 $ni = Ident $d "Trial\$name"
                 if ($ni.Err) { Check 'trial folders' 'FAIL' $ni.Err; break }
                 Add-Content -LiteralPath $Registry -Value "$name|$tok|$($ni.Id)"
