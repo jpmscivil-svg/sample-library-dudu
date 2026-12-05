@@ -179,10 +179,10 @@ Control 'L1 launcher refuses before the check has created the trial data folder'
 }
 
 # the long one last (real 100k benchmark)
-Control 'P1 full owner path (real benchmark, app opened and closed twice, rollback)' {
+Control 'P1 full owner path (app opened and closed twice, benchmark gates on the accepted exe''s CI bench JSON, rollback)' {
     $pkg = NewPkg 'P1'; $orig = Join-Path $Work 'P1\orig'; Originals $orig 350 -WithJunction; $s0 = TreeSums $orig; $o0 = TreeSums "$orig-outside"
     $copy = Join-Path $Work 'P1\copy'
-    $r = RunOwner $pkg @('-CopyFrom', $orig, '-Samples', $copy, '-CiAutoCloseSeconds', '15', '-CiReopenAnswer', 'y') 'P1-run' 60
+    $r = RunOwner $pkg @('-CopyFrom', $orig, '-Samples', $copy, '-CiAutoCloseSeconds', '15', '-CiReopenAnswer', 'y', '-CiBenchJson', $BenchJson) 'P1-run'
     $z = ZipText $pkg
     Expect 'P1 verdict CLEAN, exit 0' ((Result $r.Text) -eq 'CLEAN' -and $r.Exit -eq 0) "exit $($r.Exit), result $(Result $r.Text)"
     Expect 'P1 exactly 300 copied, the junction not followed' ($r.Text -match '300 sounds' -and $r.Text -match 'links/junctions not followed: 1' -and @(Get-ChildItem $copy -Recurse -File).Count -eq 300 -and -not (Test-Path (Join-Path $copy 'aaa-junction'))) 'copy count and junction'
@@ -194,11 +194,24 @@ Control 'P1 full owner path (real benchmark, app opened and closed twice, rollba
     Expect 'P1 worker processes are seen by the monitor (quit self-test worker)' ($wseen -ge 1) "workers seen in quit self-test: $wseen"
     $leak = ZipLeaks $z
     Expect 'P1 evidence zip has summary.txt and no work, package or profile path in any file' ($z -and $z.ContainsKey('summary.txt') -and $leak -eq '' -and (($z.Values | Out-String) -match '<PACKAGE>')) "leaks: $leak"
-    Expect 'P1 summary lists every required check as PASS and the CI options used' ($z -and $z['summary.txt'] -match 'ci_controls_used: .*CiAutoCloseSeconds' -and $z['summary.txt'] -match 'ci_controls_used: .*CiReopenAnswer' -and $z['summary.txt'] -notmatch '(?m)^FAIL ' -and @([regex]::Matches($z['summary.txt'], '(?m)^SKIPPED (.*?):') | Where-Object { $_.Groups[1].Value -ne 'resources: self-test (optional)' }).Count -eq 0) 'summary (only an unsampled sub-second self-test may be SKIPPED)'
+    Expect 'P1 summary lists every required check as PASS and the CI options used' ($z -and $z['summary.txt'] -match 'ci_controls_used: .*CiAutoCloseSeconds' -and $z['summary.txt'] -match 'ci_controls_used: .*CiReopenAnswer' -and $z['summary.txt'] -match 'ci_controls_used: .*CiBenchJson' -and $z['summary.txt'] -notmatch '(?m)^FAIL ' -and @([regex]::Matches($z['summary.txt'], '(?m)^SKIPPED (.*?):') | Where-Object { $_.Groups[1].Value -ne 'resources: self-test (optional)' }).Count -eq 0) 'summary (only an unsampled sub-second self-test may be SKIPPED)'
     $c0 = TreeSums $copy
     $rb = RunOwner $pkg @('-Rollback') 'P1-rollback'
     Expect 'P1 rollback removes the three trial folders, keeps package, evidence and copy' ($rb.Exit -eq 0 -and -not (Test-Path "$pkg\Trial\Data") -and -not (Test-Path "$pkg\Trial\Assets") -and -not (Test-Path "$pkg\Trial\Exports") -and (Test-Path "$pkg\SampleLibraryDudu.exe") -and (Test-Path "$pkg\Trial\Evidence") -and (TreeSums $copy) -eq $c0) "exit $($rb.Exit)"
     Expect 'P1 originals unchanged (incl. the junction target)' ((TreeSums $orig) -eq $s0 -and (TreeSums "$orig-outside") -eq $o0) 'originals'
+}
+# the real 100k benchmark through the owner script: the wrapper must run it and report its gates faithfully - CLEAN
+# needs all of them, any failed gate must STOP. (Its timing gates depend on the runner; they are recorded, not chosen.)
+Control 'P4 real 100k benchmark through the owner script, verdict follows its gates' {
+    $pkg = NewPkg 'P4'; $orig = Join-Path $Work 'P4\orig'; Originals $orig 10; $s0 = TreeSums $orig
+    $r = RunOwner $pkg @('-CopyFrom', $orig, '-Samples', (Join-Path $Work 'P4\copy'), '-CiSkipGui') 'P4-run' 60
+    $z = ZipText $pkg; $g = if ($z) { [string]$z['bench-gates.txt'] } else { '' }
+    $gp = ([regex]::Matches($g, '(?m)^PASS')).Count; $gf = ([regex]::Matches($g, '(?m)^FAIL')).Count
+    ($g -split "`r?`n" | Where-Object { $_ -like 'FAIL*' }) | ForEach-Object { Write-Host "  | bench gate: $_" }
+    $results.Add("INFO         P4 real benchmark on this runner: $gp of 31 gates passed, $gf failed" + $(if ($gf) { ': ' + (($g -split "`r?`n" | Where-Object { $_ -like 'FAIL*' }) -join '; ') } else { '' }))
+    $consistent = ($gp + $gf -eq 31) -and (($gf -eq 0 -and (Result $r.Text) -eq 'INCOMPLETE' -and $r.Text -match '\[PASS   \] benchmark: all 31') -or ($gf -gt 0 -and (Result $r.Text) -eq 'STOP' -and $r.Text -match "STOP - benchmark: $gf of 31 budget gates failed"))
+    Expect 'P4 the benchmark ran, all 31 gates evaluated, verdict consistent with them' $consistent "gates $gp pass / $gf fail, result $(Result $r.Text)"
+    Expect 'P4 originals unchanged' ((TreeSums $orig) -eq $s0) 'originals'
 }
 $results | Set-Content (Join-Path $Out 'controls.txt')
 Write-Host "`n$($results.Count) results, $bad unexpected"
