@@ -6,13 +6,13 @@
 #   Run P-1a check.cmd -Rollback        removes only the Trial folders this script created and can positively identify
 #
 # Order (it stops at the first failure, says why, and still writes the evidence zip):
-#   1 verify SampleLibraryDudu.exe and sld_bench.exe against PROVENANCE.txt     7 benchmark (100k synthetic files, gated)
-#   2 prove the folders' real identities (no links/junctions, local NTFS only)   8 app session 1: your walkthrough
-#   3 copy <= 300 sounds (originals only read; links in them never followed)     9 app session 2: reopen check
-#   4 fingerprint the copy BEFORE (every file hashed; empty/incomplete = STOP)   10 diagnose the app's data folder
+#   1 verify SampleLibraryDudu.exe and sld_bench.exe against PROVENANCE.txt     7 app session 1: your walkthrough
+#   2 prove the folders' real identities (no links/junctions, local NTFS only)   8 app session 2: reopen check
+#   3 copy <= 300 sounds (originals only read; links in them never followed)     9 diagnose the app's data folder
+#   4 fingerprint the copy BEFORE (every file hashed; empty/incomplete = STOP)   10 (you can leave now) benchmark, gated
 #   5 record the PC                                                              11 fingerprint AFTER; any change = STOP
 #   6 app self-tests (index/audition/keys; quit sequence)                        12 redacted evidence zip
-# Memory of the app and of every worker is sampled 4 times a second in 6, 8 and 9 and compared with the budgets
+# Memory of the app and of every worker is sampled 4 times a second in 6, 7 and 8 and compared with the budgets
 # (app 800 MiB, each worker 512 MiB, at most 2 workers). Every check ends PASS, FAIL or SKIPPED in summary.txt.
 #
 # -Ci* options exist only for the CI control suite (they are recorded in the evidence; never use them in the trial).
@@ -425,40 +425,7 @@ try {
     }
     if (Test-Path -LiteralPath $st) { try { SafeDelete $st } catch { Say "self-test scratch folder kept: $($_.Exception.Message)" 'Yellow' } }
 
-    # --------------------------------------------------------------------------------------------- 7. benchmark
-    if (-not (Stopped)) {
-        $free = 0.0; try { $free = (New-Object IO.DriveInfo ($Here.Substring(0, 1))).AvailableFreeSpace / 1GB } catch {}
-        $ran = $false; $bexit = $null
-        if ($SkipBench) { Check 'benchmark' 'SKIPPED' 'skipped on request (-SkipBench); not passed' $false }
-        elseif ($CiBenchJson -ne '') { Copy-Item -LiteralPath $CiBenchJson (Join-Path $Ev 'bench.json'); $bexit = 0; $ran = $true }
-        elseif (-not (Test-Path -LiteralPath $Bench)) { Check 'benchmark' 'SKIPPED' 'sld_bench.exe not present (bench add-on zip not extracted); not passed' $false }
-        elseif ($free -lt 6) { Check 'benchmark' 'SKIPPED' "needs 6 GB free on the package drive, has $([math]::Round($free, 1)) GB; not passed" $false }
-        else {
-            Say '7. benchmark: 100 000 synthetic files (about 10-30 minutes, unattended)...' 'Cyan'
-            $bd = Join-Path $Trial "Bench-$Stamp"; New-Item -ItemType Directory -Force $bd | Out-Null
-            $bargs = @('--exe', (Q $Exe), '--dir', (Q $bd), '--files', '100000', '--queries', '200'); if ($CiBenchBrokenArgs) { $bargs = @('--dir', (Q $bd)) }
-            $r = RunMonitored $Bench $bargs (Join-Path $Ev 'bench.json') (Join-Path $Ev 'bench-log.txt') 5400 'benchmark'
-            $bexit = $r.Exit; if ($r.TimedOut) { $bexit = 'timeout' }
-            $ran = $true
-            try { SafeDelete $bd } catch { Say "benchmark scratch folder kept: $($_.Exception.Message)" 'Yellow' }
-        }
-        if ($ran) {
-            $bj = $null; try { $bj = Get-Content -LiteralPath (Join-Path $Ev 'bench.json') -Raw | ConvertFrom-Json } catch { $bj = $null }
-            if ("$bexit" -ne '0') { Check 'benchmark' 'FAIL' "sld_bench ended with exit $bexit (bench-log.txt)" $false }
-            elseif (-not $bj) { Check 'benchmark' 'FAIL' 'bench.json missing, empty or not valid JSON' $false }
-            else {
-                $gr = $null; $gerr = ''
-                try { $gr = BenchGates $bj } catch { $gerr = $_.Exception.Message }
-                if (-not $gr) { Check 'benchmark' 'FAIL' "bench.json incomplete: $gerr" $false }
-                else {
-                    $gr.Lines | Set-Content -LiteralPath (Join-Path $Ev 'bench-gates.txt')
-                    if ($gr.Bad -gt 0) { Check 'benchmark' 'FAIL' "$($gr.Bad) of $($gr.Lines.Count) budget gates failed (bench-gates.txt)" $false } else { Check 'benchmark' 'PASS' "all $($gr.Lines.Count) budget gates passed (bench-gates.txt)" $false }
-                }
-            }
-        }
-    }
-
-    # ------------------------------------------------------------------------------------- 8./9. the app sessions
+    # ------------------------------------------------------------------------------------- 7./8. the app sessions
     if (-not (Stopped) -and $CiSkipGui) { Check 'app session 1' 'SKIPPED' 'CI control without GUI'; Check 'reopen check' 'SKIPPED' 'CI control without GUI'; Check 'diagnose' 'SKIPPED' 'CI control without GUI' }
     elseif (-not (Stopped)) {
         if (-not (Test-Path -LiteralPath $Registry)) { New-Item -ItemType File -Path $Registry | Out-Null }
@@ -480,7 +447,7 @@ try {
     if (-not (Stopped) -and -not $CiSkipGui) {
         Check 'trial folders' 'PASS' 'Trial\Data, Trial\Assets, Trial\Exports created and registered by this script (or reused from its earlier run)'
         Write-Host ""
-        Write-Host "8. The app opens now. Walkthrough (about 15 minutes; P1a-INSTRUCTIONS.txt part C):" -ForegroundColor Cyan
+        Write-Host "7. The app opens now. Walkthrough (about 15 minutes; P1a-INSTRUCTIONS.txt part C):" -ForegroundColor Cyan
         Write-Host "   a) Add source folder:  $($samplesId.Path)"
         Write-Host "   b) Set assets folder:  $($dirs.Assets)"
         Write-Host "   c) Add export folder:  $($dirs.Exports)"
@@ -506,17 +473,17 @@ try {
     }
     if (-not (Stopped) -and -not $CiSkipGui) {
         Write-Host ""
-        Write-Host "9. Reopen check: the app opens again. Check your Kit draft and your ratings/tags are still there, then close it." -ForegroundColor Cyan
+        Write-Host "8. Reopen check: the app opens again. Check your Kit draft and your ratings/tags are still there, then close it." -ForegroundColor Cyan
         $r = RunMonitored $Exe @('--data', (Q $dirs.Data)) '' (Join-Path $Ev 'app-session2-stderr.txt') 86400 'app session 2' $CiAutoCloseSeconds
         $ans = $CiReopenAnswer; if ($ans -eq '') { $ans = Read-Host '   Were the Kit draft and your edits still there? (y/n)' }
         if ($r.TimedOut) { Check 'reopen check' 'FAIL' "CI auto-close: the app did not close within 60 s of the request (close sent: $($r.CloseSent))" }
         elseif ($r.Exit -ne 0) { Check 'reopen check' 'FAIL' "the app did not close normally on reopen (exit $($r.Exit))" }
         elseif ($ans -notmatch '^[yY]') { Check 'reopen check' 'FAIL' "the owner reports the Kit draft or edits missing after reopening (answer: $ans)" }
-        else { Check 'reopen check' 'PASS' 'reopened, edits and Kit draft confirmed, closed normally' }
+        else { Check 'reopen check' 'PASS' 'reopened, edits and Kit draft confirmed, closed normally'; Write-Host 'Thank you - the rest runs by itself (benchmark 10-30 min); you can leave the PC.' -ForegroundColor Cyan }
         ResourceCheck $r
     }
 
-    # ------------------------------------------------------------------------------------------------ 10. diagnose
+    # ------------------------------------------------------------------------------------------------- 9. diagnose
     if (-not (Stopped) -and -not $CiSkipGui) {
         if ($CiDamageUserData) { $u = Join-Path $dirs.Data 'userdata.sqlite'; $fsx = [IO.File]::Open($u, 'Open', 'ReadWrite'); $fsx.Write((New-Object byte[] 100), 0, 100); $fsx.Dispose() }
         $r = RunMonitored $Exe @('--diagnose', (Q $dirs.Data)) (Join-Path $Ev 'diagnose.json') (Join-Path $Ev 'diagnose-advice.txt') 300 'diagnose'
@@ -524,6 +491,39 @@ try {
         if ($r.TimedOut -or $r.Exit -ne 0 -or -not $dj -or $dj -notmatch 'sld-diagnosis-1') { Check 'diagnose' 'FAIL' "the app's data folder is not healthy (exit $($r.Exit)); see diagnose.json and diagnose-advice.txt" }
         else { Check 'diagnose' 'PASS' 'both stores readable and consistent' }
     }
+    # -------------------------------------------------------------------------------- 10. benchmark (unattended, after the sessions)
+    if (-not (Stopped)) {
+        $free = 0.0; try { $free = (New-Object IO.DriveInfo ($Here.Substring(0, 1))).AvailableFreeSpace / 1GB } catch {}
+        $ran = $false; $bexit = $null
+        if ($SkipBench) { Check 'benchmark' 'SKIPPED' 'skipped on request (-SkipBench); not passed' $false }
+        elseif ($CiBenchJson -ne '') { Copy-Item -LiteralPath $CiBenchJson (Join-Path $Ev 'bench.json'); $bexit = 0; $ran = $true }
+        elseif (-not (Test-Path -LiteralPath $Bench)) { Check 'benchmark' 'SKIPPED' 'sld_bench.exe not present (bench add-on zip not extracted); not passed' $false }
+        elseif ($free -lt 6) { Check 'benchmark' 'SKIPPED' "needs 6 GB free on the package drive, has $([math]::Round($free, 1)) GB; not passed" $false }
+        else {
+            Say '10. benchmark: 100 000 synthetic files (about 10-30 minutes, unattended)...' 'Cyan'
+            $bd = Join-Path $Trial "Bench-$Stamp"; New-Item -ItemType Directory -Force $bd | Out-Null
+            $bargs = @('--exe', (Q $Exe), '--dir', (Q $bd), '--files', '100000', '--queries', '200'); if ($CiBenchBrokenArgs) { $bargs = @('--dir', (Q $bd)) }
+            $r = RunMonitored $Bench $bargs (Join-Path $Ev 'bench.json') (Join-Path $Ev 'bench-log.txt') 5400 'benchmark'
+            $bexit = $r.Exit; if ($r.TimedOut) { $bexit = 'timeout' }
+            $ran = $true
+            try { SafeDelete $bd } catch { Say "benchmark scratch folder kept: $($_.Exception.Message)" 'Yellow' }
+        }
+        if ($ran) {
+            $bj = $null; try { $bj = Get-Content -LiteralPath (Join-Path $Ev 'bench.json') -Raw | ConvertFrom-Json } catch { $bj = $null }
+            if ("$bexit" -ne '0') { Check 'benchmark' 'FAIL' "sld_bench ended with exit $bexit (bench-log.txt)" $false }
+            elseif (-not $bj) { Check 'benchmark' 'FAIL' 'bench.json missing, empty or not valid JSON' $false }
+            else {
+                $gr = $null; $gerr = ''
+                try { $gr = BenchGates $bj } catch { $gerr = $_.Exception.Message }
+                if (-not $gr) { Check 'benchmark' 'FAIL' "bench.json incomplete: $gerr" $false }
+                else {
+                    $gr.Lines | Set-Content -LiteralPath (Join-Path $Ev 'bench-gates.txt')
+                    if ($gr.Bad -gt 0) { Check 'benchmark' 'FAIL' "$($gr.Bad) of $($gr.Lines.Count) budget gates failed (bench-gates.txt)" $false } else { Check 'benchmark' 'PASS' "all $($gr.Lines.Count) budget gates passed (bench-gates.txt)" $false }
+                }
+            }
+        }
+    }
+
 }
 catch { Check 'script' 'FAIL' "unexpected error: $($_.Exception.Message)" }
 

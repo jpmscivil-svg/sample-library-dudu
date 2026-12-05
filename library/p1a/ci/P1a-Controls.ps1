@@ -186,6 +186,7 @@ Control 'P1 full owner path (real benchmark, app opened and closed twice, rollba
     $z = ZipText $pkg
     Expect 'P1 verdict CLEAN, exit 0' ((Result $r.Text) -eq 'CLEAN' -and $r.Exit -eq 0) "exit $($r.Exit), result $(Result $r.Text)"
     Expect 'P1 exactly 300 copied, the junction not followed' ($r.Text -match '300 sounds' -and $r.Text -match 'links/junctions not followed: 1' -and @(Get-ChildItem $copy -Recurse -File).Count -eq 300 -and -not (Test-Path (Join-Path $copy 'aaa-junction'))) 'copy count and junction'
+    if ($z -and $z['bench-gates.txt']) { ($z['bench-gates.txt'] -split "`r?`n" | Where-Object { $_ -like 'FAIL*' }) | ForEach-Object { Write-Host "  | bench gate: $_" } }
     Expect 'P1 benchmark ran and passed its gates' ($r.Text -match '\[PASS   \] benchmark: all 31 budget gates passed') 'bench'
     Expect 'P1 resources measured against budgets (both app sessions, quit self-test)' ($r.Text -match '\[PASS   \] resources: app session 1' -and $r.Text -match '\[PASS   \] resources: app session 2' -and $r.Text -match '\[PASS   \] resources: quit self-test') 'resources'
     $res = if ($z) { $z['resources.txt'] } else { '' }

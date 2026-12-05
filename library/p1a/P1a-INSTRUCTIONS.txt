@@ -21,9 +21,10 @@ B. THE RUN (one command; the script does the rest)
      The script then, by itself:
        - checks the app and benchmark files against PROVENANCE.txt and proves the three folders are real local NTFS folders
        - copies up to 300 sounds into the new folder (the original is only read) and fingerprints every copied file
-       - records the PC, runs the app's self-tests and a 100 000-file synthetic benchmark (10-30 min; -SkipBench skips it)
+       - records the PC and runs the app's self-tests (a few minutes)
        - opens the app for you (part C), then reopens it once: check your Kit draft and edits are there, close, answer y/n
-       - checks the app's data, fingerprints the copy again, and watches the app's memory throughout
+       - then, unattended (you can leave): checks the app's data, runs a 100 000-file synthetic benchmark (10-30 min;
+         -SkipBench skips it), fingerprints the copy again; it watches the app's memory throughout
   3. It ends with RESULT: CLEAN, INCOMPLETE or STOP. Send me Trial\Evidence\P1a-evidence-<time>.zip whatever the
      result (folder paths in it are replaced; app reports may name single sound files - look inside first).
 
