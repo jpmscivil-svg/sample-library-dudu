@@ -1,0 +1,7 @@
+100644 blob 6fc983b7f3f49100babb967f6f653b9f40085ec7	library/CMakeLists.txt
+040000 tree c762b17bb90ae4d0bb052f8a3471a066989c3bb9	library/app
+040000 tree 0ac5fd0faf9bda51fb686c213c4c7a258f0c242d	library/docs
+040000 tree 6ec4e8702e7cecb64b134906a86c0da7de1ba176	library/src
+040000 tree d4150b57243ea37858c60d6cd48cb50fbd68fb43	library/tests
+040000 tree e2b1e053436449d9e9330a24e7b715048fc179bc	library/third_party
+040000 tree 861eb2109551aa58d1b3cbe3219093564bde0d48	library/tools

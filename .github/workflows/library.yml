@@ -201,6 +201,8 @@ jobs:
           cmake -S library -B build -G "Visual Studio 17 2022" -A x64
           cmake --build build --config Release -- /m
           New-Item -ItemType Directory -Force out | Out-Null
+          # P-1a provenance: the SHA-256 of the product exe right after the build (compared again when it is packaged)
+          (Get-FileHash (Get-ChildItem build -Recurse -Filter SampleLibraryDudu.exe | Select-Object -First 1).FullName -Algorithm SHA256).Hash | Out-File -Encoding ascii out\exe-sha256-at-build.txt
           $T = (Get-ChildItem build -Recurse -Filter sld_tests.exe | Select-Object -First 1).FullName
           $J = (Get-ChildItem build -Recurse -Filter sld_juce_tests.exe | Select-Object -First 1).FullName
           $env:SLD_CI_GATE_PROBE = '1'; & $T --filter CIGate | Out-Null; $probe = $LASTEXITCODE; Remove-Item Env:SLD_CI_GATE_PROBE
@@ -382,6 +384,56 @@ jobs:
           if ($chk -ne 0) { throw "N19 B verdict not PASS ($chk)" }
           if ($ctl -ne 0) { throw "N19 B controls on the real evidence: a control was not caught" }
           if ($bun -ne 0) { throw "N19 B evidence bundle does not reproduce the verdict" }
+      - name: P-1a portable package (the exe every test above ran against)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # product sources are those of the approved candidate 10fea90 (only library/p1a and this step differ)
+          $base = Get-Content library\p1a\BASE-TREE-10fea90.txt | Where-Object { $_ -notmatch "`tlibrary/p1a$" }
+          $now = git ls-tree HEAD library/ | Where-Object { $_ -notmatch "`tlibrary/p1a$" }
+          if (Compare-Object $base $now) { Compare-Object $base $now | Out-Host; throw "product sources differ from 10fea90" }
+          $P = (Get-ChildItem build -Recurse -Filter SampleLibraryDudu.exe | Select-Object -First 1).FullName
+          $B = (Get-ChildItem build -Recurse -Filter sld_bench.exe | Select-Object -First 1).FullName
+          $h = (Get-FileHash $P -Algorithm SHA256).Hash
+          $hb = (Get-Content out\exe-sha256-at-build.txt).Trim()
+          if ($h -ne $hb) { throw "the exe changed after it was built ($hb -> $h)" }
+          $short = $env:GITHUB_SHA.Substring(0, 7)
+          $name = "SampleLibraryDudu-P1a-$short"
+          $d = Join-Path $env:RUNNER_TEMP "p1a\$name"; New-Item -ItemType Directory -Force $d | Out-Null
+          Copy-Item $P, $B $d
+          Copy-Item "library\p1a\P1a-Check.ps1", "library\p1a\P1a-INSTRUCTIONS.txt", "library\p1a\Start Sample Library Dudu.cmd", "library\p1a\Run P-1a check.cmd" $d
+          foreach ($f in Get-ChildItem $d -File | Where-Object { $_.Extension -in '.ps1', '.txt', '.cmd' }) {
+            $t = [IO.File]::ReadAllText($f.FullName) -replace "`r?`n", "`r`n"; [IO.File]::WriteAllText($f.FullName, $t, (New-Object Text.ASCIIEncoding)) }
+          $cxx = (Get-ChildItem build\CMakeFiles -Recurse -Filter CMakeCXXCompiler.cmake | Select-Object -First 1 | Select-String 'set\(CMAKE_CXX_COMPILER_VERSION').Line
+          $prov = @(
+            "product: Sample Library Dudu - portable Windows x64 build for the P-1a owner-PC trial (not an installer; not code-signed)",
+            "exe_sha256: $h",
+            "sld_bench_sha256: $((Get-FileHash $B -Algorithm SHA256).Hash)",
+            "source_commit: $env:GITHUB_SHA",
+            "product_sources: identical to the approved candidate 10fea90e4410d4e2e434744db9d3c317c62260b3 (git ls-tree of library/ equal except library/p1a; checked in this step)",
+            "ci_run: https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID (attempt $env:GITHUB_RUN_ATTEMPT), job windows",
+            "built_with: runner $env:ImageOS $env:ImageVersion; $cxx; JUCE $env:JUCE_COMMIT; static MSVC runtime (no VC++ redistributable needed)",
+            "tested: this exact file ran every Windows test of the run above (sld_tests, sld_juce_tests, selftest, selftest-quit, write monitors, N19 B session, 100k bench); SHA-256 at build = at packaging",
+            "verify: PowerShell> Get-FileHash .\SampleLibraryDudu.exe -Algorithm SHA256   (must equal exe_sha256; the same value is printed in the CI log of the run above)")
+          $prov | Out-File -Encoding ascii (Join-Path $d 'PROVENANCE.txt')
+          $prov | Out-Host
+          # smoke test of the owner's script exactly as shipped (Windows PowerShell 5.1): verify, PC record, self-tests, evidence zip
+          $sm = Join-Path $env:RUNNER_TEMP "p1a-smoke\samples"; New-Item -ItemType Directory -Force $sm | Out-Null
+          python library/tools/make_selftest_wav.py $sm | Out-Null
+          powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $d 'P1a-Check.ps1') -Samples $sm -SkipBench -SkipGui | Tee-Object out\p1a-smoke.txt
+          if (-not (Select-String -Path out\p1a-smoke.txt -Pattern 'RESULT: CLEAN' -Quiet)) { throw "P-1a script smoke test did not end CLEAN" }
+          $ez = Get-ChildItem (Join-Path $d 'Trial\Evidence') -Filter 'P1a-evidence-*.zip'
+          if (-not $ez) { throw "P-1a script made no evidence zip" }
+          Copy-Item $ez.FullName out\p1a-smoke-evidence.zip
+          Remove-Item -Recurse -Force (Join-Path $d 'Trial')
+          Get-ChildItem $d -File | Get-FileHash -Algorithm SHA256 | ForEach-Object { "$($_.Hash)  $(Split-Path $_.Path -Leaf)" } | Out-File -Encoding ascii (Join-Path $d 'SHA256SUMS.txt')
+          Get-Content (Join-Path $d 'SHA256SUMS.txt') | Out-Host
+          New-Item -ItemType Directory -Force out\p1a | Out-Null
+          $zip = "out\p1a\$name.zip"
+          Compress-Archive -Path $d -DestinationPath $zip
+          $zh = (Get-FileHash $zip -Algorithm SHA256).Hash
+          "package $name.zip $((Get-Item $zip).Length) bytes sha256 $zh; exe sha256 $h" | Tee-Object out\p1a\PACKAGE.txt
+          python -c "import base64,hashlib,sys; d=open(sys.argv[1],'rb').read(); print('----- BEGIN P1A PACKAGE %s sha256=%s bytes=%d -----' % (sys.argv[1], hashlib.sha256(d).hexdigest(), len(d))); b=base64.b64encode(d).decode(); [print(b[i:i+120]) for i in range(0, len(b), 120)]; print('----- END P1A PACKAGE -----')" $zip
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: results-windows, path: out }
