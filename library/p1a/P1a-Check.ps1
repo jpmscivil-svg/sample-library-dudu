@@ -224,7 +224,8 @@ if (-not $script:Stop -and -not $SkipGui) {
     $p.WaitForExit()
     $mins = [math]::Round(((Get-Date) - $t0).TotalMinutes, 1)
     Say "   session 1 closed after $mins min, exit code $($p.ExitCode)"
-    if ($p.ExitCode -ne 0) { Fail "The app did not close normally (exit $($p.ExitCode)). See app-session1-stderr.txt." }
+    if ($p.ExitCode -eq 3) { Fail "The app's quit timed out (10 s watchdog, exit 3): it closed itself without finishing. See app-session1-stderr.txt; the reopen step will show what was kept." }
+    elseif ($p.ExitCode -ne 0) { Fail "The app did not close normally (exit $($p.ExitCode)). See app-session1-stderr.txt." }
 }
 if (-not $script:Stop -and -not $SkipGui) {
     Write-Host ""

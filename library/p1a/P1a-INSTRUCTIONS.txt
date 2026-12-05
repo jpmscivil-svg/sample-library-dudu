@@ -30,7 +30,9 @@ C. WHAT TO DO IN THE APP (about 15 minutes; the script prints the folder paths t
   c) Try "Similar" and "Like a file...", open Health.
   d) Kit Builder: assign 4 pads, preview them, export one kit to the export folder.
   e) Optional: drag that kit into REAPER (Sampler Dudu) and check it loads and plays.
-  f) Close the app with the window X.
+  f) Close the app with the window X. Closing waits for running work for at most about 10 seconds: if it cannot
+     finish, the app ends itself (exit code 3) and the script reports STOP. A Kit draft is kept only once it was
+     saved (Kit Builder shows it); the reopen step checks exactly that.
   Write down anything odd (slow, confusing, wrong). Screenshots welcome, especially at your normal display scale.
 
 D. AFTER A CLEAN FIRST RUN (only if you want to, and only within your consent)
