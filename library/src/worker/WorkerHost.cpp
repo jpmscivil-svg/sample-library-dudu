@@ -647,5 +647,9 @@ WorkerPool::Lease& WorkerPool::Lease::operator= (Lease&& o) noexcept
 WorkerPool::Lease::~Lease() { if (pool_ && w_) pool_->release (w_, false); }
 void WorkerPool::Lease::retire() { if (pool_ && w_) pool_->release (w_, true); w_ = nullptr; pool_ = nullptr; serial_ = 0; }
 // tests only: start the process-wide spawner thread so a thread-leak baseline includes it
+#ifdef _WIN32
+void warmSpawnerForTests() {}                                    // no spawner thread on Windows (CreateProcess directly)
+#else
 void warmSpawnerForTests() { Spawner::get().run ([] {}); }
+#endif
 } // namespace sld::worker
