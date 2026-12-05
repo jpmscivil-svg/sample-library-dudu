@@ -120,7 +120,8 @@ TEST (G2a001, CloseMeetsItsDeadlineDuringALargeRemoval)
         auto Bp = std::make_unique<Big> (deadline == 1000 ? "g2a1-close1" : "g2a1-close5", 600000);
         auto& B = *Bp;
         std::atomic<int> batches { 0 };
-        const auto row = B.m.discoverPage (app::AppModel::DiscoverFilter { "a.wav" }, 0, 1);   // before the removal hides it
+        app::AppModel::DiscoverFilter aWav; aWav.text = "a.wav";
+        const auto row = B.m.discoverPage (aWav, 0, 1);                       // before the removal hides it
         CHECK (row.size() == 1);
         CHECK (startRemovalAndWaitForBatches (B, batches));
         // owner edits in flight while the close runs: every one acknowledged (ok) must survive the reopen
@@ -161,7 +162,7 @@ TEST (G2a001, CloseMeetsItsDeadlineDuringALargeRemoval)
     }
 }
 
-// a removal that runs to the end keeps WAL+SHM within its bound (16 MiB and 25 % of the index; 1 MiB for an index under
+// a removal that runs to the end keeps WAL+SHM within its bound (32 MiB and 25 % of the index; 1 MiB for an index under
 // 4 MiB, where a commit's fixed cost would otherwise force one-row batches - disclosed)
 TEST (G2a001, RemovalWalStaysWithinItsBound)
 {

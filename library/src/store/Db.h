@@ -83,6 +83,10 @@ public:
     // SLD-G2a-001: for a DERIVED cache only (the index): the closing connection does not checkpoint, so close() never
     // waits for a large WAL; SQLite recovers the committed WAL at the next open. Never used for user data.
     void setNoCheckpointOnClose();
+    // SLD-G2a-001: for a DERIVED cache only (the index), at a quit: the statement or checkpoint running on this
+    // connection now stops at its next step (SQLITE_INTERRUPT; the transaction rolls back - nothing half-written). Any
+    // thread; never blocks on the connection.
+    void interrupt();
     // bytes of the -wal and -shm files of this database now (0 when absent)
     std::uint64_t walShmBytes() const;
     bool isOpen() const { return db_ != nullptr; }
@@ -191,6 +195,7 @@ private:
     bool closing_ = false;
     std::uint64_t session_ = 0;
     sqlite3* db_ = nullptr;
+    std::mutex liveMu_; sqlite3* live_ = nullptr;        // SLD-G2a-001: what interrupt() may reach (cleared before close)
     std::string path_;
     std::unique_ptr<fs::DirLock> lock_;
     const fs::RootRegistry* reg_ = nullptr;

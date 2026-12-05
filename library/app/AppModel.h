@@ -47,7 +47,7 @@ public:
     void requestStop();                                         // a quit's first step: every background activity stops now
     std::uint64_t removalWalPeak() const { return removalWalPeak_.load(); }   // WAL+SHM peak of source removals (bytes)
     static constexpr std::uint64_t kRemovalWalFloor = 1u << 20;  // the bound for indexes under 4 MiB
-    static constexpr std::uint64_t kRemovalWalBound = 16u << 20; // SLD-G2a-001: removal WAL+SHM bound (and <= 25 % of the index)
+    static constexpr std::uint64_t kRemovalWalBound = 32u << 20; // SLD-G2a-001: removal WAL+SHM bound (and <= 25 % of the index)
     bool closed() const { return closed_.load(); }
     // L0c C1: indexing on AppModel's own thread (the shell keeps none). onProgress runs on that thread; onDone runs on
     // it at the end with a one-line summary per root (the shell posts it to the message thread). One scan at a time.

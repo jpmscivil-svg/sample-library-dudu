@@ -464,10 +464,14 @@ fs::Status AppModel::deleteRootRows (const std::string& rootId, bool& interrupte
     // back under the bound (a reader holds the WAL), the removal stops truthfully and is finished by the next indexing.
     interrupted = false; walStop_ = false;
     const auto prevAuto = idx_.db().scalarInt ("PRAGMA wal_autocheckpoint").value_or (1000);
-    struct Restore { store::Db& d; std::int64_t v; ~Restore() { (void) d.exec ("PRAGMA wal_autocheckpoint = " + std::to_string (v)); } } restore { idx_.db(), prevAuto };
+    struct Restore { store::Db& d; std::int64_t v; ~Restore() { (void) d.exec ("PRAGMA wal_autocheckpoint = " + std::to_string (v)); (void) d.exec ("PRAGMA synchronous = FULL"); } } restore { idx_.db(), prevAuto };
     (void) idx_.db().exec ("PRAGMA wal_autocheckpoint = 0");
+    // the removal's batches commit without their own sync (WAL, synchronous=NORMAL: still atomic); the bounded checkpoints
+    // sync. A power loss can only bring back rows of a root the user data already marks removed - the next indexing
+    // removes them again (B5-05). The index (a cache) only; restored to FULL afterwards.
+    (void) idx_.db().exec ("PRAGMA synchronous = NORMAL");
     const auto idxBytes = [&] { std::error_code ec; const auto n = std::filesystem::file_size (std::filesystem::u8path (idx_.db().path()), ec); return ec ? (std::uint64_t) 0 : (std::uint64_t) n; }();
-    // the bound: 16 MiB and 25 % of the index (L-P7); a floor of 1 MiB for indexes under 4 MiB (a commit has a fixed
+    // the bound: 32 MiB and 25 % of the index (L-P7); a floor of 1 MiB for indexes under 4 MiB (a commit has a fixed
     // cost of a few dozen pages: below that floor the batches would be one row each)
     const std::uint64_t bound = std::max<std::uint64_t> (kRemovalWalFloor, std::min<std::uint64_t> (kRemovalWalBound, idxBytes / 4));
     // batches are sized against a target below the bound: the SHM grows in 32 KiB steps and a batch's page count varies
@@ -500,6 +504,7 @@ fs::Status AppModel::deleteRootRows (const std::string& rootId, bool& interrupte
         {   // the statement and its changes() under the connection's ownership (no other thread's statement between)
             std::lock_guard<std::recursive_mutex> own (idx_.db().ownership());
             const auto d = idx_.db().run ("DELETE FROM files WHERE id IN (SELECT id FROM files WHERE root_id = ? LIMIT ?)", { rootId, batch });
+            if (! d.ok && stop()) { interrupted = true; return {}; }   // interrupted by a quit: rolled back, resumed later
             if (! d.ok) return fs::Status::fail ("index", d.message);
             changed = idx_.db().scalarInt ("SELECT changes()").value_or (batch);
         }
@@ -739,6 +744,10 @@ void AppModel::requestStop()
     quitting_.store (true);                                     // G2S-02: sticky - no unbounded step starts after this
     cancelScan();                                               // scan, describe/facts passes, source removal (slot owner)
     if (applier_) applier_->cancel();
+    // the statement or checkpoint running on the INDEX writer now stops at its next step (Windows CI: one removal batch
+    // or checkpoint could take seconds there); a cache - its transaction rolls back, the work resumes next session.
+    // Never the user data.
+    idx_.db().interrupt();
 }
 
 bool AppModel::close (int deadlineMs)

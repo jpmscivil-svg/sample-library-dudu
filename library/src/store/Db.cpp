@@ -99,6 +99,7 @@ void Db::close()
     { std::unique_lock<std::mutex> g (gateMu_); gateCv_.wait (g, [this] { return unlocked_ == 0; }); }
     std::lock_guard<std::recursive_mutex> own (own_);
     flushDeferred();
+    { std::lock_guard<std::mutex> g (liveMu_); live_ = nullptr; }
     if (db_) sqlite3_close_v2 (db_);
     db_ = nullptr;
     closeIntent();                                             // a late holder of the old Intent can no longer write it
@@ -106,6 +107,12 @@ void Db::close()
     { std::lock_guard<std::mutex> g (gateMu_); closing_ = false; }
     lock_.reset();
     if (snap_) { releaseSnapName (snapName_); snap_.reset(); snapName_.clear(); }
+}
+
+void Db::interrupt()
+{
+    std::lock_guard<std::mutex> g (liveMu_);
+    if (live_) sqlite3_interrupt (live_);
 }
 
 void Db::setNoCheckpointOnClose()
@@ -163,6 +170,7 @@ DbResult Db::open (const fs::RootRegistry& reg, const std::string& rootId, const
         if (! precreate (p + sfx)) { lock_.reset(); return { false, 0, std::string ("sidecar_create_failed") + sfx }; }
     if (auto r = validatedDbPath (reg, rootId, relPath, p); ! r.ok) { lock_.reset(); return r; }   // nothing swapped meanwhile
     const int rc = sqlite3_open_v2 (p.c_str(), &db_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOFOLLOW | SQLITE_OPEN_FULLMUTEX, nullptr);
+    if (rc == SQLITE_OK) { std::lock_guard<std::mutex> g (liveMu_); live_ = db_; }
     if (rc != SQLITE_OK)
     {
         DbResult r { false, rc, db_ ? sqlite3_errmsg (db_) : "open failed" };
