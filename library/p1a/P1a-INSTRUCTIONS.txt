@@ -1,53 +1,48 @@
-SAMPLE LIBRARY DUDU - P-1a TRIAL ON YOUR PC (about 1 hour, mostly unattended)
+SAMPLE LIBRARY DUDU - P-1a FIRST SESSION ON YOUR PC (wrapper revision 2; about 1 hour, mostly unattended)
 
-Before anything: you have agreed to the P-1a consent request (separate message). Nothing below reads your real sample
-folders until step B3, and then only a small disposable COPY. Your originals are never written to.
+This package does ONE thing: a disposable copy of at most 300 sounds from ONE backed-up folder, tested end to end.
+Your original folder is only read (to copy from); the app itself only sees the copy. Larger tests or originals come
+only after I have reviewed this session's evidence and you agree to the next step separately.
+Only start after you have replied "I consent to P-1a as written in N28" (consent request, part 4 of N28).
 
 A. SET UP (5 minutes)
   1. Download both ZIPs (the app package and the "-bench-addon"). For each: right-click > Properties > tick "Unblock"
      > OK (otherwise Windows blocks the scripts).
-  2. Extract both into the same NEW folder outside every sample folder, e.g.  D:\DuduTrial  (each contains the same
-     SampleLibraryDudu-P1a-... folder; the add-on only adds sld_bench.exe - without it the benchmark is skipped).
-     Everything the trial creates stays in that package folder (Trial\...).
-  3. Optional check: open PowerShell in that folder and run  Get-FileHash SampleLibraryDudu.exe
-     It must equal exe_sha256 in PROVENANCE.txt. The check script does this for you anyway.
-  4. Windows may show "Windows protected your PC" (the app is not code-signed): More info > Run anyway.
+  2. Extract both into the same NEW folder on a local NTFS drive, outside every sample folder, e.g.  D:\DuduTrial
+     (each contains the same SampleLibraryDudu-P1a-... folder; the add-on only adds sld_bench.exe).
+  3. Windows may say "Windows protected your PC" (the app is not code-signed): More info > Run anyway.
 
-B. FIRST RUN - DISPOSABLE COPY (the script does almost everything)
-  1. Pick ONE original folder with a few hundred sounds you have backed up (for example a drum folder).
-  2. In the package folder, open a Command Prompt and run (change the two paths):
-        "Run P-1a check.cmd" -Samples "D:\DuduTrial\SampleCopy" -CopyFrom "E:\Samples\Drums" -CopyCount 300
-     It copies 300 sounds into D:\DuduTrial\SampleCopy (reads the original only), then:
-       - verifies the app (SHA-256), records the PC, runs the app's self-tests and the quit test
-       - runs a 100 000-file synthetic benchmark (10-30 min, unattended; add -SkipBench to skip it)
-       - takes a fingerprint of the test folder, then opens the app for you (part C)
-  3. After you close the app it reopens it once: check your Kit draft and edits are still there, close, answer y/n.
-  4. It fingerprints the test folder again. Any change = STOP (red message). Otherwise RESULT: CLEAN.
-  5. Send me Trial\Evidence\P1a-evidence-<time>.zip (folder paths are replaced and changed files appear
-     only as hashes; app reports inside may name single sound files - look inside before you send it).
+B. THE RUN (one command; the script does the rest)
+  1. Pick ONE original folder you have backed up, with at least a few hundred sounds (for example a drum folder).
+     It must be a real local NTFS folder (not a shortcut, network drive, USB stick formatted FAT/exFAT).
+  2. In the package folder open a Command Prompt and run (change the two paths):
+        "Run P-1a check.cmd" -CopyFrom "E:\Samples\Drums" -Samples "D:\DuduTrial\SampleCopy"
+     -Samples must be a NEW (or empty) folder outside the package and outside the original.
+     The script then, by itself:
+       - checks the app and benchmark files against PROVENANCE.txt and proves the three folders are real local NTFS folders
+       - copies up to 300 sounds into the new folder (the original is only read) and fingerprints every copied file
+       - records the PC, runs the app's self-tests and a 100 000-file synthetic benchmark (10-30 min; -SkipBench skips it)
+       - opens the app for you (part C), then reopens it once: check your Kit draft and edits are there, close, answer y/n
+       - checks the app's data, fingerprints the copy again, and watches the app's memory throughout
+  3. It ends with RESULT: CLEAN, INCOMPLETE or STOP. Send me Trial\Evidence\P1a-evidence-<time>.zip whatever the
+     result (folder paths in it are replaced; app reports may name single sound files - look inside first).
 
-C. WHAT TO DO IN THE APP (about 15 minutes; the script prints the folder paths to use)
-  a) "Add source folder..." = the test folder. "Set assets folder..." = Trial\Assets. "Add export folder..." = Trial\Exports
-  b) "Index sources". Then search, filter, audition a few sounds (also with the keyboard), rate, tag, favourite some.
+C. IN THE APP (about 15 minutes; the script prints the exact folder paths)
+  a) "Add source folder..." = the copy folder. "Set assets folder..." = Trial\Assets. "Add export folder..." = Trial\Exports
+  b) "Index sources". Search, filter, audition a few sounds (also with the keyboard), rate, tag, favourite some.
   c) Try "Similar" and "Like a file...", open Health.
   d) Kit Builder: assign 4 pads, preview them, export one kit to the export folder.
   e) Optional: drag that kit into REAPER (Sampler Dudu) and check it loads and plays.
-  f) Close the app with the window X. Closing waits for running work for at most about 10 seconds: if it cannot
-     finish, the app ends itself (exit code 3) and the script reports STOP. A Kit draft is kept only once it was
-     saved (Kit Builder shows it); the reopen step checks exactly that.
-  Write down anything odd (slow, confusing, wrong). Screenshots welcome, especially at your normal display scale.
+  f) Close the app with the window X. Closing waits for running work for at most about 10 seconds; if it cannot finish,
+     the app ends itself (exit code 3) and the script reports STOP. A Kit draft is kept once it was saved.
+  Note anything odd (slow, confusing, wrong). Screenshots welcome, at your normal display scale.
 
-D. AFTER A CLEAN FIRST RUN (only if you want to, and only within your consent)
-  - Bigger test: run again with a larger copy (-CopyCount 3000), or point -Samples at a backed-up original folder
-    (add -MetadataOnly for very large folders: faster fingerprint without content hashes).
-  - Second Windows account (portable test): copy the package folder to that account and run part B again.
+STOP - and tell me - if: the script says STOP (red); the app crashes or will not reopen; anything in the copy or the
+original changes; the PC becomes unusably slow; anything else is unexpected. Do NOT continue to other folders.
 
-STOP RULES - stop and tell me if any of these happen:
-  - the script shows STOP (red), the app crashes or will not reopen, anything in a sample folder changes,
-    the PC becomes unusably slow or memory use explodes, or anything else unexpected.
-ROLLBACK: close the app, then run  "Run P-1a check.cmd" -Rollback  (removes only the Trial\Data, Trial\Assets and
-  Trial\Exports folders the script created) and delete the package folder and the disposable copy. Your originals need
-  nothing - they were only read.
+ROLLBACK: close the app, run  "Run P-1a check.cmd" -Rollback . It removes only the Trial\Data, Trial\Assets and
+Trial\Exports folders the script created and can positively identify (anything else, and anything reached through a
+link, is kept and listed). Then delete the package folder and the disposable copy yourself. The original needs nothing.
 
-NOT IN THIS TRIAL: moving/renaming/deleting files, any change to Sampler Dudu, Kontakt extraction or conversion,
-writing into your library, sending anything off the PC (only the evidence zip you choose to share).
+NOT IN THIS SESSION: your original libraries, more than 300 copied sounds, moving/renaming/deleting files, any change
+to Sampler Dudu, Kontakt extraction or conversion, anything leaving the PC other than the zip you choose to send.

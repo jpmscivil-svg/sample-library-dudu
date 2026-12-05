@@ -1,284 +1,589 @@
-# Sample Library Dudu - P-1a automated check (owner PC). Windows PowerShell 5.1 or later. Offline: no network use.
+# Sample Library Dudu - P-1a automated check (owner PC), wrapper revision 2. Windows PowerShell 5.1. Offline: no network use.
 #
-#   Run P-1a check.cmd -Samples "D:\DuduTrial\SampleCopy"                    the test folder (start with a disposable copy)
-#   Run P-1a check.cmd -Samples "D:\DuduTrial\SampleCopy" -CopyFrom "E:\Samples\Drums" -CopyCount 300
-#                                                                            first copies 300 audio files (read-only on the source)
-#   Run P-1a check.cmd -Samples "E:\Samples" -MetadataOnly                    a very large folder: sizes/times/attributes, no content hashes
-#   Run P-1a check.cmd -SkipBench | -SkipGui | -Rollback
+# FIRST SESSION (the only one this package allows): a disposable copy of at most 300 sounds from ONE backed-up folder
+#   Run P-1a check.cmd -CopyFrom "E:\Samples\Drums" -Samples "D:\DuduTrial\SampleCopy"
+#   (-Samples must be a new or empty folder; -CopyCount 1..300, default 300; -SkipBench skips the ~20 min benchmark)
+#   Run P-1a check.cmd -Rollback        removes only the Trial folders this script created and can positively identify
 #
-# What it does, in order (it stops at the first problem and says why):
-#   1. verifies SampleLibraryDudu.exe against PROVENANCE.txt (SHA-256)          5. digest of the test folder BEFORE (read-only)
-#   2. records the PC (Windows, CPU, RAM, disks, display scale)                 6. opens the app for your walkthrough; waits until you close it
-#   3. app self-tests on synthetic files (incl. the quit sequence)              7. reopens it once to confirm your Kit draft is still there
-#   4. 100k-file synthetic benchmark (~10-30 min; -SkipBench to skip)           8. diagnose + digest AFTER; any change to the test folder = STOP
-#   9. writes Trial\Evidence\P1a-evidence-<time>.zip: folder paths replaced, changed files hashed; review it before sharing
-# It writes ONLY inside this package folder (Trial\...). It never deletes or changes anything in your sample folders.
-# -Rollback removes only the Trial\Data, Trial\Assets, Trial\Exports folders this script created (marked), nothing else.
+# Order (it stops at the first failure, says why, and still writes the evidence zip):
+#   1 verify SampleLibraryDudu.exe and sld_bench.exe against PROVENANCE.txt     7 benchmark (100k synthetic files, gated)
+#   2 prove the folders' real identities (no links/junctions, local NTFS only)   8 app session 1: your walkthrough
+#   3 copy <= 300 sounds (originals only read; links in them never followed)     9 app session 2: reopen check
+#   4 fingerprint the copy BEFORE (every file hashed; empty/incomplete = STOP)   10 diagnose the app's data folder
+#   5 record the PC                                                              11 fingerprint AFTER; any change = STOP
+#   6 app self-tests (index/audition/keys; quit sequence)                        12 redacted evidence zip
+# Memory of the app and of every worker is sampled once a second in 6, 8 and 9 and compared with the budgets
+# (app 800 MiB, each worker 512 MiB, at most 2 workers). Every check ends PASS, FAIL or SKIPPED in summary.txt.
+#
+# -Ci* options exist only for the CI control suite (they are recorded in the evidence; never use them in the trial).
 
 param(
     [string]$Samples = "",
     [string]$CopyFrom = "",
     [int]$CopyCount = 300,
-    [switch]$MetadataOnly,
     [switch]$SkipBench,
-    [switch]$SkipGui,
-    [switch]$Rollback
+    [switch]$Rollback,
+    [switch]$CiSkipGui,
+    [int]$CiAutoCloseSeconds = 0,
+    [string]$CiReopenAnswer = "",
+    [string]$CiBenchJson = "",
+    [switch]$CiBenchBrokenArgs,
+    [double]$CiBudgetScale = 1.0,
+    [ValidateSet('', 'change', 'add', 'junction')][string]$CiMutate = "",
+    [switch]$CiDamageUserData,
+    [switch]$CiLockFile
 )
 
 $ErrorActionPreference = 'Stop'
-$Here = $PSScriptRoot
+Set-StrictMode -Version 2
+$Here = $PSScriptRoot.TrimEnd('\')
 $Exe = Join-Path $Here 'SampleLibraryDudu.exe'
 $Bench = Join-Path $Here 'sld_bench.exe'
 $Trial = Join-Path $Here 'Trial'
-$Stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$Ev = Join-Path $Trial "Evidence\$Stamp"
-$Private = Join-Path $Ev 'private-not-for-sharing'
+$Registry = Join-Path $Trial 'trial-registry.txt'
 $Marker = '.dudu-trial-created'
-$script:Stop = $null
-$script:Summary = New-Object System.Collections.Generic.List[string]
+$Stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$MaxCopy = 300
+$MiB = 1048576
+$Budget = @{ ui = [int64](800 * $MiB * $CiBudgetScale); worker = [int64](512 * $MiB * $CiBudgetScale); workers = 2 }
+$AudioExt = @('.wav', '.wave', '.aif', '.aiff', '.flac')
+$CiUsed = @($PSBoundParameters.Keys | Where-Object { $_ -like 'Ci*' })
 
-function Say([string]$m, [string]$c = 'Gray') { Write-Host $m -ForegroundColor $c; $script:Summary.Add($m) }
-function Fail([string]$m) {
-    $script:Stop = $m
-    Write-Host ""
-    Write-Host "==================== STOP ====================" -ForegroundColor Red
-    Write-Host $m -ForegroundColor Red
-    Write-Host "Do not continue the trial. Send the evidence zip (or this message) to Claude." -ForegroundColor Red
-    Write-Host "==============================================" -ForegroundColor Red
-    $script:Summary.Add("STOP: $m")
+$script:Checks = New-Object System.Collections.Generic.List[object]
+$script:Log = New-Object System.Collections.Generic.List[string]
+$script:Stop = $null
+$script:FsErr = ''
+$script:Copied = 0
+
+function Say([string]$m, [string]$c = 'Gray') { Write-Host $m -ForegroundColor $c; $script:Log.Add($m) }
+function Check([string]$name, [string]$status, [string]$detail, [bool]$required = $true) {
+    $script:Checks.Add([pscustomobject]@{ Name = $name; Status = $status; Detail = $detail; Required = $required })
+    $col = 'Green'; if ($status -eq 'FAIL') { $col = 'Red' } elseif ($status -eq 'SKIPPED') { $col = 'Yellow' } elseif ($status -eq 'INFO') { $col = 'Gray' }
+    Write-Host ("[{0,-7}] {1}: {2}" -f $status, $name, $detail) -ForegroundColor $col
+    if ($status -eq 'FAIL' -and -not $script:Stop) { $script:Stop = "$name - $detail" }
 }
-function TrialDir([string]$name) {
-    $d = Join-Path $Trial $name
-    if (-not (Test-Path $d)) { New-Item -ItemType Directory -Force $d | Out-Null; Set-Content -Path (Join-Path $d $Marker) -Value "created by P1a-Check.ps1 $Stamp" }
-    return $d
+function Stopped { return [bool]$script:Stop }
+
+# ------------------------------------------------------------------------------------------- folder identity (Win32)
+$fsSrc = @'
+using System; using System.Text; using System.Runtime.InteropServices; using Microsoft.Win32.SafeHandles;
+public static class DuduFs {
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  static extern SafeFileHandle CreateFileW(string n, uint a, uint s, IntPtr sa, uint c, uint f, IntPtr t);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  static extern uint GetFinalPathNameByHandleW(SafeFileHandle h, StringBuilder b, uint n, uint f);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  static extern bool GetVolumeInformationByHandleW(SafeFileHandle h, StringBuilder vn, uint vns, out uint serial, out uint maxc, out uint flags, StringBuilder fs, uint fss);
+  [StructLayout(LayoutKind.Sequential)]
+  struct BHFI { public uint attr, c1, c2, a1, a2, w1, w2, vol, sizeHi, sizeLo, links, idxHi, idxLo; }
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool GetFileInformationByHandle(SafeFileHandle h, out BHFI i);
+  // "final path|filesystem|volume serial-file index" of an existing file or folder (links followed by the OS), or throws
+  public static string Identity(string path) {
+    using (SafeFileHandle h = CreateFileW(path, 0x80, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
+      if (h.IsInvalid) throw new Exception("cannot open (error " + Marshal.GetLastWin32Error() + ")");
+      StringBuilder b = new StringBuilder(32768);
+      if (GetFinalPathNameByHandleW(h, b, 32768, 0) == 0) throw new Exception("no final path (error " + Marshal.GetLastWin32Error() + ")");
+      StringBuilder fs = new StringBuilder(64), vn = new StringBuilder(264); uint serial, maxc, flags;
+      if (!GetVolumeInformationByHandleW(h, vn, 264, out serial, out maxc, out flags, fs, 64)) throw new Exception("no volume information (error " + Marshal.GetLastWin32Error() + ")");
+      BHFI i; if (!GetFileInformationByHandle(h, out i)) throw new Exception("no file id (error " + Marshal.GetLastWin32Error() + ")");
+      return b.ToString() + "|" + fs.ToString() + "|" + serial.ToString("X8") + "-" + i.idxHi.ToString("X8") + i.idxLo.ToString("X8");
+    }
+  }
 }
-function Inside([string]$a, [string]$b) {   # is path a inside (or equal to) path b
-    $fa = [IO.Path]::GetFullPath($a).TrimEnd('\') + '\'; $fb = [IO.Path]::GetFullPath($b).TrimEnd('\') + '\'
-    return $fa.StartsWith($fb, [StringComparison]::OrdinalIgnoreCase)
+'@
+$script:FsOk = $true
+try { Add-Type -TypeDefinition $fsSrc -ErrorAction Stop } catch { $script:FsOk = $false; $script:FsErr = $_.Exception.Message }
+
+function Lexical([string]$p) { return [IO.Path]::GetFullPath($p).TrimEnd('\') }
+# Proves a folder's identity: its real (final) path must be the path given - no junction, symbolic link, mount point,
+# SUBST drive or short name anywhere in it - on a local fixed/removable drive formatted NTFS, and not a drive root.
+function Ident([string]$p, [string]$what) {
+    if (-not $script:FsOk) { return @{ Err = "$what : folder identities cannot be checked on this PC ($($script:FsErr))" } }
+    if ($p -like '\\*') { return @{ Err = "$what is a network or device path ($p); only local NTFS folders are allowed" } }
+    $lex = Lexical $p
+    if ($lex.Length -le 2) { return @{ Err = "$what is a whole drive ($lex\); choose a folder" } }
+    if (-not (Test-Path -LiteralPath $lex -PathType Container)) { return @{ Err = "$what not found or not a folder: $lex" } }
+    try { $parts = [DuduFs]::Identity($lex).Split('|') } catch { return @{ Err = "$what : identity not provable: $($_.Exception.Message)" } }
+    $final = $parts[0]
+    if ($final.StartsWith('\\?\UNC\')) { return @{ Err = "$what resolves to a network share" } }
+    if ($final.StartsWith('\\?\')) { $final = $final.Substring(4) }
+    $final = $final.TrimEnd('\')
+    if ($final -ine $lex) { return @{ Err = "$what is reached through a link, junction, mount point, SUBST drive or short name ($lex is not its real path); give the real folder path" } }
+    $dt = [string](New-Object IO.DriveInfo ($final.Substring(0, 1))).DriveType
+    if ($dt -ne 'Fixed' -and $dt -ne 'Removable') { return @{ Err = "$what is on a $dt drive; only local fixed or removable drives are allowed" } }
+    if ($parts[1] -ne 'NTFS') { return @{ Err = "$what is on a '$($parts[1])' volume; this trial supports NTFS only (N19 D)" } }
+    if ((Get-Item -LiteralPath $lex -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { return @{ Err = "$what is itself a link or junction" } }
+    return @{ Path = $final; Id = $parts[2]; Fs = $parts[1]; Err = $null }
+}
+function Inside([string]$a, [string]$b) { return ($a.TrimEnd('\') + '\').StartsWith($b.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) }
+
+# Whole tree of a folder without following anything: the entries, or throws on a link/junction or any error
+function Walk([string]$root) {
+    $out = New-Object System.Collections.Generic.List[object]
+    $stack = New-Object System.Collections.Generic.Stack[string]; $stack.Push($root)
+    while ($stack.Count -gt 0) {
+        $d = $stack.Pop()
+        foreach ($e in (New-Object IO.DirectoryInfo $d).EnumerateFileSystemInfos('*', [IO.SearchOption]::TopDirectoryOnly)) {
+            if ($e.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "link or junction inside the folder: $($e.FullName)" }
+            $out.Add($e)
+            if ($e.Attributes -band [IO.FileAttributes]::Directory) { $stack.Push($e.FullName) }
+        }
+    }
+    return , $out
+}
+function Fingerprint([string]$root) {
+    $rows = @{}; $files = 0; $bytes = [int64]0
+    foreach ($e in (Walk $root)) {
+        $rel = $e.FullName.Substring($root.Length).TrimStart('\')
+        if ($e.Attributes -band [IO.FileAttributes]::Directory) { $rows[$rel] = "dir|$([int]$e.Attributes)|$($e.CreationTimeUtc.Ticks)|$($e.LastWriteTimeUtc.Ticks)"; continue }
+        $sha = [Security.Cryptography.SHA256]::Create()
+        $fs = [IO.File]::Open($e.FullName, 'Open', 'Read', 'ReadWrite')
+        try { $h = ([BitConverter]::ToString($sha.ComputeHash($fs)) -replace '-', '') } finally { $fs.Dispose() }
+        $rows[$rel] = "file|$($e.Length)|$($e.CreationTimeUtc.Ticks)|$($e.LastWriteTimeUtc.Ticks)|$([int]$e.Attributes)|$h"
+        $files++; $bytes += $e.Length
+    }
+    return @{ Rows = $rows; Files = $files; Bytes = $bytes }
+}
+# Deletes a folder this run created (or rollback positively identified); refuses if anything inside is a link/junction
+function SafeDelete([string]$dir) {
+    $null = Walk $dir
+    Remove-Item -LiteralPath $dir -Recurse -Force
 }
 $script:Salt = [guid]::NewGuid().ToString('N')
 function HashText([string]$t) {
     $sha = [Security.Cryptography.SHA256]::Create()
     return ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($script:Salt + $t.ToLowerInvariant()))) -replace '-', '').Substring(0, 16).ToLowerInvariant()
 }
-function Digest([string]$root, [bool]$content) {
-    $rows = @{}
-    $rootFull = [IO.Path]::GetFullPath($root).TrimEnd('\')
-    foreach ($i in (Get-ChildItem -LiteralPath $rootFull -Recurse -Force -ErrorAction Stop)) {
-        $rel = $i.FullName.Substring($rootFull.Length).TrimStart('\')
-        if ($i.PSIsContainer) { $rows[$rel] = "dir|$($i.Attributes)|$($i.CreationTimeUtc.Ticks)"; continue }
-        $h = '-'
-        if ($content) { $h = (Get-FileHash -LiteralPath $i.FullName -Algorithm SHA256).Hash }
-        $rows[$rel] = "file|$($i.Length)|$($i.CreationTimeUtc.Ticks)|$($i.LastWriteTimeUtc.Ticks)|$($i.Attributes)|$h"
-    }
-    return $rows
-}
-function RunExe([string[]]$argList, [string]$outFile, [int]$timeoutSec) {
-    $p = Start-Process -FilePath $Exe -ArgumentList $argList -PassThru -NoNewWindow -RedirectStandardOutput $outFile -RedirectStandardError "$outFile.stderr.txt"
-    $null = $p.Handle
-    if (-not $p.WaitForExit($timeoutSec * 1000)) { try { $p.Kill() } catch {} ; return -999 }
-    return $p.ExitCode
-}
 function Q([string]$s) { return '"' + $s + '"' }
+function MiBs([int64]$b) { return [math]::Round($b / $MiB, 1) }
 
-# ------------------------------------------------------------------------------------------------------------ rollback
-if ($Rollback) {
-    foreach ($n in 'Data', 'Assets', 'Exports') {
-        $d = Join-Path $Trial $n
-        if ((Test-Path $d) -and (Test-Path (Join-Path $d $Marker))) { Remove-Item -LiteralPath $d -Recurse -Force; Write-Host "removed $d" }
-        elseif (Test-Path $d) { Write-Host "kept $d (not created by this script)" -ForegroundColor Yellow }
+# Runs the app (or bench) and samples the peak memory of it and of its worker processes once a second
+function RunMonitored([string]$file, [string[]]$argList, [string]$stdout, [string]$stderr, [int]$timeoutSec, [string]$label, [int]$autoClose = 0, [scriptblock]$onFirstSample = $null) {
+    $sp = @{ FilePath = $file; ArgumentList = $argList; PassThru = $true; RedirectStandardError = $stderr }
+    if ($stdout) { $sp.RedirectStandardOutput = $stdout; $sp.NoNewWindow = $true }
+    $p = Start-Process @sp
+    $null = $p.Handle
+    $r = [pscustomobject]@{ Label = $label; Exit = $null; Seconds = 0; UiPeak = [int64]0; WorkerPeak = [int64]0; WorkersMax = 0; WorkersSeen = 0; Samples = 0; TimedOut = $false; CloseSent = $false }
+    $seen = @{}; $t0 = Get-Date; $closeAt = $null; if ($autoClose -gt 0) { $closeAt = $t0.AddSeconds($autoClose) }
+    $first = $true
+    while (-not $p.WaitForExit(1000)) {
+        $r.Samples++
+        try { $p.Refresh(); if ($p.PeakWorkingSet64 -gt $r.UiPeak) { $r.UiPeak = $p.PeakWorkingSet64 } } catch {}
+        $kids = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($p.Id)" -ErrorAction SilentlyContinue | Where-Object { $_.Name -ieq 'SampleLibraryDudu.exe' })
+        if ($kids.Count -gt $r.WorkersMax) { $r.WorkersMax = $kids.Count }
+        foreach ($k in $kids) { $seen[[string]$k.ProcessId] = 1; $pk = [int64]$k.PeakWorkingSetSize * 1024; if ($pk -gt $r.WorkerPeak) { $r.WorkerPeak = $pk } }
+        if ($first -and $onFirstSample) { & $onFirstSample }
+        $first = $false
+        if ($closeAt -and (Get-Date) -gt $closeAt) {
+            $p.Refresh()
+            if ($p.CloseMainWindow()) { $r.CloseSent = $true; $closeAt = $null }
+            elseif ((Get-Date) -gt $closeAt.AddSeconds(60)) { $r.TimedOut = $true; try { $p.Kill() } catch {}; break }   # CI: no window to close
+        }
+        if (((Get-Date) - $t0).TotalSeconds -gt $timeoutSec) { $r.TimedOut = $true; try { $p.Kill() } catch {}; break }
     }
-    Write-Host "Rollback done. Your sample folders were never written to; nothing there needs undoing."
+    $p.WaitForExit()
+    $r.Exit = $p.ExitCode; $r.Seconds = [math]::Round(((Get-Date) - $t0).TotalSeconds, 1); $r.WorkersSeen = $seen.Count
+    $script:Resources.Add($r)
+    return $r
+}
+function ResourceCheck($r) {
+    $d = "app peak $(MiBs $r.UiPeak) MiB (budget $(MiBs $Budget.ui)); workers: max $($r.WorkersMax) at once (budget $($Budget.workers)), $($r.WorkersSeen) seen, peak $(MiBs $r.WorkerPeak) MiB (budget $(MiBs $Budget.worker)); $($r.Samples) samples at 1 s"
+    if ($r.Samples -eq 0) { Check "resources: $($r.Label)" 'SKIPPED' "ended within 1 s, nothing sampled; $d" $false; return }
+    $bad = @()
+    if ($r.UiPeak -gt $Budget.ui) { $bad += 'app memory' }
+    if ($r.WorkerPeak -gt $Budget.worker) { $bad += 'worker memory' }
+    if ($r.WorkersMax -gt $Budget.workers) { $bad += 'worker count' }
+    if ($bad.Count) { Check "resources: $($r.Label)" 'FAIL' ("budget exceeded (" + ($bad -join ', ') + "): $d") } else { Check "resources: $($r.Label)" 'PASS' $d }
+}
+
+# bench gates: the gates of library/tools/check_budgets.py (owner PCs have no Python); a missing field throws (strict mode)
+function BenchGates($b) {
+    $script:gl = New-Object System.Collections.Generic.List[string]; $script:gbad = 0
+    function G([string]$n, $v, [string]$lim, [bool]$ok) { $script:gl.Add(("{0}  {1}: {2} (limit {3})" -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $n, $v, $lim)); if (-not $ok) { $script:gbad++ } }
+    $idx = [double]$b.LP7_index_bytes_per_file * [double]$b.indexed_files
+    G 'corpus indexed' $b.scan_identified "== $($b.corpus_files)" ($b.scan_completed -eq $true -and [double]$b.scan_identified -eq [double]$b.corpus_files)
+    G 'sources registered' "$($b.add_Src),$($b.add_Src2),$($b.add_Src3)" 'all ok' ($b.add_Src -eq 'ok' -and $b.add_Src2 -eq 'ok' -and $b.add_Src3 -eq 'ok')
+    G 'L-P1 start, warm (ms)' $b.LP1_start_warm_ms '<= 2000' ([double]$b.LP1_start_warm_ms -le 2000)
+    G 'L-P2 filter p95 idle (ms)' $b.LP2_filter_idle_ms.p95 '<= 100' ([double]$b.LP2_filter_idle_ms.p95 -le 100 -and [double]$b.LP2_filter_idle_ms.n -ge 100)
+    G 'L-P2 filter p95 while indexing (ms)' $b.LP2_filter_while_indexing_ms.p95 '<= 200' ([double]$b.LP2_filter_while_indexing_ms.p95 -le 200 -and [double]$b.LP2_filter_while_indexing_ms.n -ge 100)
+    G 'L-P4 audition prefetched p95 (ms)' $b.LP4_audition_prefetched_ms.p95 '<= 30' ([double]$b.LP4_audition_prefetched_ms.p95 -le 30)
+    G 'L-P4 audition not-yet-decoded p95 (ms)' $b.LP4_audition_cold_ms.p95 '<= 80 over >= 20' ([double]$b.LP4_audition_cold_ms.p95 -le 80 -and [double]$b.LP4_audition_cold_ms.n -ge 20)
+    G 'L-P7 index bytes per file' $b.LP7_index_bytes_per_file '<= 1536' ([double]$b.LP7_index_bytes_per_file -le 1536)
+    G 'L-P7 WAL+SHM after indexing (bytes)' $b.LP7_wal_shm_bytes '<= 25% of index' ([double]$b.LP7_wal_shm_bytes -le $idx * 0.25)
+    G 'L-P7 WAL+SHM peak while indexing (bytes)' $b.LP7_wal_shm_peak_while_indexing_bytes '<= 25% of index' ([double]$b.LP7_wal_shm_peak_while_indexing_bytes -le $idx * 0.25)
+    G 'L-P8 UI process (MiB)' $b.LP8_ui_peak_rss_mb "<= $(MiBs $Budget.ui)" ([double]$b.LP8_ui_peak_rss_mb * $MiB -le $Budget.ui)
+    G 'audition cache budget (bytes)' $b.audition_cache_budget '== 256 MiB' ([double]$b.audition_cache_budget -eq 268435456 -and [double]$b.audition_cache_bytes -le [double]$b.audition_cache_budget)
+    G 'worker peak (MiB)' $b.worker_peak_mb "<= $(MiBs $Budget.worker)" ([double]$b.worker_peak_mb -gt 0 -and [double]$b.worker_peak_mb * $MiB -le $Budget.worker)
+    G 'worker cap' $b.worker_cap '== 2' ([double]$b.worker_cap -eq 2)
+    G 'L-P12 cancel takes effect' $b.LP12_cancel_was_running 'true' ($b.LP12_cancel_was_running -eq $true)
+    G 'L-P12 shutdown (ms)' $b.LP12_shutdown_ms '< 2000' ([double]$b.LP12_shutdown_ms -lt 2000)
+    G 'L-P13 idle CPU (%)' $b.LP13_idle_cpu_percent '< 1' ([double]$b.LP13_idle_cpu_percent -lt 1)
+    if ($b.PSObject.Properties.Name -contains 'LP3_similar_ms') {
+        G 'L-P3 similarity p95 (ms)' $b.LP3_similar_ms.p95 '<= 150 over >= 100' ([double]$b.LP3_similar_ms.p95 -le 150 -and [double]$b.LP3_similar_ms.n -ge 100)
+        G 'L-P7 vector bytes per audio' $b.LP7_vector_bytes_per_audio '<= 256' ([double]$b.LP7_vector_bytes_per_audio -le 256)
+        G 'similarity analysis complete' "$($b.describe_analysed)/$($b.descriptors_stored)/$($b.describe_failed)/$($b.describe_remaining)/$($b.describe_errors)" 'analysed == stored > 0, 0 failed, 0 remaining, no error' `
+          ([double]$b.describe_analysed -gt 0 -and [double]$b.describe_analysed -eq [double]$b.descriptors_stored -and [double]$b.describe_failed -eq 0 -and [double]$b.describe_remaining -eq 0 -and $b.describe_errors -eq 'none')
+        G 'similarity queries answered' "$($b.similar_errors)/$($b.similar_short_results)" '0 errors, 0 short' ([double]$b.similar_errors -eq 0 -and [double]$b.similar_short_results -eq 0)
+        G 'L-P3 cold similarity incl. index rebuild (ms)' $b.LP3_similar_cold_ms '<= 2000' ([double]$b.LP3_similar_cold_ms -le 2000)
+        G '50k items tagged' $b.organise_tagged '>= 50000' ([double]$b.organise_tagged -ge 50000)
+        G 'L-P2 rule query p95, 50k tagged (ms)' $b.LP2_rule_query_50k_tagged_ms.p95 '<= 100' ([double]$b.LP2_rule_query_50k_tagged_ms.p95 -le 100 -and [double]$b.LP2_rule_query_50k_tagged_ms.n -ge 100)
+        G 'L-P2 first page cold, background count p95 (ms)' $b.LP2_async_first_page_cold_ms.p95 '<= 100' ([double]$b.LP2_async_first_page_cold_ms.p95 -le 100 -and [double]$b.LP2_async_first_page_cold_ms.n -ge 8)
+        G 'background counts exact and correct' "$($b.LP2_async_count_exact)/$($b.LP2_async_count_wrong)" '8 exact, 0 wrong' ([double]$b.LP2_async_count_exact -eq 8 -and [double]$b.LP2_async_count_wrong -eq 0)
+        G 'rapid view changes: newest count, in order' "$($b.LP2_async_rapid_newest_delivered)/$($b.LP2_async_rapid_in_order)" 'true, true' ($b.LP2_async_rapid_newest_delivered -eq $true -and $b.LP2_async_rapid_in_order -eq $true)
+        G 'L-P2 page p95 during rapid view changes (ms)' $b.LP2_async_rapid_page_ms.p95 '<= 100' ([double]$b.LP2_async_rapid_page_ms.p95 -le 100)
+        G 'L-P2 page p95 while editing + indexing (ms)' $b.LP2_async_busy_page_ms.p95 '<= 200' ([double]$b.LP2_async_busy_page_ms.p95 -le 200 -and [double]$b.LP2_async_busy_page_ms.n -ge 10)
+        G 'count exact once the data is still' $b.LP2_async_after_busy_exact_correct 'true' ($b.LP2_async_after_busy_exact_correct -eq $true)
+        G 'L-P8 UI peak incl. background count (MiB)' $b.LP8_ui_peak_rss_after_async_mb "<= $(MiBs $Budget.ui)" ([double]$b.LP8_ui_peak_rss_after_async_mb * $MiB -le $Budget.ui)
+    }
+    return @{ Lines = $script:gl; Bad = $script:gbad }
+}
+
+# ======================================================================================================== rollback
+if ($Rollback) {
+    Write-Host "Rollback: removes only Trial folders that this script created AND can positively identify." -ForegroundColor Cyan
+    $tr = Ident $Trial 'the Trial folder'
+    if ($tr.Err) { Write-Host "Nothing removed: $($tr.Err)" -ForegroundColor Red; exit 1 }
+    if (-not (Test-Path -LiteralPath $Registry)) { Write-Host "Nothing removed: no trial registry (this script created no folders here)." -ForegroundColor Yellow; exit 0 }
+    $bad = 0
+    foreach ($line in @(Get-Content -LiteralPath $Registry)) {
+        $f = $line.Split('|'); if ($f.Count -ne 3) { continue }
+        $name = $f[0]; $token = $f[1]; $id = $f[2]
+        if ($name -notmatch '^(Data|Assets|Exports)$') { Write-Host "kept $name (not a trial folder name)" -ForegroundColor Yellow; $bad++; continue }
+        $d = Join-Path $Trial $name
+        if (-not (Test-Path -LiteralPath $d)) { Write-Host "already gone: Trial\$name"; continue }
+        $di = Ident $d "Trial\$name"
+        $why = $null
+        if ($di.Err) { $why = $di.Err }
+        elseif (-not (Inside $di.Path $tr.Path)) { $why = 'not inside the Trial folder' }
+        elseif ($di.Id -ne $id) { $why = 'not the folder this script created (its identity differs)' }
+        elseif (-not (Test-Path -LiteralPath (Join-Path $d $Marker))) { $why = 'marker missing' }
+        elseif ((Get-Content -LiteralPath (Join-Path $d $Marker) -Raw).Trim() -ne $token) { $why = 'marker does not match' }
+        if ($why) { Write-Host "kept Trial\$name : $why" -ForegroundColor Yellow; $bad++; continue }
+        try { SafeDelete $d; Write-Host "removed Trial\$name" -ForegroundColor Green }
+        catch { Write-Host "kept Trial\$name : $($_.Exception.Message)" -ForegroundColor Yellow; $bad++ }
+    }
+    Write-Host "Rollback done. Your original sample folder was only read; delete the disposable copy yourself when you no longer need it."
+    if ($bad) { Write-Host "$bad folder(s) kept (see above). Nothing else was touched." -ForegroundColor Yellow; exit 2 }
     exit 0
 }
 
-New-Item -ItemType Directory -Force $Private | Out-Null
-Set-Content (Join-Path $Private 'path-hash-salt.txt') $script:Salt
-Say "Sample Library Dudu P-1a check - $Stamp" 'Cyan'
+# ======================================================================================================== the run
+$tr0 = Ident $Here 'the package folder'
+if (-not $tr0.Err -and (Test-Path -LiteralPath $Trial)) { $tr0 = Ident $Trial 'the Trial folder' }
+if ($tr0.Err) { Write-Host "STOP - $($tr0.Err). Nothing was done." -ForegroundColor Red; exit 1 }
+$Ev = Join-Path $Trial "Evidence\$Stamp"
+$Private = Join-Path $Trial "Evidence\$Stamp-private-not-for-sharing"
+New-Item -ItemType Directory -Force $Ev, $Private | Out-Null
+Set-Content -LiteralPath (Join-Path $Private 'path-hash-salt.txt') -Value $script:Salt
+$script:Resources = New-Object System.Collections.Generic.List[object]
+$samplesId = $null; $fromId = $null; $before = $null; $pk = $null; $dirs = @{}
+Say "Sample Library Dudu P-1a check (wrapper revision 2) - $Stamp" 'Cyan'
+if ($CiUsed.Count) { Say "CI CONTROL RUN - options: $($CiUsed -join ', ')" 'Magenta' }
 
-# ------------------------------------------------------------------------------------------------- 1. exe verification
-$prov = Join-Path $Here 'PROVENANCE.txt'
-if (-not (Test-Path $Exe) -or -not (Test-Path $prov)) { Fail "SampleLibraryDudu.exe or PROVENANCE.txt is missing from $Here" }
-else {
-    $want = ((Get-Content $prov | Where-Object { $_ -match '^exe_sha256:' }) -replace '^exe_sha256:\s*', '').Trim().ToUpperInvariant()
-    $got = (Get-FileHash -LiteralPath $Exe -Algorithm SHA256).Hash
-    Say "exe SHA-256 expected $want"
-    Say "exe SHA-256 actual   $got"
-    if ($want -ne $got) { Fail "The executable is not the approved one (SHA-256 differs). Do not run it." }
-    else { Say "1. executable verified (matches PROVENANCE.txt)" 'Green' }
-    Copy-Item $prov (Join-Path $Ev 'PROVENANCE.txt')
-}
-
-# --------------------------------------------------------------------------------------------- 2. checks on the folders
-if (-not $script:Stop) {
-    if ($Samples -eq '') { Fail "Give the test folder: Run P-1a check.cmd -Samples ""D:\DuduTrial\SampleCopy"" (start with a disposable copy)" }
-    elseif ((Inside $Samples $Here) -or (Inside $Here $Samples)) { Fail "The test folder and this package folder must not contain each other." }
-    elseif ($CopyFrom -ne '' -and ((Inside $Samples $CopyFrom) -or (Inside $CopyFrom $Samples))) { Fail "-Samples (the copy) and -CopyFrom (the original) must be separate folders." }
-}
-if (-not $script:Stop -and $CopyFrom -ne '') {
-    if (-not (Test-Path -LiteralPath $CopyFrom)) { Fail "-CopyFrom folder not found: $CopyFrom" }
-    elseif ((Test-Path -LiteralPath $Samples) -and (Get-ChildItem -LiteralPath $Samples -Force | Select-Object -First 1)) { Fail "-Samples must be a new or empty folder when -CopyFrom is used." }
+try {
+    # ---------------------------------------------------------------------------------------------- 1. executables
+    $prov = Join-Path $Here 'PROVENANCE.txt'
+    if (-not (Test-Path -LiteralPath $Exe) -or -not (Test-Path -LiteralPath $prov)) { Check 'executable verified' 'FAIL' 'SampleLibraryDudu.exe or PROVENANCE.txt is missing' }
     else {
-        Say "copying up to $CopyCount audio files from the original (read-only) into the disposable test folder..."
-        New-Item -ItemType Directory -Force $Samples | Out-Null
-        $src = [IO.Path]::GetFullPath($CopyFrom).TrimEnd('\')
-        $n = 0
-        foreach ($f in (Get-ChildItem -LiteralPath $src -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.wav', '.wave', '.aif', '.aiff', '.flac' })) {
-            if ($n -ge $CopyCount) { break }
-            $dst = Join-Path $Samples ($f.FullName.Substring($src.Length).TrimStart('\'))
-            New-Item -ItemType Directory -Force (Split-Path $dst) | Out-Null
-            Copy-Item -LiteralPath $f.FullName -Destination $dst
-            $n++
+        $pl = @(Get-Content -LiteralPath $prov)
+        $want = ([string](($pl | Where-Object { $_ -match '^exe_sha256:' }) -replace '^exe_sha256:\s*', '')).Trim().ToUpperInvariant()
+        $got = (Get-FileHash -LiteralPath $Exe -Algorithm SHA256).Hash
+        if ($want -and $want -eq $got) { Check 'executable verified' 'PASS' "SHA-256 $got = PROVENANCE.txt" } else { Check 'executable verified' 'FAIL' "SHA-256 $got differs from PROVENANCE.txt ($want): not the approved file, do not run it" }
+        Copy-Item -LiteralPath $prov (Join-Path $Ev 'PROVENANCE.txt')
+        if (Test-Path -LiteralPath $Bench) {
+            $bw = ([string](($pl | Where-Object { $_ -match '^sld_bench_sha256:' }) -replace '^sld_bench_sha256:\s*', '')).Trim().ToUpperInvariant()
+            $bg = (Get-FileHash -LiteralPath $Bench -Algorithm SHA256).Hash
+            if ($bw -and $bw -eq $bg) { Check 'benchmark tool verified' 'PASS' "SHA-256 $bg = PROVENANCE.txt" $false } else { Check 'benchmark tool verified' 'FAIL' "sld_bench.exe SHA-256 $bg differs from PROVENANCE.txt ($bw)" }
         }
-        Say "copied $n files"
+    }
+
+    # ---------------------------------------------------------------------------------------- 2. folder identities
+    if (-not (Stopped)) {
+        $pk = Ident $Here 'the package folder'
+        if ($pk.Err) { Check 'folders proven' 'FAIL' $pk.Err }
+        elseif ($CopyFrom -eq '' -or $Samples -eq '') { Check 'folders proven' 'FAIL' 'give both -CopyFrom (one backed-up sample folder) and -Samples (a new or empty folder for the disposable copy)' }
+        elseif ($CopyCount -lt 1 -or $CopyCount -gt $MaxCopy) { Check 'folders proven' 'FAIL' "-CopyCount must be 1..$MaxCopy (this package allows only a disposable copy of at most $MaxCopy sounds)" }
+        else {
+            $fi = Ident $CopyFrom 'the -CopyFrom folder'
+            $si = $null
+            if (-not $fi.Err) {
+                $sl = Lexical $Samples
+                if (-not (Test-Path -LiteralPath $sl)) {
+                    $par = Ident ([IO.Path]::GetDirectoryName($sl)) 'the folder that will hold -Samples'
+                    if ($par.Err) { $si = $par } elseif ((Inside $par.Path $fi.Path) -or (Inside $par.Path $pk.Path)) { $si = @{ Err = '-Samples must be outside -CopyFrom and outside the package folder' } } else { New-Item -ItemType Directory -Path $sl | Out-Null }
+                }
+                if (-not $si) { $si = Ident $Samples 'the -Samples folder' }
+            }
+            if ($fi.Err) { Check 'folders proven' 'FAIL' $fi.Err }
+            elseif ($si.Err) { Check 'folders proven' 'FAIL' $si.Err }
+            elseif ((Inside $si.Path $fi.Path) -or (Inside $fi.Path $si.Path)) { Check 'folders proven' 'FAIL' '-Samples and -CopyFrom must not contain each other' }
+            elseif ((Inside $si.Path $pk.Path) -or (Inside $pk.Path $si.Path) -or (Inside $fi.Path $pk.Path) -or (Inside $pk.Path $fi.Path)) { Check 'folders proven' 'FAIL' 'the package folder must be separate from -Samples and -CopyFrom' }
+            elseif (@(Get-ChildItem -LiteralPath $si.Path -Force).Count -gt 0) { Check 'folders proven' 'FAIL' '-Samples must be a new or empty folder (it receives the disposable copy)' }
+            else { $samplesId = $si; $fromId = $fi; Check 'folders proven' 'PASS' 'package, original and copy folders: real paths (no links), local NTFS, separate; copy folder empty' }
+        }
+    }
+
+    # ------------------------------------------------------------------------------------------- 3. disposable copy
+    if (-not (Stopped)) {
+        $n = 0; $skippedLinks = 0; $unreadable = 0; $bytes = [int64]0
+        $stack = New-Object System.Collections.Generic.Stack[string]; $stack.Push($fromId.Path)
+        while ($stack.Count -gt 0 -and $n -lt $CopyCount) {
+            $d = $stack.Pop(); $entries = @()
+            try { $entries = @((New-Object IO.DirectoryInfo $d).EnumerateFileSystemInfos('*', [IO.SearchOption]::TopDirectoryOnly) | Sort-Object Name -Descending) } catch { $unreadable++; continue }
+            foreach ($e in $entries) {
+                if ($e.Attributes -band [IO.FileAttributes]::ReparsePoint) { $skippedLinks++; continue }
+                if ($e.Attributes -band [IO.FileAttributes]::Directory) { $stack.Push($e.FullName) }
+            }
+            foreach ($e in ($entries | Sort-Object Name)) {
+                if ($n -ge $CopyCount) { break }
+                if ($e.Attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) { continue }
+                if ($AudioExt -notcontains $e.Extension.ToLowerInvariant()) { continue }
+                $dst = Join-Path $samplesId.Path ($e.FullName.Substring($fromId.Path.Length).TrimStart('\'))
+                $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dst))
+                [IO.File]::Copy($e.FullName, $dst, $false)
+                $n++; $bytes += $e.Length
+            }
+        }
+        $script:Copied = $n
+        $det = "$n sounds ($(MiBs $bytes) MiB) copied (limit $CopyCount); originals only read; links/junctions not followed: $skippedLinks; unreadable folders skipped: $unreadable"
+        if ($n -eq 0) { Check 'disposable copy' 'FAIL' "no audio file was copied - nothing to test ($det)" } else { Check 'disposable copy' 'PASS' $det }
+    }
+
+    # ------------------------------------------------------------------------------------------ 4. fingerprint before
+    if (-not (Stopped)) {
+        $lock = $null; $fpErr = ''
+        if ($CiLockFile) { $lf = @(Get-ChildItem -LiteralPath $samplesId.Path -Recurse -File)[0]; $lock = [IO.File]::Open($lf.FullName, 'Open', 'ReadWrite', 'None') }
+        try { $before = Fingerprint $samplesId.Path } catch { $before = $null; $fpErr = $_.Exception.Message } finally { if ($lock) { $lock.Dispose() } }
+        if (-not $before) { Check 'fingerprint before' 'FAIL' "incomplete: $fpErr" }
+        elseif ($before.Files -eq 0) { $before = $null; Check 'fingerprint before' 'FAIL' 'empty: no files in the copy' }
+        elseif ($before.Files -ne $script:Copied) { Check 'fingerprint before' 'FAIL' "incomplete: $($before.Files) files fingerprinted, $($script:Copied) copied" }
+        else { Check 'fingerprint before' 'PASS' "$($before.Files) files ($(MiBs $before.Bytes) MiB) hashed with SHA-256, $($before.Rows.Count) objects" }
+    }
+
+    # ---------------------------------------------------------------------------------------------- 5. the PC
+    if (-not (Stopped)) {
+        $os = Get-CimInstance Win32_OperatingSystem; $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+        $envLines = @("windows: $($os.Caption) $($os.Version) build $($os.BuildNumber)", "cpu: $($cpu.Name) cores $($cpu.NumberOfCores) threads $($cpu.NumberOfLogicalProcessors)",
+                      "ram_gib: $([math]::Round($os.TotalVisibleMemorySize / 1MB, 1))", "powershell: $($PSVersionTable.PSVersion) $($ExecutionContext.SessionState.LanguageMode)")
+        try { foreach ($v in Get-Volume -ErrorAction Stop | Where-Object { $_.DriveLetter }) { $envLines += "volume $($v.DriveLetter): $($v.FileSystemType) $($v.DriveType) size_gib $([math]::Round($v.Size / 1GB, 1)) free_gib $([math]::Round($v.SizeRemaining / 1GB, 1))" } } catch { $envLines += 'volumes: unavailable' }
+        try { $envLines += "display_scale_percent: $([math]::Round((Get-ItemProperty 'HKCU:\Control Panel\Desktop\WindowMetrics' -Name AppliedDPI -ErrorAction Stop).AppliedDPI / 96 * 100))" } catch { $envLines += 'display_scale_percent: unknown' }
+        try { $envLines += "defender_realtime: $((Get-MpComputerStatus -ErrorAction Stop).RealTimeProtectionEnabled)" } catch { $envLines += 'defender_realtime: unknown' }
+        $envLines += "folders: copy $($samplesId.Fs), original $($fromId.Fs), package $($pk.Fs)"
+        $envLines | Set-Content -LiteralPath (Join-Path $Ev 'env.txt')
+        Check 'PC recorded' 'PASS' 'env.txt' $false
+    }
+
+    # ------------------------------------------------------------------------------------------- 6. app self-tests
+    $st = Join-Path $Trial "Selftest-$Stamp"
+    if (-not (Stopped)) {
+        New-Item -ItemType Directory -Force "$st\src", "$st\qsrc" | Out-Null
+        $nS = 4800; $wb = New-Object byte[] (44 + 2 * $nS)
+        [Text.Encoding]::ASCII.GetBytes('RIFF').CopyTo($wb, 0); [BitConverter]::GetBytes([int](36 + 2 * $nS)).CopyTo($wb, 4)
+        [Text.Encoding]::ASCII.GetBytes('WAVEfmt ').CopyTo($wb, 8); [BitConverter]::GetBytes([int]16).CopyTo($wb, 16)
+        [BitConverter]::GetBytes([int16]1).CopyTo($wb, 20); [BitConverter]::GetBytes([int16]1).CopyTo($wb, 22)
+        [BitConverter]::GetBytes([int]48000).CopyTo($wb, 24); [BitConverter]::GetBytes([int]96000).CopyTo($wb, 28)
+        [BitConverter]::GetBytes([int16]2).CopyTo($wb, 32); [BitConverter]::GetBytes([int16]16).CopyTo($wb, 34)
+        [Text.Encoding]::ASCII.GetBytes('data').CopyTo($wb, 36); [BitConverter]::GetBytes([int](2 * $nS)).CopyTo($wb, 40)
+        for ($i = 0; $i -lt $nS; $i++) { [BitConverter]::GetBytes([int16]([math]::Sin($i * 0.0577) * 12000)).CopyTo($wb, 44 + 2 * $i) }
+        [IO.File]::WriteAllBytes("$st\src\selftest-tone.wav", $wb); [IO.File]::WriteAllBytes("$st\qsrc\selftest-tone.wav", $wb)
+        $r = RunMonitored $Exe @('--selftest', (Q "$st\data"), (Q "$st\src")) (Join-Path $Ev 'selftest.json') (Join-Path $Ev 'selftest-stderr.txt') 300 'self-test'
+        $j = ''; if (Test-Path -LiteralPath (Join-Path $Ev 'selftest.json')) { $j = [string](Get-Content -LiteralPath (Join-Path $Ev 'selftest.json') -Raw) }
+        if ($r.TimedOut -or $r.Exit -ne 0 -or $j -notmatch '"ok":true' -or $j -notmatch '"audition":"ok"' -or $j -notmatch '"keys":"ok"') { Check 'app self-test' 'FAIL' "exit $($r.Exit), timed out $($r.TimedOut); see selftest.json" }
+        else { Check 'app self-test' 'PASS' 'index, Discover, audition worker, keyboard flow' }
+        ResourceCheck $r
+    }
+    if (-not (Stopped)) {
+        $r = RunMonitored $Exe @('--selftest-quit', (Q "$st\qdata"), (Q "$st\qsrc")) (Join-Path $Ev 'selftest-quit.json') (Join-Path $Ev 'selftest-quit-stderr.txt') 120 'quit self-test'
+        $j = ''; if (Test-Path -LiteralPath (Join-Path $Ev 'selftest-quit.json')) { $j = [string](Get-Content -LiteralPath (Join-Path $Ev 'selftest-quit.json') -Raw) }
+        if ($r.TimedOut -or $r.Exit -ne 0 -or $j -notmatch '"complete":true') { Check 'quit self-test' 'FAIL' "exit $($r.Exit) (3 = quit watchdog), timed out $($r.TimedOut); see selftest-quit.json" }
+        else { $ms = ''; if ($j -match '"ms":(\d+)') { $ms = $Matches[1] }; Check 'quit self-test' 'PASS' "quit with a 300k-row removal running completed in $ms ms" }
+        ResourceCheck $r
+    }
+    if (Test-Path -LiteralPath $st) { try { SafeDelete $st } catch { Say "self-test scratch folder kept: $($_.Exception.Message)" 'Yellow' } }
+
+    # --------------------------------------------------------------------------------------------- 7. benchmark
+    if (-not (Stopped)) {
+        $free = 0.0; try { $free = (New-Object IO.DriveInfo ($Here.Substring(0, 1))).AvailableFreeSpace / 1GB } catch {}
+        $ran = $false; $bexit = $null
+        if ($SkipBench) { Check 'benchmark' 'SKIPPED' 'skipped on request (-SkipBench); not passed' $false }
+        elseif ($CiBenchJson -ne '') { Copy-Item -LiteralPath $CiBenchJson (Join-Path $Ev 'bench.json'); $bexit = 0; $ran = $true }
+        elseif (-not (Test-Path -LiteralPath $Bench)) { Check 'benchmark' 'SKIPPED' 'sld_bench.exe not present (bench add-on zip not extracted); not passed' $false }
+        elseif ($free -lt 6) { Check 'benchmark' 'SKIPPED' "needs 6 GB free on the package drive, has $([math]::Round($free, 1)) GB; not passed" $false }
+        else {
+            Say '7. benchmark: 100 000 synthetic files (about 10-30 minutes, unattended)...' 'Cyan'
+            $bd = Join-Path $Trial "Bench-$Stamp"; New-Item -ItemType Directory -Force $bd | Out-Null
+            $bargs = @('--exe', (Q $Exe), '--dir', (Q $bd), '--files', '100000', '--queries', '200'); if ($CiBenchBrokenArgs) { $bargs = @('--dir', (Q $bd)) }
+            $r = RunMonitored $Bench $bargs (Join-Path $Ev 'bench.json') (Join-Path $Ev 'bench-log.txt') 5400 'benchmark'
+            $bexit = $r.Exit; if ($r.TimedOut) { $bexit = 'timeout' }
+            $ran = $true
+            try { SafeDelete $bd } catch { Say "benchmark scratch folder kept: $($_.Exception.Message)" 'Yellow' }
+        }
+        if ($ran) {
+            $bj = $null; try { $bj = Get-Content -LiteralPath (Join-Path $Ev 'bench.json') -Raw | ConvertFrom-Json } catch { $bj = $null }
+            if ("$bexit" -ne '0') { Check 'benchmark' 'FAIL' "sld_bench ended with exit $bexit (bench-log.txt)" $false }
+            elseif (-not $bj) { Check 'benchmark' 'FAIL' 'bench.json missing, empty or not valid JSON' $false }
+            else {
+                $gr = $null; $gerr = ''
+                try { $gr = BenchGates $bj } catch { $gerr = $_.Exception.Message }
+                if (-not $gr) { Check 'benchmark' 'FAIL' "bench.json incomplete: $gerr" $false }
+                else {
+                    $gr.Lines | Set-Content -LiteralPath (Join-Path $Ev 'bench-gates.txt')
+                    if ($gr.Bad -gt 0) { Check 'benchmark' 'FAIL' "$($gr.Bad) of $($gr.Lines.Count) budget gates failed (bench-gates.txt)" $false } else { Check 'benchmark' 'PASS' "all $($gr.Lines.Count) budget gates passed (bench-gates.txt)" $false }
+                }
+            }
+        }
+    }
+
+    # ------------------------------------------------------------------------------------- 8./9. the app sessions
+    if (-not (Stopped) -and $CiSkipGui) { Check 'app session 1' 'SKIPPED' 'CI control without GUI'; Check 'reopen check' 'SKIPPED' 'CI control without GUI'; Check 'diagnose' 'SKIPPED' 'CI control without GUI' }
+    elseif (-not (Stopped)) {
+        if (-not (Test-Path -LiteralPath $Registry)) { New-Item -ItemType File -Path $Registry | Out-Null }
+        foreach ($name in 'Data', 'Assets', 'Exports') {
+            $d = Join-Path $Trial $name; $reg = @(Get-Content -LiteralPath $Registry | Where-Object { $_ -like "$name|*" })
+            if (Test-Path -LiteralPath $d) {
+                $di = Ident $d "Trial\$name"
+                if ($di.Err -or $reg.Count -eq 0 -or $reg[-1].Split('|')[2] -ne $di.Id) { Check 'trial folders' 'FAIL' "Trial\$name exists but was not created by this script (or is a link); move it out of the package folder first"; break }
+            } else {
+                New-Item -ItemType Directory -Path $d | Out-Null; $tok = [guid]::NewGuid().ToString('N')
+                Set-Content -LiteralPath (Join-Path $d $Marker) -Value $tok
+                $ni = Ident $d "Trial\$name"
+                if ($ni.Err) { Check 'trial folders' 'FAIL' $ni.Err; break }
+                Add-Content -LiteralPath $Registry -Value "$name|$tok|$($ni.Id)"
+            }
+            $dirs[$name] = $d
+        }
+    }
+    if (-not (Stopped) -and -not $CiSkipGui) {
+        Check 'trial folders' 'PASS' 'Trial\Data, Trial\Assets, Trial\Exports created and registered by this script (or reused from its earlier run)'
+        Write-Host ""
+        Write-Host "8. The app opens now. Walkthrough (about 15 minutes; P1a-INSTRUCTIONS.txt part C):" -ForegroundColor Cyan
+        Write-Host "   a) Add source folder:  $($samplesId.Path)"
+        Write-Host "   b) Set assets folder:  $($dirs.Assets)"
+        Write-Host "   c) Add export folder:  $($dirs.Exports)"
+        Write-Host "   d) Index, then search / filter / audition (keyboard too), rate, tag, favourite"
+        Write-Host "   e) Similar / Like a file, Health; Kit Builder: 4 pads, preview, export one kit to the export folder"
+        Write-Host "   f) Optional: drag the exported kit into REAPER / Sampler Dudu"
+        Write-Host "   g) Close the app with the window X (it may take up to ~10 s). This script waits."
+        $mutate = $null
+        if ($CiMutate -ne '') {
+            $mp = $samplesId.Path; $mk = $CiMutate
+            $mutate = {
+                if ($mk -eq 'change') { $f = @(Get-ChildItem -LiteralPath $mp -Recurse -File)[0]; [IO.File]::AppendAllText($f.FullName, 'x') }
+                elseif ($mk -eq 'add') { Set-Content -LiteralPath (Join-Path $mp 'added-during-session.txt') -Value 'x' }
+                else { New-Item -ItemType Junction -Path (Join-Path $mp 'junction-during-session') -Target $env:TEMP | Out-Null }
+            }.GetNewClosure()
+        }
+        $s1 = RunMonitored $Exe @('--data', (Q $dirs.Data)) '' (Join-Path $Ev 'app-session1-stderr.txt') 86400 'app session 1' $CiAutoCloseSeconds $mutate
+        if ($s1.Exit -eq 3) { Check 'app session 1' 'FAIL' "quit timed out after $($s1.Seconds) s: the 10 s watchdog ended the app (exit 3)" }
+        elseif ($s1.Exit -ne 0) { Check 'app session 1' 'FAIL' "the app did not close normally (exit $($s1.Exit), $($s1.Seconds) s)" }
+        else { Check 'app session 1' 'PASS' "closed normally after $([math]::Round($s1.Seconds / 60, 1)) min" }
+        ResourceCheck $s1
+    }
+    if (-not (Stopped) -and -not $CiSkipGui) {
+        Write-Host ""
+        Write-Host "9. Reopen check: the app opens again. Check your Kit draft and your ratings/tags are still there, then close it." -ForegroundColor Cyan
+        $r = RunMonitored $Exe @('--data', (Q $dirs.Data)) '' (Join-Path $Ev 'app-session2-stderr.txt') 86400 'app session 2' $CiAutoCloseSeconds
+        $ans = $CiReopenAnswer; if ($ans -eq '') { $ans = Read-Host '   Were the Kit draft and your edits still there? (y/n)' }
+        if ($r.Exit -ne 0) { Check 'reopen check' 'FAIL' "the app did not close normally on reopen (exit $($r.Exit))" }
+        elseif ($ans -notmatch '^[yY]') { Check 'reopen check' 'FAIL' "the owner reports the Kit draft or edits missing after reopening (answer: $ans)" }
+        else { Check 'reopen check' 'PASS' 'reopened, edits and Kit draft confirmed, closed normally' }
+        ResourceCheck $r
+    }
+
+    # ------------------------------------------------------------------------------------------------ 10. diagnose
+    if (-not (Stopped) -and -not $CiSkipGui) {
+        if ($CiDamageUserData) { $u = Join-Path $dirs.Data 'userdata.sqlite'; $fsx = [IO.File]::Open($u, 'Open', 'ReadWrite'); $fsx.Write((New-Object byte[] 100), 0, 100); $fsx.Dispose() }
+        $r = RunMonitored $Exe @('--diagnose', (Q $dirs.Data)) (Join-Path $Ev 'diagnose.json') (Join-Path $Ev 'diagnose-advice.txt') 300 'diagnose'
+        $dj = ''; if (Test-Path -LiteralPath (Join-Path $Ev 'diagnose.json')) { $dj = [string](Get-Content -LiteralPath (Join-Path $Ev 'diagnose.json') -Raw) }
+        if ($r.TimedOut -or $r.Exit -ne 0 -or -not $dj -or $dj -notmatch 'sld-diagnosis-1') { Check 'diagnose' 'FAIL' "the app's data folder is not healthy (exit $($r.Exit)); see diagnose.json and diagnose-advice.txt" }
+        else { Check 'diagnose' 'PASS' 'both stores readable and consistent' }
     }
 }
-if (-not $script:Stop) {
-    if (-not (Test-Path -LiteralPath $Samples)) { Fail "Test folder not found: $Samples" }
+catch { Check 'script' 'FAIL' "unexpected error: $($_.Exception.Message)" }
+
+# --------------------------------------------------------------------------------- 11. fingerprint after (always)
+if ($before) {
+    $after = $null; $aerr = ''
+    try { $after = Fingerprint $samplesId.Path } catch { $aerr = $_.Exception.Message }
+    if (-not $after) { Check 'fingerprint after' 'FAIL' "incomplete: $aerr" }
+    elseif ($after.Files -eq 0) { Check 'fingerprint after' 'FAIL' 'empty: the copy has no files any more' }
     else {
-        $drive = (Get-Item -LiteralPath $Samples).PSDrive.Name
-        $fs = $null; try { $fs = (Get-Volume -DriveLetter $drive -ErrorAction Stop).FileSystemType } catch { $fs = $null }
-        Say "test folder volume ${drive}: $fs"
-        if ($fs -and $fs -ne 'NTFS') { Fail "The test folder is on $fs. This trial supports NTFS sources only (N19 D)." }
+        $changed = @(); $added = @(); $removed = @()
+        foreach ($k in $before.Rows.Keys) { if (-not $after.Rows.ContainsKey($k)) { $removed += $k } elseif ($after.Rows[$k] -ne $before.Rows[$k]) { $changed += $k } }
+        foreach ($k in $after.Rows.Keys) { if (-not $before.Rows.ContainsKey($k)) { $added += $k } }
+        $lines = @("objects_before: $($before.Rows.Count)", "objects_after: $($after.Rows.Count)", "files_before: $($before.Files)", "files_after: $($after.Files)", "changed: $($changed.Count)", "added: $($added.Count)", "removed: $($removed.Count)",
+                   '(paths are salted hashes; the list with names is in the private folder)')
+        $priv = @()
+        foreach ($k in $changed) { $lines += "changed $(HashText $k) $($before.Rows[$k]) -> $($after.Rows[$k])"; $priv += "changed $k" }
+        foreach ($k in $added) { $lines += "added $(HashText $k)"; $priv += "added $k" }
+        foreach ($k in $removed) { $lines += "removed $(HashText $k)"; $priv += "removed $k" }
+        $lines | Set-Content -LiteralPath (Join-Path $Ev 'copy-fingerprint-compare.txt'); $priv | Set-Content -LiteralPath (Join-Path $Private 'copy-changes-with-names.txt')
+        if ($changed.Count + $added.Count + $removed.Count -gt 0) { Check 'fingerprint after' 'FAIL' "the disposable copy CHANGED: $($changed.Count) changed, $($added.Count) added, $($removed.Count) removed" }
+        else { Check 'fingerprint after' 'PASS' "$($after.Files) files, all $($after.Rows.Count) objects identical before and after" }
+    }
+} else { Check 'fingerprint after' 'SKIPPED' 'no complete BEFORE fingerprint to compare with' }
+
+# --------------------------------------------------------------------------------------------- 12. evidence zip
+if ($script:Resources.Count) {
+    $rl = @("budgets: app $(MiBs $Budget.ui) MiB, each worker $(MiBs $Budget.worker) MiB, at most $($Budget.workers) workers at once (peak working set; sampled every 1 s - a worker living under 1 s can be missed; the 256 MiB audition cache is inside the app and gated by the benchmark)",
+            'label|exit|seconds|samples|app_peak_mib|workers_max_at_once|workers_seen|worker_peak_mib')
+    foreach ($r in $script:Resources) { $rl += "$($r.Label)|$($r.Exit)|$($r.Seconds)|$($r.Samples)|$(MiBs $r.UiPeak)|$($r.WorkersMax)|$($r.WorkersSeen)|$(MiBs $r.WorkerPeak)" }
+    $rl | Set-Content -LiteralPath (Join-Path $Ev 'resources.txt')
+}
+if (Test-Path -LiteralPath (Join-Path $Trial 'Data\reports')) { foreach ($f in Get-ChildItem -LiteralPath (Join-Path $Trial 'Data\reports') -File -ErrorAction SilentlyContinue) { Copy-Item -LiteralPath $f.FullName (Join-Path $Ev ("app-report-" + $f.Name)) } }
+
+$redact = New-Object System.Collections.Generic.List[object]
+$pairs = @(@($Samples, '<TEST-COPY>'), @($CopyFrom, '<ORIGINAL-FOLDER>'), @($Here, '<PACKAGE>'), @($env:USERPROFILE, '<USERPROFILE>'))
+foreach ($pp in @(@($Samples, '<TEST-COPY-PARENT>'), @($CopyFrom, '<ORIGINAL-PARENT>'))) { if ($pp[0]) { try { $pairs += , @([IO.Path]::GetDirectoryName((Lexical $pp[0])), $pp[1]) } catch {} } }
+foreach ($pair in $pairs) {
+    if (-not $pair[0]) { continue }
+    $vals = @(); try { $vals += Lexical $pair[0] } catch {}
+    if ($pair[1] -eq '<TEST-COPY>' -and $samplesId) { $vals += $samplesId.Path }
+    if ($pair[1] -eq '<ORIGINAL-FOLDER>' -and $fromId) { $vals += $fromId.Path }
+    foreach ($v in @($vals | Where-Object { $_ -and $_.Length -gt 3 } | ForEach-Object { $_.TrimEnd('\') } | Sort-Object -Unique)) {
+        foreach ($form in @($v, $v.Replace('\', '/'), $v.Replace('\', '\\'))) { $redact.Add(@($form, $pair[1])) }
     }
 }
-
-# ---------------------------------------------------------------------------------------------------- 3. the PC itself
-if (-not $script:Stop) {
-    $os = Get-CimInstance Win32_OperatingSystem; $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
-    $envLines = @("windows: $($os.Caption) $($os.Version) build $($os.BuildNumber)",
-             "cpu: $($cpu.Name) cores $($cpu.NumberOfCores) threads $($cpu.NumberOfLogicalProcessors)",
-             "ram_gb: $([math]::Round($os.TotalVisibleMemorySize / 1MB, 1))")
-    try { foreach ($v in Get-Volume -ErrorAction Stop | Where-Object { $_.DriveLetter }) { $envLines += "volume $($v.DriveLetter): $($v.FileSystemType) size_gb $([math]::Round($v.Size / 1GB, 1)) free_gb $([math]::Round($v.SizeRemaining / 1GB, 1))" } } catch { $envLines += "volumes: unavailable" }
-    try { $envLines += "display_scale_percent: $([math]::Round((Get-ItemProperty 'HKCU:\Control Panel\Desktop\WindowMetrics' -Name AppliedDPI -ErrorAction Stop).AppliedDPI / 96 * 100))" } catch { $envLines += "display_scale_percent: unknown" }
-    try { $envLines += "defender_realtime: $((Get-MpComputerStatus -ErrorAction Stop).RealTimeProtectionEnabled)" } catch { $envLines += "defender_realtime: unknown" }
-    $envLines += "package: $Here (drive $((Get-Item $Here).PSDrive.Name))"
-    $envLines | Set-Content (Join-Path $Ev 'env.txt')
-    Say "2. PC recorded (env.txt)" 'Green'
-}
-
-# ------------------------------------------------------------------------------------------------- 4. app self-tests
-if (-not $script:Stop) {
-    $st = Join-Path $Trial "Selftest-$Stamp"; New-Item -ItemType Directory -Force "$st\src", "$st\qsrc" | Out-Null
-    # a 0.1 s 48 kHz mono 16-bit synthetic WAV (no owner material)
-    $n = 4800; $bytes = New-Object byte[] (44 + 2 * $n)
-    [Text.Encoding]::ASCII.GetBytes('RIFF').CopyTo($bytes, 0); [BitConverter]::GetBytes([int](36 + 2 * $n)).CopyTo($bytes, 4)
-    [Text.Encoding]::ASCII.GetBytes('WAVEfmt ').CopyTo($bytes, 8); [BitConverter]::GetBytes([int]16).CopyTo($bytes, 16)
-    [BitConverter]::GetBytes([int16]1).CopyTo($bytes, 20); [BitConverter]::GetBytes([int16]1).CopyTo($bytes, 22)
-    [BitConverter]::GetBytes([int]48000).CopyTo($bytes, 24); [BitConverter]::GetBytes([int]96000).CopyTo($bytes, 28)
-    [BitConverter]::GetBytes([int16]2).CopyTo($bytes, 32); [BitConverter]::GetBytes([int16]16).CopyTo($bytes, 34)
-    [Text.Encoding]::ASCII.GetBytes('data').CopyTo($bytes, 36); [BitConverter]::GetBytes([int](2 * $n)).CopyTo($bytes, 40)
-    for ($i = 0; $i -lt $n; $i++) { [BitConverter]::GetBytes([int16]([math]::Sin($i * 0.0577) * 12000)).CopyTo($bytes, 44 + 2 * $i) }
-    [IO.File]::WriteAllBytes("$st\src\selftest-tone.wav", $bytes); [IO.File]::WriteAllBytes("$st\qsrc\selftest-tone.wav", $bytes)
-    $rc = RunExe @('--selftest', (Q "$st\data"), (Q "$st\src")) (Join-Path $Ev 'selftest.json') 300
-    $j = Get-Content (Join-Path $Ev 'selftest.json') -Raw -ErrorAction SilentlyContinue
-    if ($rc -ne 0 -or $j -notmatch '"ok":true' -or $j -notmatch '"audition":"ok"' -or $j -notmatch '"keys":"ok"') { Fail "App self-test failed (exit $rc). See selftest.json." }
-    else { Say "3a. app self-test passed (index, Discover, audition worker, keyboard flow)" 'Green' }
-}
-if (-not $script:Stop) {
-    $rc = RunExe @('--selftest-quit', (Q "$st\qdata"), (Q "$st\qsrc")) (Join-Path $Ev 'selftest-quit.json') 120
-    $j = Get-Content (Join-Path $Ev 'selftest-quit.json') -Raw -ErrorAction SilentlyContinue
-    if ($rc -ne 0 -or $j -notmatch '"complete":true') { Fail "App quit self-test failed (exit $rc). See selftest-quit.json." }
-    else { Say "3b. quit sequence self-test passed: $(($j | Select-String -Pattern '"ms":\d+').Matches[0].Value) total" 'Green' }
-    Remove-Item -LiteralPath $st -Recurse -Force -ErrorAction SilentlyContinue
-}
-
-# ------------------------------------------------------------------------------------------------------- 5. benchmark
-if (-not $script:Stop -and -not $SkipBench) {
-    $bd = Join-Path $Trial "Bench-$Stamp"
-    $free = 0; try { $free = (Get-PSDrive -Name (Get-Item $Here).PSDrive.Name).Free / 1GB } catch { $free = 0 }
-    if (-not (Test-Path $Bench)) { Say "4. benchmark skipped: sld_bench.exe not in the package" 'Yellow' }
-    elseif ($free -lt 6) { Say "4. benchmark skipped: needs ~6 GB free on the package drive (has $([math]::Round($free,1)) GB)" 'Yellow' }
+$script:RedactSorted = @($redact | Sort-Object { $_[0].Length } -Descending)
+function Redact([string]$t) { foreach ($r in $script:RedactSorted) { $t = $t -ireplace [regex]::Escape($r[0]), $r[1] }; return $t }
+function Leaks { $l = @(); foreach ($f in Get-ChildItem -LiteralPath $Ev -File) { $t = [IO.File]::ReadAllText($f.FullName); foreach ($r in $script:RedactSorted) { if ($t.IndexOf($r[0], [StringComparison]::OrdinalIgnoreCase) -ge 0) { $l += $f.Name; break } } }; return , $l }
+function WriteSummary {
+    $fail = @($script:Checks | Where-Object { $_.Status -eq 'FAIL' })
+    $skipOpt = @($script:Checks | Where-Object { -not $_.Required -and $_.Status -eq 'SKIPPED' })
+    $expected = @('executable verified', 'folders proven', 'disposable copy', 'fingerprint before', 'app self-test', 'quit self-test', 'trial folders', 'app session 1', 'reopen check', 'diagnose', 'fingerprint after', 'evidence redacted')
+    $missing = @($expected | Where-Object { $n = $_; -not @($script:Checks | Where-Object { $_.Name -eq $n -and $_.Status -eq 'PASS' }).Count })
+    if ($fail.Count) { $script:Verdict = "STOP - $($fail[0].Name): $($fail[0].Detail)" }
+    elseif ($missing.Count) { $script:Verdict = "INCOMPLETE - required checks not passed: $($missing -join ', ')" }
     else {
-        Say "4. benchmark: 100 000 synthetic files (about 10-30 minutes; uses ~2 GB temporarily)..." 'Cyan'
-        New-Item -ItemType Directory -Force $bd | Out-Null
-        $t0 = Get-Date
-        $p = Start-Process -FilePath $Bench -ArgumentList @('--exe', (Q $Exe), '--dir', (Q $bd), '--files', '100000', '--queries', '200') -PassThru -NoNewWindow `
-             -RedirectStandardOutput (Join-Path $Ev 'bench.json') -RedirectStandardError (Join-Path $Ev 'bench-log.txt')
-        $null = $p.Handle
-        $p.WaitForExit()
-        Say "   benchmark exit $($p.ExitCode) after $([math]::Round(((Get-Date) - $t0).TotalMinutes, 1)) min (bench.json)"
-        Remove-Item -LiteralPath $bd -Recurse -Force -ErrorAction SilentlyContinue
+        $script:Verdict = "CLEAN - all $($expected.Count) required checks passed"
+        if ($skipOpt.Count) { $script:Verdict += "; SKIPPED (not passed): $(($skipOpt | ForEach-Object { $_.Name }) -join ', ')" }
     }
+    if ($CiUsed.Count) { $script:Verdict += " [CI CONTROL RUN: $($CiUsed -join ', ')]" }
+    $ci = 'none'; if ($CiUsed.Count) { $ci = $CiUsed -join ', ' }
+    $s = @("verdict: $($script:Verdict)", "wrapper: P1a-Check.ps1 revision 2; run $Stamp", "ci_controls_used: $ci", '',
+           'checks (PASS = done and passed; FAIL = done and failed; SKIPPED = not done, so not passed):')
+    foreach ($c in $script:Checks) { $opt = ''; if (-not $c.Required) { $opt = ' (optional)' }; $s += ("{0,-7} {1}{2}: {3}" -f $c.Status, $c.Name, $opt, $c.Detail) }
+    $s += ''; $s += 'log:'; $s += $script:Log
+    [IO.File]::WriteAllText((Join-Path $Ev 'summary.txt'), (Redact ($s -join "`r`n")))
 }
-
-# --------------------------------------------------------------------------------- 6. digest BEFORE, app session, AFTER
-if (-not $script:Stop -and -not $SkipGui) {
-    $content = -not $MetadataOnly
-    Say "5. digest of the test folder BEFORE (read-only; content hashes: $content)..." 'Cyan'
-    $before = Digest $Samples $content
-    Say "   $($before.Count) objects"
-    $data = TrialDir 'Data'; $assets = TrialDir 'Assets'; $exports = TrialDir 'Exports'
-    Write-Host ""
-    Write-Host "6. The app opens now. Walkthrough (about 15 minutes) - see P1a-INSTRUCTIONS.txt, part C:" -ForegroundColor Cyan
-    Write-Host "   a) Add source folder:  $Samples"
-    Write-Host "   b) Set assets folder:  $assets"
-    Write-Host "   c) Add export folder:  $exports"
-    Write-Host "   d) Index sources, then search / filter / audition a few sounds (keyboard too), rate, tag, favourite"
-    Write-Host "   e) Similar / Like a file, Health, Kit Builder: assign 4 pads, preview, Export one kit to the export folder"
-    Write-Host "   f) Optional: drag the exported kit into REAPER / Sampler Dudu"
-    Write-Host "   g) Close the app normally (window X). This script waits."
-    $t0 = Get-Date
-    $p = Start-Process -FilePath $Exe -ArgumentList @('--data', (Q $data)) -PassThru -RedirectStandardError (Join-Path $Ev 'app-session1-stderr.txt')
-    $null = $p.Handle
-    $p.WaitForExit()
-    $mins = [math]::Round(((Get-Date) - $t0).TotalMinutes, 1)
-    Say "   session 1 closed after $mins min, exit code $($p.ExitCode)"
-    if ($p.ExitCode -eq 3) { Fail "The app's quit timed out (10 s watchdog, exit 3): it closed itself without finishing. See app-session1-stderr.txt; the reopen step will show what was kept." }
-    elseif ($p.ExitCode -ne 0) { Fail "The app did not close normally (exit $($p.ExitCode)). See app-session1-stderr.txt." }
+foreach ($f in Get-ChildItem -LiteralPath $Ev -File) { [IO.File]::WriteAllText($f.FullName, (Redact ([IO.File]::ReadAllText($f.FullName)))) }
+$script:Checks.Add([pscustomobject]@{ Name = 'evidence redacted'; Status = 'PASS'; Detail = 'folder paths and the user profile replaced in every file, summary.txt included; changed files only as salted hashes'; Required = $true })
+WriteSummary
+$leaks = Leaks
+if ($leaks.Count) {
+    $last = $script:Checks[$script:Checks.Count - 1]; $last.Status = 'FAIL'; $last.Detail = "a folder path is still present in: $($leaks -join ', ') (no zip created)"
+    WriteSummary
+    Write-Host "RESULT: $(Redact $script:Verdict)" -ForegroundColor Red
+    exit 1
 }
-if (-not $script:Stop -and -not $SkipGui) {
-    Write-Host ""
-    Write-Host "7. Reopen check: the app opens again. Check that your Kit draft and your ratings/tags are still there, then close it." -ForegroundColor Cyan
-    $p = Start-Process -FilePath $Exe -ArgumentList @('--data', (Q $data)) -PassThru -RedirectStandardError (Join-Path $Ev 'app-session2-stderr.txt')
-    $null = $p.Handle
-    $p.WaitForExit()
-    $ans = Read-Host "   Were the Kit draft and your edits still there? (y/n)"
-    Say "   reopen: exit code $($p.ExitCode); owner says edits kept: $ans"
-    if ($p.ExitCode -ne 0) { Fail "The app did not close normally on reopen (exit $($p.ExitCode))." }
-    elseif ($ans -notmatch '^[yY]') { Fail "Edits or the Kit draft were not there after reopening." }
-}
-if (-not $SkipGui -and $before) {
-    $rc = RunExe @('--diagnose', (Q (Join-Path $Trial 'Data'))) (Join-Path $Ev 'diagnose.txt') 300
-    Say "8. diagnose exit $rc (diagnose.txt)"
-    Say "   digest of the test folder AFTER..." 'Cyan'
-    $after = Digest $Samples (-not $MetadataOnly)
-    $changed = @(); $added = @(); $removed = @()
-    foreach ($k in $before.Keys) { if (-not $after.ContainsKey($k)) { $removed += $k } elseif ($after[$k] -ne $before[$k]) { $changed += $k } }
-    foreach ($k in $after.Keys) { if (-not $before.ContainsKey($k)) { $added += $k } }
-    $lines = @("objects_before: $($before.Count)", "objects_after: $($after.Count)", "changed: $($changed.Count)", "added: $($added.Count)", "removed: $($removed.Count)",
-               "content_hashes: $(-not $MetadataOnly)", "(paths below are hashed - the private list with names stays in private-not-for-sharing)")
-    $priv = @()
-    foreach ($k in $changed) { $lines += "changed $(HashText $k) $($before[$k]) -> $($after[$k])"; $priv += "changed $k" }
-    foreach ($k in $added) { $lines += "added $(HashText $k)"; $priv += "added $k" }
-    foreach ($k in $removed) { $lines += "removed $(HashText $k)"; $priv += "removed $k" }
-    $lines | Set-Content (Join-Path $Ev 'source-digest-compare.txt'); $priv | Set-Content (Join-Path $Private 'source-changes-with-names.txt')
-    if ($changed.Count + $added.Count + $removed.Count -gt 0) { Fail "The test folder CHANGED during the trial ($($changed.Count) changed, $($added.Count) added, $($removed.Count) removed). Stop: see source-digest-compare.txt." }
-    else { Say "9. test folder unchanged: $($before.Count) objects identical before and after" 'Green' }
-}
-
-# ----------------------------------------------------------------------------------------------------- 7. evidence zip
-foreach ($f in Get-ChildItem -LiteralPath (Join-Path $Trial 'Data') -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match '\\reports\\' }) {
-    Copy-Item $f.FullName (Join-Path $Ev ("datafolder-" + $f.Name)) -ErrorAction SilentlyContinue
-}
-# replace your folder paths with placeholders in everything that goes into the zip (app reports may still name single files)
-$redact = @()
-if ($Samples -ne '' -and (Test-Path -LiteralPath $Samples)) { $redact += ,@([IO.Path]::GetFullPath($Samples).TrimEnd('\'), '<TEST-FOLDER>') }
-if ($CopyFrom -ne '') { $redact += ,@([IO.Path]::GetFullPath($CopyFrom).TrimEnd('\'), '<ORIGINAL-FOLDER>') }
-$redact += ,@($Here.TrimEnd('\'), '<PACKAGE>')
-$redact += ,@($env:USERPROFILE, '<USERPROFILE>')
-foreach ($f in Get-ChildItem -LiteralPath $Ev -File) {
-    $t = [IO.File]::ReadAllText($f.FullName)
-    foreach ($r in $redact) { foreach ($v in @($r[0], $r[0].Replace('\', '/'), $r[0].Replace('\', '\\'))) { $t = $t -ireplace [regex]::Escape($v), $r[1] } }
-    [IO.File]::WriteAllText($f.FullName, $t)
-}
-$verdict = 'CLEAN'; if ($script:Stop) { $verdict = "STOP: $($script:Stop)" }
-$script:Summary.Insert(0, "verdict: $verdict")
-$script:Summary | Set-Content (Join-Path $Ev 'summary.txt')
 $zip = Join-Path $Trial "Evidence\P1a-evidence-$Stamp.zip"
-Get-ChildItem -LiteralPath $Ev -File | Compress-Archive -DestinationPath $zip -Force
+Compress-Archive -Path @(Get-ChildItem -LiteralPath $Ev -File | ForEach-Object { $_.FullName }) -DestinationPath $zip -Force
 Write-Host ""
-if ($script:Stop) { Write-Host "RESULT: STOP - $($script:Stop)" -ForegroundColor Red } else { Write-Host "RESULT: CLEAN" -ForegroundColor Green }
+$col = 'Green'; if ($script:Verdict -like 'STOP*') { $col = 'Red' } elseif ($script:Verdict -like 'INCOMPLETE*') { $col = 'Yellow' }
+Write-Host "RESULT: $($script:Verdict)" -ForegroundColor $col
+if ($script:Verdict -like 'STOP*') { Write-Host 'Stop the trial here. Do not run it on any other folder. Send the evidence zip (or a photo of this screen) to Claude.' -ForegroundColor Red }
 Write-Host "Evidence: $zip"
-Write-Host "Folder paths in it are replaced by placeholders and changed files are listed only as hashes (the named list is in $Private)."
-Write-Host "App reports inside may still name individual sound files: look through the zip before you share it."
+Write-Host "Folder paths are replaced by placeholders; changed files appear only as salted hashes (names stay in $Private)."
+Write-Host 'App reports inside may name individual sound files: look through the zip before you share it.'
+if ($script:Verdict -like 'STOP*') { exit 1 } elseif ($script:Verdict -like 'INCOMPLETE*') { exit 2 } else { exit 0 }
