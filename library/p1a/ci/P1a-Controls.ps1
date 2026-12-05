@@ -24,7 +24,7 @@ function Originals([string]$root, [int]$count, [switch]$NoAudio, [switch]$WithJu
     New-Item -ItemType Directory -Force $root | Out-Null
     for ($i = 0; $i -lt $count; $i++) {
         $sub = "kit$([int]($i / 50))"
-        if ($NoAudio) { Set-Content (Join-Path $root "$sub\note-$i.txt") 'x' -Force } else { Wav (Join-Path $root "$sub\hit-$i.wav") $i }
+        if ($NoAudio) { New-Item -ItemType Directory -Force (Join-Path $root $sub) | Out-Null; Set-Content (Join-Path $root "$sub\note-$i.txt") 'x' } else { Wav (Join-Path $root "$sub\hit-$i.wav") $i }
     }
     Set-Content (Join-Path $root 'readme.txt') 'not audio'
     if ($WithJunction) {
@@ -43,7 +43,9 @@ function RunOwner([string]$pkg, [string[]]$a, [string]$name) {
     $args2 = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $pkg 'P1a-Check.ps1')) + $a
     $p = Start-Process -FilePath powershell.exe -ArgumentList ($args2 | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -PassThru -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError "$log.err"
     $null = $p.Handle; $p.WaitForExit()
-    return @{ Exit = $p.ExitCode; Text = (Get-Content $log -Raw) + (Get-Content "$log.err" -Raw -ErrorAction SilentlyContinue) }
+    $t = [string](Get-Content $log -Raw) + [string](Get-Content "$log.err" -Raw -ErrorAction SilentlyContinue)
+    Write-Host "----- owner script output ($name, exit $($p.ExitCode)) -----"; ($t -split "`r?`n" | Where-Object { $_ -match '^\[|RESULT|STOP|error|Error|kept|removed|Nothing|Rollback|refus' } | Select-Object -First 40) | ForEach-Object { Write-Host "  | $_" }
+    return @{ Exit = $p.ExitCode; Text = $t }
 }
 function Expect([string]$name, [bool]$ok, [string]$detail) {
     $line = "{0}  {1}: {2}" -f $(if ($ok) { 'AS EXPECTED' } else { 'UNEXPECTED ' }), $name, $detail
