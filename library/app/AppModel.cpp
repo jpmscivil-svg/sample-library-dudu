@@ -247,6 +247,18 @@ bool AppModel::openImpl (const std::string& dataDir, const std::string& exePath,
     if (auto r = counter_.open (reg_, "data", "index.sqlite"); ! r.ok) { error = "index (count connection): " + r.message; return false; }
     counter_.exec ("PRAGMA query_only = 1");
     counter_.exec ("PRAGMA cache_size = -16384");
+    {   // G2P-04 / B6-01: a removal a quit cut short before its first index step leaves the source's quarantine entries and
+        // duplicate groups; they go now (bounded: the quarantine list and the existing groups), the rows at the next indexing
+        std::vector<store::Row> rr;
+        if (ud_.db().query ("SELECT id FROM roots WHERE removed_at IS NOT NULL AND kind = 'source'", {}, rr).ok)
+            for (auto& x : rr)
+                if (std::holds_alternative<std::string> (x[0]))
+                {
+                    const auto& id = std::get<std::string> (x[0]);
+                    (void) deleteRootQuarantine (id);
+                    if (idx_.db().scalarInt ("SELECT 1 FROM files WHERE root_id = ? LIMIT 1", { id })) dropRootFromDuplicates (id);
+                }
+    }
     cache_ = std::make_unique<audition::Cache>();
     auditioner_ = std::make_unique<audition::Auditioner> (*pool_, *cache_);
     // N20 R1-13: events left by a session that ended between a scan and their application are applied now
@@ -481,12 +493,13 @@ fs::Status AppModel::deleteRootRows (const std::string& rootId, bool& interrupte
     // G2S-01: the batch size adapts to the MEASURED WAL growth per row (rows with real keys cost far more than bare
     // ones), so that WAL + the next batch stays under the bound: the first batch is the minimum, later ones are sized from it
     constexpr std::int64_t kMinBatch = 20;                       // the per-row estimate comes from batches of >= 20 rows
+    std::uint64_t unsynced = 0;
     std::int64_t batch = kMinBatch; double perRow = 0;          // the first batch is the minimum (unmeasured)
     for (int guard = 0; guard < 1000000; ++guard)
     {
         if (stop()) { interrupted = true; return {}; }
         auto wal = idx_.db().walShmBytes();
-        if (perRow > 0 && (double) wal + perRow * (double) batch > target)
+        if ((perRow > 0 && (double) wal + perRow * (double) batch > target) || (perRow == 0 && (double) wal > target))   // G2P-07: also before the first batch
         {   // the next batch would cross the bound: checkpoint first - bounded wait for readers, a few tries, cancellable
             bool ok = false;
             for (int t = 0; t < 4 && ! ok; ++t)
@@ -503,18 +516,29 @@ fs::Status AppModel::deleteRootRows (const std::string& rootId, bool& interrupte
         std::int64_t changed = 0;
         {   // the statement and its changes() under the connection's ownership (no other thread's statement between)
             std::lock_guard<std::recursive_mutex> own (idx_.db().ownership());
+            // G2P-01: at most ~4 MiB of WAL is left unsynced: then one batch commits with a full sync, so the sync a
+            // checkpoint (or a quit) must do first stays small
+            const bool fullSync = unsynced >= (4u << 20);
+            if (fullSync) (void) idx_.db().exec ("PRAGMA synchronous = FULL");
             const auto d = idx_.db().run ("DELETE FROM files WHERE id IN (SELECT id FROM files WHERE root_id = ? LIMIT ?)", { rootId, batch });
-            if (! d.ok && stop()) { interrupted = true; return {}; }   // interrupted by a quit: rolled back, resumed later
+            if (fullSync) (void) idx_.db().exec ("PRAGMA synchronous = NORMAL");
+            if (! d.ok && d.code == 9 /* SQLITE_INTERRUPT */) { interrupted = true; return {}; }   // a quit: rolled back, resumed later
             if (! d.ok) return fs::Status::fail ("index", d.message);
+            if (fullSync) unsynced = 0;
             changed = idx_.db().scalarInt ("SELECT changes()").value_or (batch);
         }
         const auto after = idx_.db().walShmBytes();
         peak (after);
         removalBatchRows_ = batch;
+        if (after > before) unsynced += after - before; else unsynced = 0;   // a checkpoint (which syncs) restarted the WAL
         if (changed >= kMinBatch && after > before) perRow = std::max (perRow, (double) (after - before) / (double) changed);
         if (perRow > 0) batch = std::max<std::int64_t> (kMinBatch, std::min<std::int64_t> (2000, (std::int64_t) (std::max (0.0, target - (double) after) / perRow)));
         if (testRemovalPhase) testRemovalPhase ("batch");
-        if (changed <= 0 || ! idx_.db().scalarInt ("SELECT 1 FROM files WHERE root_id = ? LIMIT 1", { rootId })) break;
+        if (changed <= 0 || ! idx_.db().scalarInt ("SELECT 1 FROM files WHERE root_id = ? LIMIT 1", { rootId }))
+        {
+            if (stop()) interrupted = true;                       // G2P-03: an interrupted probe is not "complete"
+            break;
+        }
     }
     return {};
 }
@@ -932,9 +956,9 @@ scan::ScanReport AppModel::scanSource (const std::string& rootId, std::function<
     // at most 1 s for active readers, then leaves the WAL for the next checkpoint (it never holds the caller for 5 s)
     if (auto d = rebuildDuplicatesSafe(); ! d.ok && r.error.empty()) r.error = "duplicates: " + d.message;
     // L0c C3: path labels of new or moved rows (a cache; bounded batches on this thread)
-    for (int guard = 0; guard < 10000 && ! closed_.load() && relabel (5000) > 0; ++guard) {}
+    for (int guard = 0; guard < 10000 && ! closed_.load() && ! quitting_.load() && relabel (5000) > 0; ++guard) {}
     { std::lock_guard<std::mutex> g (simMu_); simDirty_ = true; }        // L0d D1: the similarity view follows the index
-    idx_.db().checkpointBounded (1000);
+    if (! quitting_.load()) idx_.db().checkpointBounded (1000);
     return r;
 }
 

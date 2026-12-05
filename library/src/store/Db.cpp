@@ -112,7 +112,16 @@ void Db::close()
 void Db::interrupt()
 {
     std::lock_guard<std::mutex> g (liveMu_);
-    if (live_) sqlite3_interrupt (live_);
+    if (! live_) return;
+    sticky_.store (true);
+    sqlite3_interrupt (live_);
+}
+
+bool Db::refused (const std::string& sql) const
+{
+    if (! sticky_.load()) return false;
+    size_t i = 0; while (i < sql.size() && (sql[i] == ' ' || sql[i] == '\n' || sql[i] == '\t')) ++i;
+    return ! (sql.size() - i >= 8 && sqlite3_strnicmp (sql.c_str() + i, "ROLLBACK", 8) == 0);
 }
 
 void Db::setNoCheckpointOnClose()
@@ -170,7 +179,7 @@ DbResult Db::open (const fs::RootRegistry& reg, const std::string& rootId, const
         if (! precreate (p + sfx)) { lock_.reset(); return { false, 0, std::string ("sidecar_create_failed") + sfx }; }
     if (auto r = validatedDbPath (reg, rootId, relPath, p); ! r.ok) { lock_.reset(); return r; }   // nothing swapped meanwhile
     const int rc = sqlite3_open_v2 (p.c_str(), &db_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOFOLLOW | SQLITE_OPEN_FULLMUTEX, nullptr);
-    if (rc == SQLITE_OK) { std::lock_guard<std::mutex> g (liveMu_); live_ = db_; }
+    if (rc == SQLITE_OK) { std::lock_guard<std::mutex> g (liveMu_); live_ = db_; sticky_.store (false); }
     if (rc != SQLITE_OK)
     {
         DbResult r { false, rc, db_ ? sqlite3_errmsg (db_) : "open failed" };
@@ -771,6 +780,7 @@ std::int64_t Db::walBytes() const
 Db::Checkpoint Db::checkpointBounded (int waitMs)
 {
     std::lock_guard<std::recursive_mutex> own (own_);
+    if (sticky_.load()) { Checkpoint f; f.rc = SQLITE_INTERRUPT; return f; }
     if (! syncUnsyncedCheckpoint()) { Checkpoint f; f.rc = SQLITE_IOERR; return f; }   // N20 R26-01
     // A TRUNCATE checkpoint can reset the WAL only in a moment with no reader on an old snapshot. With no wait at all
     // (R2-07 first attempt) a steady stream of Discover queries meant that moment was never caught and the WAL grew to
@@ -790,6 +800,7 @@ Db::Checkpoint Db::checkpointBounded (int waitMs)
 Db::Checkpoint Db::checkpoint()
 {
     std::lock_guard<std::recursive_mutex> own (own_);
+    if (sticky_.load()) { Checkpoint f; f.rc = SQLITE_INTERRUPT; return f; }
     if (! syncUnsyncedCheckpoint()) { Checkpoint f; f.rc = SQLITE_IOERR; return f; }   // N20 R26-01
     Checkpoint c;
     if (! db_) { c.rc = SQLITE_MISUSE; return c; }
@@ -817,6 +828,7 @@ DbResult Db::exec (const std::string& sql)
 {
     std::lock_guard<std::recursive_mutex> own (own_);
     if (! db_) return { false, SQLITE_MISUSE, "not open" };
+    if (refused (sql)) return { false, SQLITE_INTERRUPT, "interrupted (quit)" };
     if (! intent_)
     {
         char* err = nullptr;
@@ -888,6 +900,7 @@ DbResult Db::query (const std::string& sql, const Row& params, std::vector<Row>&
     std::lock_guard<std::recursive_mutex> own (own_);
     out.clear();
     if (! db_) return { false, SQLITE_MISUSE, "not open" };
+    if (refused (sql)) return { false, SQLITE_INTERRUPT, "interrupted (quit)" };
     sqlite3_stmt* st = nullptr;
     int rc = sqlite3_prepare_v2 (db_, sql.c_str(), -1, &st, nullptr);
     if (rc != SQLITE_OK) return { false, rc, sqlite3_errmsg (db_) };

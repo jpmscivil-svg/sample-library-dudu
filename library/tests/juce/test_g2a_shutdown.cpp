@@ -183,7 +183,58 @@ TEST (G2a001, AnInterruptedRemovalIsFinishedByTheNextIndexing)
     sldt::note ("close_ms", std::to_string (msSince (t0)));
     app::AppModel::testRemovalPhase = nullptr;
     CHECK (gRemovalInterrupted.load());
-    reopenAndCheck (B.base, B.root, {}, true);
+    const auto base = B.base; const auto root = B.root;
+    Bp.reset();
+    {   // G2P-06: the finish keeps WAL+SHM within THIS index's bound (25 %, or the 1 MiB floor)
+        app::AppModel m; std::string err;
+        CHECK (m.open (s8 (base / "Data"), SLD_PRODUCT_EXE, err));
+        std::error_code ec;
+        const auto idxBytes = (std::uint64_t) fsys::file_size (base / "Data" / "index.sqlite", ec);
+        const auto bound = std::max<std::uint64_t> (app::AppModel::kRemovalWalFloor, std::min<std::uint64_t> (app::AppModel::kRemovalWalBound, idxBytes / 4));
+        auto done = std::make_shared<std::atomic<bool>> (false);
+        CHECK (m.startScan ({ root }, {}, [done] (const std::string&) { done->store (true); }));
+        for (int i = 0; i < 120000 && ! done->load(); ++i) std::this_thread::sleep_for (std::chrono::milliseconds (5));
+        CHECK (done->load());
+        sldt::note ("finish_wal_peak_bytes / bound / index", std::to_string (m.removalWalPeak()) + " / " + std::to_string (bound) + " / " + std::to_string (idxBytes));
+        CHECK (m.index().db().scalarInt ("SELECT count(*) FROM files WHERE root_id = ?", { root }).value_or (-1) == 0);
+        CHECK (m.removalWalPeak() > 0 && m.removalWalPeak() <= bound);
+        CHECK (m.index().db().scalarInt ("PRAGMA synchronous").value_or (-1) == 2);   // FULL again after the removal
+        CHECK (m.close (10000));
+    }
+    std::error_code ec; fsys::remove_all (base, ec);
+}
+
+// G2P-06: a quit's interrupt really cuts off a running INDEX statement (seconds of work stop within milliseconds), is
+// sticky (a later index statement and checkpoint are refused, so nothing computed from a failed read can commit), and
+// never reaches the user data; the next session's index is fully usable
+TEST (G2a001, AQuitInterruptsTheIndexWriterOnlyAndStickily)
+{
+    Big B ("g2a1-interrupt", 1000);
+    std::atomic<bool> finished { false }; store::DbResult r; Clock::time_point tEnd;
+    std::thread slow ([&]
+    {
+        std::vector<store::Row> rows;
+        r = B.m.index().db().query ("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 400000000) SELECT count(*) FROM c", {}, rows);
+        tEnd = Clock::now(); finished = true;
+    });
+    std::this_thread::sleep_for (std::chrono::milliseconds (100));
+    CHECK (! finished.load());                                               // it is running
+    const auto t0 = Clock::now();
+    B.m.requestStop();
+    slow.join();
+    const auto ms = (long long) std::chrono::duration_cast<std::chrono::milliseconds> (tEnd - t0).count();
+    sldt::note ("statement_stopped_after_ms", std::to_string (ms));
+    CHECK (! r.ok && r.code == 9);                                            // SQLITE_INTERRUPT
+    CHECK (ms <= 250);
+    CHECK (! B.m.index().db().scalarInt ("SELECT 1").has_value());           // sticky: refused
+    CHECK (B.m.index().db().checkpointBounded (10).rc == 9);
+    CHECK (B.m.userData().db().scalarInt ("SELECT 1").value_or (0) == 1);   // the user data is untouched by it
+    CHECK (B.m.close (10000));
+    app::AppModel m; std::string err;                                       // next session: the index works
+    CHECK (m.open (s8 (B.base / "Data"), SLD_PRODUCT_EXE, err));
+    CHECK (m.index().db().scalarInt ("SELECT count(*) FROM files").value_or (0) > 1000);
+    CHECK (m.index().db().run ("INSERT INTO meta (key, value) VALUES ('g2p-probe', '1')", {}).ok);
+    CHECK (m.close (10000));
 }
 
 // a removal that runs to the end keeps WAL+SHM within its bound (32 MiB and 25 % of the index; 1 MiB for an index under
@@ -206,6 +257,7 @@ TEST (G2a001, RemovalWalStaysWithinItsBound)
     CHECK (B.m.removalWalPeak() <= bound);                                   // checkpointed BEFORE a batch would cross it
     if (idxBytes / 4 >= app::AppModel::kRemovalWalFloor) CHECK (B.m.removalWalPeak() <= idxBytes / 4);   // L-P7: <= 25 % of the index
     CHECK (B.m.index().db().scalarInt ("SELECT count(*) FROM files WHERE root_id = ?", { B.root }).value_or (-1) == 0);
+    CHECK (B.m.index().db().scalarInt ("PRAGMA synchronous").value_or (-1) == 2);   // G2P-06: FULL again after the removal
     CHECK (B.m.close (10000));
   }
 }

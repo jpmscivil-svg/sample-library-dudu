@@ -3,6 +3,7 @@
 // temp storage is kept in memory so SQLite never creates files outside the data root (G0-ter correction 3).
 #pragma once
 #include "fs/SafeWriter.h"
+#include <atomic>
 #include <cstdint>
 #include <optional>
 #include <functional>
@@ -84,8 +85,9 @@ public:
     // waits for a large WAL; SQLite recovers the committed WAL at the next open. Never used for user data.
     void setNoCheckpointOnClose();
     // SLD-G2a-001: for a DERIVED cache only (the index), at a quit: the statement or checkpoint running on this
-    // connection now stops at its next step (SQLITE_INTERRUPT; the transaction rolls back - nothing half-written). Any
-    // thread; never blocks on the connection.
+    // connection now stops at its next step (SQLITE_INTERRUPT). G2P-02: it is STICKY until close - every later statement
+    // (except ROLLBACK) and checkpoint is refused with SQLITE_INTERRUPT, so code that ignored one failed read can never
+    // commit what it computed from it: its COMMIT is refused and the transaction rolls back. Any thread; never blocks.
     void interrupt();
     // bytes of the -wal and -shm files of this database now (0 when absent)
     std::uint64_t walShmBytes() const;
@@ -196,6 +198,8 @@ private:
     std::uint64_t session_ = 0;
     sqlite3* db_ = nullptr;
     std::mutex liveMu_; sqlite3* live_ = nullptr;        // SLD-G2a-001: what interrupt() may reach (cleared before close)
+    std::atomic<bool> sticky_ { false };                 // G2P-02: after interrupt(), every statement but ROLLBACK is refused
+    bool refused (const std::string& sql) const;
     std::string path_;
     std::unique_ptr<fs::DirLock> lock_;
     const fs::RootRegistry* reg_ = nullptr;
