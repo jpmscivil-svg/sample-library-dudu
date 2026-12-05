@@ -150,7 +150,8 @@ TEST (G2a001, CloseMeetsItsDeadlineDuringALargeRemoval)
         CHECK (ms <= deadline + 250);
         const auto walLeft = [&] { std::error_code ec; return fsys::exists (B.base / "Data" / "index.sqlite-wal", ec) ? (long long) fsys::file_size (B.base / "Data" / "index.sqlite-wal", ec) : 0LL; }();
         sldt::note ("index_wal_left_bytes", std::to_string (walLeft));       // committed, not checkpointed at close (a cache)
-        reopenAndCheck (B.base, B.root, acknowledged, deadline == 1000);   // the finish is checked once (I/O-bound at 600k)
+        reopenAndCheck (B.base, B.root, acknowledged, false);   // finishing it: the next test (a removal of real-key rows is
+                                                                  // I/O-bound - minutes at 600k on a Windows CI disk)
         const auto base = B.base;
         Bp.reset();
         // no leaked thread: the closed model (and the reopened one) left none behind (the OS may take a moment to reap)
@@ -160,6 +161,22 @@ TEST (G2a001, CloseMeetsItsDeadlineDuringALargeRemoval)
         CHECK (threadsBefore > 0 && threadsAfter <= threadsBefore);
         std::error_code ec; fsys::remove_all (base, ec);
     }
+}
+
+// a removal interrupted by close(1000) is durable and hidden, and the next indexing finishes it under the WAL bound
+// (smaller than the close test so that the finish fits CI time on Windows; same mechanism)
+TEST (G2a001, AnInterruptedRemovalIsFinishedByTheNextIndexing)
+{
+    auto Bp = std::make_unique<Big> ("g2a1-finish", 60000);
+    auto& B = *Bp;
+    std::atomic<int> batches { 0 };
+    CHECK (startRemovalAndWaitForBatches (B, batches));
+    const auto t0 = Clock::now();
+    CHECK (B.m.close (1000));
+    sldt::note ("close_ms", std::to_string (msSince (t0)));
+    app::AppModel::testRemovalPhase = nullptr;
+    CHECK (gRemovalInterrupted.load());
+    reopenAndCheck (B.base, B.root, {}, true);
 }
 
 // a removal that runs to the end keeps WAL+SHM within its bound (32 MiB and 25 % of the index; 1 MiB for an index under
