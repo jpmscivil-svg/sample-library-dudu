@@ -168,7 +168,7 @@ function RunMonitored([string]$file, [string[]]$argList, [string]$stdout, [strin
     if ($stdout) { $sp.RedirectStandardOutput = $stdout; $sp.NoNewWindow = $true }
     $p = Start-Process @sp
     $null = $p.Handle
-    $r = [pscustomobject]@{ WmiErrors = 0; Label = $label; Exit = $null; Seconds = 0; UiPeak = [int64]0; WorkerPeak = [int64]0; WorkersMax = 0; WorkersSeen = 0; Samples = 0; TimedOut = $false; CloseSent = $false }
+    $r = [pscustomobject]@{ WmiErrors = 0; Label = $label; Exit = $null; Seconds = 0; UiPeak = [int64]0; WorkerPeak = [int64]0; WorkersMax = 0; WorkersSeen = 0; Samples = 0; TimedOut = $false; CloseSent = $false; CloseSentAt = $null }
     $seen = @{}; $t0 = Get-Date; $closeAt = $null; if ($autoClose -gt 0) { $closeAt = $t0.AddSeconds($autoClose) }
     $first = $true
     while (-not $p.WaitForExit(1000)) {
@@ -181,8 +181,10 @@ function RunMonitored([string]$file, [string[]]$argList, [string]$stdout, [strin
         $first = $false
         if ($closeAt -and (Get-Date) -gt $closeAt) {
             $p.Refresh()
-            if ($p.CloseMainWindow()) { $r.CloseSent = $true; $closeAt = $null }
-            elseif ((Get-Date) -gt $closeAt.AddSeconds(60)) { $r.TimedOut = $true; try { $p.Kill() } catch {}; break }   # CI: no window to close
+            if (-not $r.CloseSent -and $p.CloseMainWindow()) { $r.CloseSent = $true; $r.CloseSentAt = Get-Date }
+            if ((-not $r.CloseSent -and (Get-Date) -gt $closeAt.AddSeconds(60)) -or ($r.CloseSent -and (Get-Date) -gt $r.CloseSentAt.AddSeconds(60))) {
+                $r.TimedOut = $true; try { $p.Kill() } catch {}; break                     # CI: no window, or the close was not honoured
+            }
         }
         if (((Get-Date) - $t0).TotalSeconds -gt $timeoutSec) { $r.TimedOut = $true; try { $p.Kill() } catch {}; break }
     }
@@ -481,7 +483,8 @@ try {
             }.GetNewClosure()
         }
         $s1 = RunMonitored $Exe @('--data', (Q $dirs.Data)) '' (Join-Path $Ev 'app-session1-stderr.txt') 86400 'app session 1' $CiAutoCloseSeconds $mutate
-        if ($s1.Exit -eq 3) { Check 'app session 1' 'FAIL' "quit timed out after $($s1.Seconds) s: the 10 s watchdog ended the app (exit 3)" }
+        if ($s1.TimedOut) { Check 'app session 1' 'FAIL' "CI auto-close: no window to close or the close was not honoured within 60 s (close sent: $($s1.CloseSent)); the app was ended" }
+        elseif ($s1.Exit -eq 3) { Check 'app session 1' 'FAIL' "quit timed out after $($s1.Seconds) s: the 10 s watchdog ended the app (exit 3)" }
         elseif ($s1.Exit -ne 0) { Check 'app session 1' 'FAIL' "the app did not close normally (exit $($s1.Exit), $($s1.Seconds) s)" }
         else { Check 'app session 1' 'PASS' "closed normally after $([math]::Round($s1.Seconds / 60, 1)) min" }
         ResourceCheck $s1
@@ -491,7 +494,8 @@ try {
         Write-Host "9. Reopen check: the app opens again. Check your Kit draft and your ratings/tags are still there, then close it." -ForegroundColor Cyan
         $r = RunMonitored $Exe @('--data', (Q $dirs.Data)) '' (Join-Path $Ev 'app-session2-stderr.txt') 86400 'app session 2' $CiAutoCloseSeconds
         $ans = $CiReopenAnswer; if ($ans -eq '') { $ans = Read-Host '   Were the Kit draft and your edits still there? (y/n)' }
-        if ($r.Exit -ne 0) { Check 'reopen check' 'FAIL' "the app did not close normally on reopen (exit $($r.Exit))" }
+        if ($r.TimedOut) { Check 'reopen check' 'FAIL' "CI auto-close: the app did not close within 60 s of the request (close sent: $($r.CloseSent))" }
+        elseif ($r.Exit -ne 0) { Check 'reopen check' 'FAIL' "the app did not close normally on reopen (exit $($r.Exit))" }
         elseif ($ans -notmatch '^[yY]') { Check 'reopen check' 'FAIL' "the owner reports the Kit draft or edits missing after reopening (answer: $ans)" }
         else { Check 'reopen check' 'PASS' 'reopened, edits and Kit draft confirmed, closed normally' }
         ResourceCheck $r

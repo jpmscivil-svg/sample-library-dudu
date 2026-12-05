@@ -38,14 +38,15 @@ function TreeSums([string]$root) {
     return (($h.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join "`n")
 }
 function NewPkg([string]$name) { $d = Join-Path $Work "$name\pkg"; New-Item -ItemType Directory -Force (Split-Path $d) | Out-Null; Copy-Item -Recurse $Pkg $d; return $d }
-function RunOwner([string]$pkg, [string[]]$a, [string]$name) {
+function RunOwner([string]$pkg, [string[]]$a, [string]$name, [int]$limitMin = 12) {
     $log = Join-Path $Out "$name.txt"
     $args2 = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $pkg 'P1a-Check.ps1')) + $a
     # as on the owner's PC: Windows PowerShell's own module path (a pwsh 7 parent would otherwise pass its own down)
     $keep = $env:PSModulePath; $env:PSModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'Machine')
     try { $p = Start-Process -FilePath powershell.exe -ArgumentList ($args2 | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -PassThru -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError "$log.err" }
     finally { $env:PSModulePath = $keep }
-    $null = $p.Handle; $p.WaitForExit()
+    $null = $p.Handle
+    if (-not $p.WaitForExit($limitMin * 60000)) { Write-Host "  | HARNESS: $name still running after $limitMin min - process tree killed"; taskkill /PID $p.Id /T /F | Out-Null; $p.WaitForExit() }
     $t = [string](Get-Content $log -Raw) + [string](Get-Content "$log.err" -Raw -ErrorAction SilentlyContinue)
     Write-Host "----- owner script output ($name, exit $($p.ExitCode)) -----"; ($t -split "`r?`n" | Where-Object { $_ -match '^\[|RESULT|STOP|error|Error|kept|removed|Nothing|Rollback|refus' } | Select-Object -First 40) | ForEach-Object { Write-Host "  | $_" }
     return @{ Exit = $p.ExitCode; Text = $t }
@@ -70,26 +71,6 @@ function Control([string]$name, [scriptblock]$body) {
 }
 
 # ---------------------------------------------------------------------------------------------- positive controls
-Control 'P1 full owner path (real benchmark, app opened and closed twice, rollback)' {
-    $pkg = NewPkg 'P1'; $orig = Join-Path $Work 'P1\orig'; Originals $orig 350 -WithJunction; $s0 = TreeSums $orig; $o0 = TreeSums "$orig-outside"
-    $copy = Join-Path $Work 'P1\copy'
-    $r = RunOwner $pkg @('-CopyFrom', $orig, '-Samples', $copy, '-CiAutoCloseSeconds', '15', '-CiReopenAnswer', 'y') 'P1-run'
-    $z = ZipText $pkg
-    Expect 'P1 verdict CLEAN, exit 0' ((Result $r.Text) -eq 'CLEAN' -and $r.Exit -eq 0) "exit $($r.Exit), result $(Result $r.Text)"
-    Expect 'P1 exactly 300 copied, the junction not followed' ($r.Text -match '300 sounds' -and $r.Text -match 'links/junctions not followed: 1' -and @(Get-ChildItem $copy -Recurse -File).Count -eq 300 -and -not (Test-Path (Join-Path $copy 'aaa-junction'))) 'copy count and junction'
-    Expect 'P1 benchmark ran and passed its gates' ($r.Text -match '\[PASS   \] benchmark: all 31 budget gates passed') 'bench'
-    Expect 'P1 resources measured against budgets (app sessions, self-tests)' ($r.Text -match '\[PASS   \] resources: app session 1' -and $r.Text -match '\[PASS   \] resources: self-test') 'resources'
-    $res = if ($z) { $z['resources.txt'] } else { '' }
-    $wseen = 0; if ($res -match 'self-test\|0\|[\d.]+\|\d+\|[\d.]+\|\d+\|(\d+)\|') { $wseen = [int]$Matches[1] }
-    Expect 'P1 worker processes are seen by the monitor (self-test audition worker)' ($wseen -ge 1) "workers seen in self-test: $wseen"
-    $leak = ZipLeaks $z
-    Expect 'P1 evidence zip has summary.txt and no work, package or profile path in any file' ($z -and $z.ContainsKey('summary.txt') -and $leak -eq '' -and (($z.Values | Out-String) -match '<PACKAGE>')) "leaks: $leak"
-    Expect 'P1 summary lists every required check as PASS and the CI options used' ($z -and $z['summary.txt'] -match 'ci_controls_used: .*CiAutoCloseSeconds' -and $z['summary.txt'] -match 'ci_controls_used: .*CiReopenAnswer' -and $z['summary.txt'] -notmatch '(?m)^(FAIL|SKIPPED) ') 'summary'
-    $c0 = TreeSums $copy
-    $rb = RunOwner $pkg @('-Rollback') 'P1-rollback'
-    Expect 'P1 rollback removes the three trial folders, keeps package, evidence and copy' ($rb.Exit -eq 0 -and -not (Test-Path "$pkg\Trial\Data") -and -not (Test-Path "$pkg\Trial\Assets") -and -not (Test-Path "$pkg\Trial\Exports") -and (Test-Path "$pkg\SampleLibraryDudu.exe") -and (Test-Path "$pkg\Trial\Evidence") -and (TreeSums $copy) -eq $c0) "exit $($rb.Exit)"
-    Expect 'P1 originals unchanged (incl. the junction target)' ((TreeSums $orig) -eq $s0 -and (TreeSums "$orig-outside") -eq $o0) 'originals'
-}
 Control 'P2 without the benchmark: CLEAN but the benchmark is reported SKIPPED, not passed' {
     $pkg = NewPkg 'P2'; $orig = Join-Path $Work 'P2\orig'; Originals $orig 40; $s0 = TreeSums $orig
     $r = RunOwner $pkg @('-CopyFrom', $orig, '-Samples', (Join-Path $Work 'P2\copy'), '-SkipBench', '-CiAutoCloseSeconds', '10', '-CiReopenAnswer', 'y') 'P2'
@@ -193,6 +174,27 @@ Control 'L1 launcher refuses before the check has created the trial data folder'
     Expect 'L1 refused, no data folder, no app process' ($o -match 'Run "Run P-1a check.cmd" first' -and -not (Test-Path "$pkg\Trial\Data") -and -not (Get-Process SampleLibraryDudu -ErrorAction SilentlyContinue)) 'launcher'
 }
 
+# the long one last (real 100k benchmark)
+Control 'P1 full owner path (real benchmark, app opened and closed twice, rollback)' {
+    $pkg = NewPkg 'P1'; $orig = Join-Path $Work 'P1\orig'; Originals $orig 350 -WithJunction; $s0 = TreeSums $orig; $o0 = TreeSums "$orig-outside"
+    $copy = Join-Path $Work 'P1\copy'
+    $r = RunOwner $pkg @('-CopyFrom', $orig, '-Samples', $copy, '-CiAutoCloseSeconds', '15', '-CiReopenAnswer', 'y') 'P1-run' 60
+    $z = ZipText $pkg
+    Expect 'P1 verdict CLEAN, exit 0' ((Result $r.Text) -eq 'CLEAN' -and $r.Exit -eq 0) "exit $($r.Exit), result $(Result $r.Text)"
+    Expect 'P1 exactly 300 copied, the junction not followed' ($r.Text -match '300 sounds' -and $r.Text -match 'links/junctions not followed: 1' -and @(Get-ChildItem $copy -Recurse -File).Count -eq 300 -and -not (Test-Path (Join-Path $copy 'aaa-junction'))) 'copy count and junction'
+    Expect 'P1 benchmark ran and passed its gates' ($r.Text -match '\[PASS   \] benchmark: all 31 budget gates passed') 'bench'
+    Expect 'P1 resources measured against budgets (app sessions, self-tests)' ($r.Text -match '\[PASS   \] resources: app session 1' -and $r.Text -match '\[PASS   \] resources: self-test') 'resources'
+    $res = if ($z) { $z['resources.txt'] } else { '' }
+    $wseen = 0; if ($res -match 'self-test\|0\|[\d.]+\|\d+\|[\d.]+\|\d+\|(\d+)\|') { $wseen = [int]$Matches[1] }
+    Expect 'P1 worker processes are seen by the monitor (self-test audition worker)' ($wseen -ge 1) "workers seen in self-test: $wseen"
+    $leak = ZipLeaks $z
+    Expect 'P1 evidence zip has summary.txt and no work, package or profile path in any file' ($z -and $z.ContainsKey('summary.txt') -and $leak -eq '' -and (($z.Values | Out-String) -match '<PACKAGE>')) "leaks: $leak"
+    Expect 'P1 summary lists every required check as PASS and the CI options used' ($z -and $z['summary.txt'] -match 'ci_controls_used: .*CiAutoCloseSeconds' -and $z['summary.txt'] -match 'ci_controls_used: .*CiReopenAnswer' -and $z['summary.txt'] -notmatch '(?m)^(FAIL|SKIPPED) ') 'summary'
+    $c0 = TreeSums $copy
+    $rb = RunOwner $pkg @('-Rollback') 'P1-rollback'
+    Expect 'P1 rollback removes the three trial folders, keeps package, evidence and copy' ($rb.Exit -eq 0 -and -not (Test-Path "$pkg\Trial\Data") -and -not (Test-Path "$pkg\Trial\Assets") -and -not (Test-Path "$pkg\Trial\Exports") -and (Test-Path "$pkg\SampleLibraryDudu.exe") -and (Test-Path "$pkg\Trial\Evidence") -and (TreeSums $copy) -eq $c0) "exit $($rb.Exit)"
+    Expect 'P1 originals unchanged (incl. the junction target)' ((TreeSums $orig) -eq $s0 -and (TreeSums "$orig-outside") -eq $o0) 'originals'
+}
 $results | Set-Content (Join-Path $Out 'controls.txt')
 Write-Host "`n$($results.Count) results, $bad unexpected"
 if ($bad) { exit 1 }
