@@ -404,7 +404,7 @@ jobs:
           Copy-Item "library\p1a\P1a-Check.ps1", "library\p1a\P1a-INSTRUCTIONS.txt", "library\p1a\Start Sample Library Dudu.cmd", "library\p1a\Run P-1a check.cmd" $d
           foreach ($f in Get-ChildItem $d -File | Where-Object { $_.Extension -in '.ps1', '.txt', '.cmd' }) {
             $t = [IO.File]::ReadAllText($f.FullName) -replace "`r?`n", "`r`n"; [IO.File]::WriteAllText($f.FullName, $t, (New-Object Text.ASCIIEncoding)) }
-          $cxx = (Get-ChildItem build\CMakeFiles -Recurse -Filter CMakeCXXCompiler.cmake | Select-Object -First 1 | Select-String 'set\(CMAKE_CXX_COMPILER_VERSION').Line
+          $cxx = (Get-ChildItem build\CMakeFiles -Recurse -Filter CMakeCXXCompiler.cmake | Select-Object -First 1 | Select-String 'set\(CMAKE_CXX_COMPILER_VERSION "' | Select-Object -First 1).Line
           $prov = @(
             "product: Sample Library Dudu - portable Windows x64 build for the P-1a owner-PC trial (not an installer; not code-signed)",
             "exe_sha256: $h",
@@ -426,14 +426,21 @@ jobs:
           if (-not $ez) { throw "P-1a script made no evidence zip" }
           Copy-Item $ez.FullName out\p1a-smoke-evidence.zip
           Remove-Item -Recurse -Force (Join-Path $d 'Trial')
-          Get-ChildItem $d -File | Get-FileHash -Algorithm SHA256 | ForEach-Object { "$($_.Hash)  $(Split-Path $_.Path -Leaf)" } | Out-File -Encoding ascii (Join-Path $d 'SHA256SUMS.txt')
+          $sums = @(Get-ChildItem $d -File | Sort-Object Name | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash)  $($_.Name)" })
+          $sums | Out-File -Encoding ascii (Join-Path $d 'SHA256SUMS.txt')
           Get-Content (Join-Path $d 'SHA256SUMS.txt') | Out-Host
           New-Item -ItemType Directory -Force out\p1a | Out-Null
-          $zip = "out\p1a\$name.zip"
-          Compress-Archive -Path $d -DestinationPath $zip
-          $zh = (Get-FileHash $zip -Algorithm SHA256).Hash
-          "package $name.zip $((Get-Item $zip).Length) bytes sha256 $zh; exe sha256 $h" | Tee-Object out\p1a\PACKAGE.txt
-          python -c "import base64,hashlib,sys; d=open(sys.argv[1],'rb').read(); print('----- BEGIN P1A PACKAGE %s sha256=%s bytes=%d -----' % (sys.argv[1], hashlib.sha256(d).hexdigest(), len(d))); b=base64.b64encode(d).decode(); [print(b[i:i+120]) for i in range(0, len(b), 120)]; print('----- END P1A PACKAGE -----')" $zip
+          # two zips with the same top folder (each under the Drive upload limit): the app package, and the benchmark add-on
+          $stage = Join-Path $env:RUNNER_TEMP 'p1a-bench'; New-Item -ItemType Directory -Force (Join-Path $stage $name) | Out-Null
+          Move-Item (Join-Path $d 'sld_bench.exe') (Join-Path $stage $name)
+          $zip = "out\p1a\$name.zip"; $bzip = "out\p1a\$name-bench-addon.zip"
+          Compress-Archive -Path $d -DestinationPath $zip -CompressionLevel Optimal
+          Compress-Archive -Path (Join-Path $stage $name) -DestinationPath $bzip -CompressionLevel Optimal
+          foreach ($z in $zip, $bzip) { "package $(Split-Path $z -Leaf) $((Get-Item $z).Length) bytes sha256 $((Get-FileHash $z -Algorithm SHA256).Hash)" | Tee-Object -Append out\p1a\PACKAGE.txt }
+          "exe sha256 $h" | Tee-Object -Append out\p1a\PACKAGE.txt
+          foreach ($z in $zip, $bzip) {
+            python -c "import base64,hashlib,sys; d=open(sys.argv[1],'rb').read(); print('----- BEGIN P1A PACKAGE %s sha256=%s bytes=%d -----' % (sys.argv[1], hashlib.sha256(d).hexdigest(), len(d))); b=base64.b64encode(d).decode(); [print(b[i:i+120]) for i in range(0, len(b), 120)]; print('----- END P1A PACKAGE -----')" $z
+          }
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: results-windows, path: out }

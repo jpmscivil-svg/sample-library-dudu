@@ -4,9 +4,11 @@ Before anything: you have agreed to the P-1a consent request (separate message).
 folders until step B3, and then only a small disposable COPY. Your originals are never written to.
 
 A. SET UP (5 minutes)
-  1. Download the package ZIP. Right-click it > Properties > tick "Unblock" > OK (otherwise Windows blocks the scripts).
-  2. Extract it to a NEW folder outside every sample folder, e.g.  D:\DuduTrial\Package
-     Everything the trial creates stays in that folder (Trial\...).
+  1. Download both ZIPs (the app package and the "-bench-addon"). For each: right-click > Properties > tick "Unblock"
+     > OK (otherwise Windows blocks the scripts).
+  2. Extract both into the same NEW folder outside every sample folder, e.g.  D:\DuduTrial  (each contains the same
+     SampleLibraryDudu-P1a-... folder; the add-on only adds sld_bench.exe - without it the benchmark is skipped).
+     Everything the trial creates stays in that package folder (Trial\...).
   3. Optional check: open PowerShell in that folder and run  Get-FileHash SampleLibraryDudu.exe
      It must equal exe_sha256 in PROVENANCE.txt. The check script does this for you anyway.
   4. Windows may show "Windows protected your PC" (the app is not code-signed): More info > Run anyway.
