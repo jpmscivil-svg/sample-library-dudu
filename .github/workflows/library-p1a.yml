@@ -25,7 +25,7 @@ jobs:
         with: { persist-credentials: false }
       - name: Accepted binaries from run 47554471841 (artifact results-windows)
         uses: actions/download-artifact@v4
-        with: { name: results-windows, run-id: "${{ env.SOURCE_RUN }}", github-token: "${{ github.token }}", path: src-artifact }
+        with: { name: results-windows, repository: "jpmscivil-svg/SamplerDudu", run-id: "${{ env.SOURCE_RUN }}", github-token: "${{ github.token }}", path: src-artifact }   # the accepted run is in SamplerDudu (read only)
       - name: Assemble the wrapper-revision-2 package (accepted exe and bench, corrected scripts)
         shell: pwsh
         run: |
