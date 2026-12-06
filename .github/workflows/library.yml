@@ -424,9 +424,28 @@ jobs:
           # smoke test of the owner's script exactly as shipped (Windows PowerShell 5.1): verify, PC record, self-tests, evidence zip
           $sm = Join-Path $env:RUNNER_TEMP "p1a-smoke\samples"; New-Item -ItemType Directory -Force $sm | Out-Null
           python library/tools/make_selftest_wav.py $sm | Out-Null
-          # wrapper revision 2 (N29) needs -CopyFrom (one source folder) and a new -Samples folder; the app sessions are closed by CI as in control P2
+          # D4 (KR10), a known defect of the shipped wrapper revision 2: P1a-Check.ps1 keys its fingerprint rows by relative
+          # path in a hashtable and iterates $h.Rows.Keys. A top-level folder named "Keys" in the copy shadows the .Keys
+          # property (PowerShell resolves the entry first), so the compare iterates that row's value and reports
+          # "1 added, 1 removed": a false STOP (fail-safe; never a false CLEAN). The frozen script is not changed here.
+          # Control A pins the defect on a copy of the package; the main smoke below uses a layout without "Keys".
+          $dA = Join-Path $env:RUNNER_TEMP "p1a-d4\$name"; New-Item -ItemType Directory -Force $dA | Out-Null
+          Copy-Item (Join-Path $d '*') $dA
+          $cpA = Join-Path $env:RUNNER_TEMP "p1a-d4\copy"
+          powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $dA 'P1a-Check.ps1') -CopyFrom $sm -Samples $cpA -SkipBench -CiAutoCloseSeconds 10 -CiReopenAnswer y | Tee-Object out\p1a-d4-control.txt
+          $privA = @(Get-ChildItem (Join-Path $dA 'Trial\Evidence') -Directory -Filter '*-private-not-for-sharing' | ForEach-Object { Get-Content (Join-Path $_.FullName 'copy-changes-with-names.txt') })
+          $privA | Tee-Object -Append out\p1a-d4-control.txt
+          $fA = @(Get-ChildItem $cpA -Recurse -Force | ForEach-Object { "$($_.Attributes)|$($_.CreationTimeUtc.Ticks)|$($_.LastWriteTimeUtc.Ticks)|$($_.FullName.Substring($cpA.Length))" })
+          $fA | Tee-Object -Append out\p1a-d4-control.txt
+          $keysDir = Get-Item (Join-Path $cpA 'Keys')
+          $shadow = "dir|$([int]$keysDir.Attributes)|$($keysDir.CreationTimeUtc.Ticks)"
+          if (-not (Select-String -Path out\p1a-d4-control.txt -Pattern 'RESULT: STOP - fingerprint after: the disposable copy CHANGED: 0 changed, 1 added, 1 removed' -SimpleMatch -Quiet)) {
+            throw "D4 control: expected the known false STOP; if the script now ends CLEAN, D4 is fixed - update this control" }
+          if (($privA -join "`n") -ne "added $shadow`nremoved $shadow") { throw "D4 control: the STOP is not the Keys-shadowing pattern ($shadow); investigate as a real change in the copy" }
+          "D4 control: false STOP reproduced exactly; mechanism confirmed (compared key = the 'Keys' row value $shadow)" | Tee-Object -Append out\p1a-d4-control.txt
+          # main smoke: the same tone, copied from its own folder, so the copy has no top-level "Keys" entry
           $cp = Join-Path $env:RUNNER_TEMP "p1a-smoke\copy"
-          powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $d 'P1a-Check.ps1') -CopyFrom $sm -Samples $cp -SkipBench -CiAutoCloseSeconds 10 -CiReopenAnswer y | Tee-Object out\p1a-smoke.txt
+          powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $d 'P1a-Check.ps1') -CopyFrom (Join-Path $sm 'Keys') -Samples $cp -SkipBench -CiAutoCloseSeconds 10 -CiReopenAnswer y | Tee-Object out\p1a-smoke.txt
           if (-not (Select-String -Path out\p1a-smoke.txt -Pattern 'RESULT: CLEAN' -Quiet)) {
             # CI data is synthetic, so the private (unredacted) evidence may be shown to diagnose the STOP
             Get-ChildItem (Join-Path $d 'Trial\Evidence') -Directory -Filter '*-private-not-for-sharing' | ForEach-Object {
