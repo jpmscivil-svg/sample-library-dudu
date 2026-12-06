@@ -27,7 +27,7 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - name: Pinned Python dependencies (wheels only)
-        run: python -m pip install --only-binary=:all: -r library/eval/requirements.txt
+        run: python -m pip install --only-binary=":all:" -r library/eval/requirements.txt
       - name: Author's harness tests (synthetic corpus, no network)
         run: python -m unittest discover -s library/eval/tests -v
 
@@ -49,7 +49,7 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - name: Pinned Python dependencies (wheels only)
-        run: python -m pip install --only-binary=:all: -r library/eval/requirements.txt
+        run: python -m pip install --only-binary=":all:" -r library/eval/requirements.txt
       - name: Fetch the pinned corpus subset (sparse, read-only)
         run: |
           set -e
