@@ -1,0 +1,89 @@
+# P-1a owner package, wrapper revision 2 (packaging only, N29). No build: the package is assembled from the exact
+# SampleLibraryDudu.exe and sld_bench.exe already accepted (A5, N28) - taken from the results-windows artifact of run
+# 47554471841 and hash-checked - plus the corrected scripts of this commit. The positive and negative controls run
+# against that exact package before it is printed (base64) for extraction. Triggers only on p1a-* branches.
+name: library-p1a
+on:
+  push:
+    branches: [ "p1a-*" ]
+permissions:
+  contents: read
+  actions: read
+concurrency: { group: "library-p1a-${{ github.ref }}", cancel-in-progress: true }
+env:
+  SOURCE_RUN: "47554471841"
+  EXE_SHA256: "0B577FA2F8FDE13CB1628DF0D71F9612877376D624E0CC2805EB9C6789E76D29"
+  BENCH_SHA256: "76E941BEC449DF0C20844B20A72F20F2BBAB9B0E904AE3ED49386B2743B0692B"
+  PKG_ZIP_SHA256: "4DCF80CC03126B916F4FAE2CDAB24D1E13291FE5BC34DA5AF5D1A6F0914F0040"
+  ADDON_ZIP_SHA256: "7F6770A0C0E4DF1D3A16B0A07C0DDBA7EB7C37152D8388DE5F8C99DC1C3C581A"
+jobs:
+  package-and-controls:
+    runs-on: windows-2022
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - name: Accepted binaries from run 47554471841 (artifact results-windows)
+        uses: actions/download-artifact@v4
+        with: { name: results-windows, run-id: "${{ env.SOURCE_RUN }}", github-token: "${{ github.token }}", path: src-artifact }
+      - name: Assemble the wrapper-revision-2 package (accepted exe and bench, corrected scripts)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $z1 = Get-Item src-artifact\p1a\SampleLibraryDudu-P1a-ee629dc.zip; $z2 = Get-Item src-artifact\p1a\SampleLibraryDudu-P1a-ee629dc-bench-addon.zip
+          if ((Get-FileHash $z1).Hash -ne $env:PKG_ZIP_SHA256 -or (Get-FileHash $z2).Hash -ne $env:ADDON_ZIP_SHA256) { throw "N28 zips differ from the accepted hashes" }
+          Expand-Archive $z1 x; Expand-Archive $z2 x -Force
+          $old = 'x\SampleLibraryDudu-P1a-ee629dc'
+          if ((Get-FileHash "$old\SampleLibraryDudu.exe").Hash -ne $env:EXE_SHA256 -or (Get-FileHash "$old\sld_bench.exe").Hash -ne $env:BENCH_SHA256) { throw "binaries differ from the accepted hashes" }
+          $name = "SampleLibraryDudu-P1a-ee629dc-wrapper2"
+          $d = Join-Path $env:RUNNER_TEMP "pkg\$name"; New-Item -ItemType Directory -Force $d | Out-Null
+          Copy-Item "$old\SampleLibraryDudu.exe", "$old\sld_bench.exe" $d
+          Copy-Item "library\p1a\P1a-Check.ps1", "library\p1a\P1a-INSTRUCTIONS.txt", "library\p1a\Start Sample Library Dudu.cmd", "library\p1a\Run P-1a check.cmd" $d
+          $prov = @(Get-Content "$old\PROVENANCE.txt" | ForEach-Object { $_.TrimEnd() })
+          $prov += "wrapper: revision 2 (packaging-only correction, N29): scripts from commit $env:GITHUB_SHA; package assembled and controls run in https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID (attempt $env:GITHUB_RUN_ATTEMPT)"
+          $prov += "binaries: unchanged - SampleLibraryDudu.exe and sld_bench.exe taken from the N28 package (sha256 $env:PKG_ZIP_SHA256 / $env:ADDON_ZIP_SHA256) in the results-windows artifact of run $env:SOURCE_RUN; hashes re-checked here"
+          $prov | Out-File -Encoding ascii "$d\PROVENANCE.txt"
+          foreach ($f in Get-ChildItem $d -File | Where-Object { $_.Extension -in '.ps1', '.txt', '.cmd' }) {
+            $t = [IO.File]::ReadAllText($f.FullName) -replace "`r?`n", "`r`n"; [IO.File]::WriteAllText($f.FullName, $t, (New-Object Text.ASCIIEncoding)) }
+          $sums = @(Get-ChildItem $d -File | Sort-Object Name | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash)  $($_.Name)" })
+          $sums | Out-File -Encoding ascii "$d\SHA256SUMS.txt"
+          Get-Content "$d\PROVENANCE.txt", "$d\SHA256SUMS.txt" | Out-Host
+          "PKG=$d" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "PKGNAME=$name" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item src-artifact\budgets-windows.json out\bench-of-accepted-exe.json
+      - name: Owner script parses under Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          $e = $null; $null = [System.Management.Automation.Language.Parser]::ParseFile("$env:PKG\P1a-Check.ps1", [ref]$null, [ref]$e)
+          if ($e) { $e | Out-Host; throw "parse errors" }
+          $PSVersionTable.PSVersion
+      - name: Positive and negative controls against the exact package
+        shell: pwsh
+        timeout-minutes: 120
+        run: |
+          $before = @(Get-ChildItem $env:PKG -File | Sort-Object Name | ForEach-Object { "$((Get-FileHash $_.FullName).Hash) $($_.Name)" })
+          & library\p1a\ci\P1a-Controls.ps1 -Pkg $env:PKG -BenchJson out\bench-of-accepted-exe.json -Work (Join-Path $env:RUNNER_TEMP 'p1a-controls') -Out out\controls
+          $rc = $LASTEXITCODE
+          $after = @(Get-ChildItem $env:PKG -File | Sort-Object Name | ForEach-Object { "$((Get-FileHash $_.FullName).Hash) $($_.Name)" })
+          if (Compare-Object $before $after) { throw "the package itself changed during the controls" }
+          Get-Content out\controls\controls.txt | Out-Host
+          if ($rc -ne 0) { throw "controls not as expected" }
+      - name: Zip and print the package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path "$env:PKG\Trial") { throw "package dir was used" }
+          $stage = Join-Path $env:RUNNER_TEMP 'zipstage'; New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item -Recurse $env:PKG $stage
+          Remove-Item "$stage\$env:PKGNAME\sld_bench.exe"     # the bench add-on zip of N28 is unchanged and still applies
+          New-Item -ItemType Directory -Force out\p1a | Out-Null
+          $zip = "out\p1a\$env:PKGNAME.zip"
+          Compress-Archive -Path "$stage\$env:PKGNAME" -DestinationPath $zip -CompressionLevel Optimal
+          "package $env:PKGNAME.zip $((Get-Item $zip).Length) bytes sha256 $((Get-FileHash $zip).Hash)" | Tee-Object out\p1a\PACKAGE.txt
+          python -c "import base64,hashlib,sys; d=open(sys.argv[1],'rb').read(); print('----- BEGIN P1A PACKAGE %s sha256=%s bytes=%d -----' % (sys.argv[1], hashlib.sha256(d).hexdigest(), len(d))); b=base64.b64encode(d).decode(); [print(b[i:i+120]) for i in range(0, len(b), 120)]; print('----- END P1A PACKAGE -----')" $zip
+          Compress-Archive -Path out\controls\* -DestinationPath out\p1a\controls-evidence.zip
+          python -c "import base64,hashlib,sys; d=open(sys.argv[1],'rb').read(); print('----- BEGIN P1A PACKAGE %s sha256=%s bytes=%d -----' % (sys.argv[1], hashlib.sha256(d).hexdigest(), len(d))); b=base64.b64encode(d).decode(); [print(b[i:i+120]) for i in range(0, len(b), 120)]; print('----- END P1A PACKAGE -----')" out\p1a\controls-evidence.zip
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: p1a-wrapper2, path: out }
