@@ -424,7 +424,9 @@ jobs:
           # smoke test of the owner's script exactly as shipped (Windows PowerShell 5.1): verify, PC record, self-tests, evidence zip
           $sm = Join-Path $env:RUNNER_TEMP "p1a-smoke\samples"; New-Item -ItemType Directory -Force $sm | Out-Null
           python library/tools/make_selftest_wav.py $sm | Out-Null
-          powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $d 'P1a-Check.ps1') -Samples $sm -SkipBench -SkipGui | Tee-Object out\p1a-smoke.txt
+          # wrapper revision 2 (N29) needs -CopyFrom (one source folder) and a new -Samples folder; the app sessions are closed by CI as in control P2
+          $cp = Join-Path $env:RUNNER_TEMP "p1a-smoke\copy"
+          powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $d 'P1a-Check.ps1') -CopyFrom $sm -Samples $cp -SkipBench -CiAutoCloseSeconds 10 -CiReopenAnswer y | Tee-Object out\p1a-smoke.txt
           if (-not (Select-String -Path out\p1a-smoke.txt -Pattern 'RESULT: CLEAN' -Quiet)) { throw "P-1a script smoke test did not end CLEAN" }
           $ez = Get-ChildItem (Join-Path $d 'Trial\Evidence') -Filter 'P1a-evidence-*.zip'
           if (-not $ez) { throw "P-1a script made no evidence zip" }
