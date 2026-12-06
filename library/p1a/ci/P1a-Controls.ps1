@@ -216,3 +216,4 @@ Control 'P4 real 100k benchmark through the owner script, verdict follows its ga
 $results | Set-Content (Join-Path $Out 'controls.txt')
 Write-Host "`n$($results.Count) results, $bad unexpected"
 if ($bad) { exit 1 }
+exit 0   # explicit: $LASTEXITCODE would otherwise be that of the last native command (diskpart, subst, ...)
