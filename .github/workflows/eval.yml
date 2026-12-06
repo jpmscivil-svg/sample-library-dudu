@@ -14,7 +14,7 @@ concurrency: { group: "eval-${{ github.ref }}", cancel-in-progress: true }
 env:
   VCSL_URL: "https://github.com/sgossner/VCSL"
   VCSL_COMMIT: "c1ea7bcc3c7309650ab0da9d15c9cd1fbc4a4c7e"
-  ISOLATION_BASE: "e7f5981fde717a8787f914095eb96b115d6bfd30"   # WO-L1 isolation rule: only library/eval/ and this file change relative to it
+  ISOLATION_BASE: "7b3dc766b694265ca5f084e4f673625209a94901"   # WO-L1 isolation rule: only library/eval/ and this file change relative to it (PR 1 head 7b3dc76, merged in at the observer's request; was e7f5981)
   PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
