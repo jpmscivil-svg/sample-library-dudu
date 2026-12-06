@@ -1,0 +1,2727 @@
+{
+"filelist_sha256": "3c33c1b09fdc179b889effb539b643c07945be347e8412d56865bbd0462da781",
+"rule": "two round-robin siblings + one same-folder file with a different rr-stripped name; the odd file is the answer",
+"seed": 17,
+"triplets": [
+{
+"odd": 591,
+"odd_rel": "Idiophones/Struck Idiophones/Cabasa/Cabasa1_Rub_v2_rr1_Mid.wav",
+"sibling_a": 587,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Cabasa/Cabasa1_Hit_rr1_Mid.wav",
+"sibling_b": 588,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Cabasa/Cabasa1_Hit_rr2_Mid.wav"
+},
+{
+"odd": 591,
+"odd_rel": "Idiophones/Struck Idiophones/Cabasa/Cabasa1_Rub_v2_rr1_Mid.wav",
+"sibling_a": 589,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Cabasa/Cabasa1_Rub_v1_rr1_Mid.wav",
+"sibling_b": 590,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Cabasa/Cabasa1_Rub_v1_rr2_Mid.wav"
+},
+{
+"odd": 588,
+"odd_rel": "Idiophones/Struck Idiophones/Cabasa/Cabasa1_Hit_rr2_Mid.wav",
+"sibling_a": 591,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Cabasa/Cabasa1_Rub_v2_rr1_Mid.wav",
+"sibling_b": 592,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Cabasa/Cabasa1_Rub_v2_rr2_Mid.wav"
+},
+{
+"odd": 603,
+"odd_rel": "Idiophones/Struck Idiophones/Cajon/Cajon_hit2_pp_rr1.wav",
+"sibling_a": 593,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Cajon/Cajon_hit1_f_rr1.wav",
+"sibling_b": 594,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Cajon/Cajon_hit1_f_rr2.wav"
+},
+{
+"odd": 599,
+"odd_rel": "Idiophones/Struck Idiophones/Cajon/Cajon_hit2_f_rr1.wav",
+"sibling_a": 595,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Cajon/Cajon_hit1_fff_rr1.wav",
+"sibling_b": 596,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Cajon/Cajon_hit1_fff_rr2.wav"
+},
+{
+"odd": 601,
+"odd_rel": "Idiophones/Struck Idiophones/Cajon/Cajon_hit2_mp_rr1.wav",
+"sibling_a": 597,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Cajon/Cajon_hit1_mp_rr1.wav",
+"sibling_b": 598,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Cajon/Cajon_hit1_mp_rr2.wav"
+},
+{
+"odd": 605,
+"odd_rel": "Idiophones/Struck Idiophones/Cajon/Cajon_hit3_f_rr1.wav",
+"sibling_a": 599,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Cajon/Cajon_hit2_f_rr1.wav",
+"sibling_b": 600,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Cajon/Cajon_hit2_f_rr2.wav"
+},
+{
+"odd": 604,
+"odd_rel": "Idiophones/Struck Idiophones/Cajon/Cajon_hit2_pp_rr2.wav",
+"sibling_a": 601,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Cajon/Cajon_hit2_mp_rr1.wav",
+"sibling_b": 602,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Cajon/Cajon_hit2_mp_rr2.wav"
+},
+{
+"odd": 610,
+"odd_rel": "Idiophones/Struck Idiophones/Cajon/Cajon_hit3_p_rr2.wav",
+"sibling_a": 603,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Cajon/Cajon_hit2_pp_rr1.wav",
+"sibling_b": 604,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Cajon/Cajon_hit2_pp_rr2.wav"
+},
+{
+"odd": 603,
+"odd_rel": "Idiophones/Struck Idiophones/Cajon/Cajon_hit2_pp_rr1.wav",
+"sibling_a": 605,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Cajon/Cajon_hit3_f_rr1.wav",
+"sibling_b": 606,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Cajon/Cajon_hit3_f_rr2.wav"
+},
+{
+"odd": 604,
+"odd_rel": "Idiophones/Struck Idiophones/Cajon/Cajon_hit2_pp_rr2.wav",
+"sibling_a": 607,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Cajon/Cajon_hit3_mp_rr1.wav",
+"sibling_b": 608,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Cajon/Cajon_hit3_mp_rr2.wav"
+},
+{
+"odd": 594,
+"odd_rel": "Idiophones/Struck Idiophones/Cajon/Cajon_hit1_f_rr2.wav",
+"sibling_a": 609,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Cajon/Cajon_hit3_p_rr1.wav",
+"sibling_b": 610,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Cajon/Cajon_hit3_p_rr2.wav"
+},
+{
+"odd": 617,
+"odd_rel": "Idiophones/Struck Idiophones/Claps/SoloClap_vl1.wav",
+"sibling_a": 613,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Claps/Clap_rr3.wav",
+"sibling_b": 614,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Claps/Clap_rr4.wav"
+},
+{
+"odd": 695,
+"odd_rel": "Idiophones/Struck Idiophones/Guiro/Guiro_Fast_rr1_Mid.wav",
+"sibling_a": 696,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Guiro/Guiro_Hit_rr1_Mid.wav",
+"sibling_b": 697,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Guiro/Guiro_Hit_rr2_Mid.wav"
+},
+{
+"odd": 741,
+"odd_rel": "Idiophones/Struck Idiophones/Hi-Hat Cymbal/HiHat_HitLoose_rr1_Mid.wav",
+"sibling_a": 731,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Hi-Hat Cymbal/HiHat_Close_rr1_Mid.wav",
+"sibling_b": 732,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Hi-Hat Cymbal/HiHat_Close_rr2_Mid.wav"
+},
+{
+"odd": 737,
+"odd_rel": "Idiophones/Struck Idiophones/Hi-Hat Cymbal/HiHat_HitC_v3_rr1_Mid.wav",
+"sibling_a": 733,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Hi-Hat Cymbal/HiHat_HitC_v1_rr1_Mid.wav",
+"sibling_b": 734,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Hi-Hat Cymbal/HiHat_HitC_v1_rr2_Mid.wav"
+},
+{
+"odd": 734,
+"odd_rel": "Idiophones/Struck Idiophones/Hi-Hat Cymbal/HiHat_HitC_v1_rr2_Mid.wav",
+"sibling_a": 735,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Hi-Hat Cymbal/HiHat_HitC_v2_rr1_Mid.wav",
+"sibling_b": 736,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Hi-Hat Cymbal/HiHat_HitC_v2_rr2_Mid.wav"
+},
+{
+"odd": 743,
+"odd_rel": "Idiophones/Struck Idiophones/Hi-Hat Cymbal/HiHat_HitOC_rr5_Mid.wav",
+"sibling_a": 737,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Hi-Hat Cymbal/HiHat_HitC_v3_rr1_Mid.wav",
+"sibling_b": 738,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Hi-Hat Cymbal/HiHat_HitC_v3_rr2_Mid.wav"
+},
+{
+"odd": 736,
+"odd_rel": "Idiophones/Struck Idiophones/Hi-Hat Cymbal/HiHat_HitC_v2_rr2_Mid.wav",
+"sibling_a": 739,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Hi-Hat Cymbal/HiHat_HitC_v4_rr1_Mid.wav",
+"sibling_b": 740,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Hi-Hat Cymbal/HiHat_HitC_v4_rr2_Mid.wav"
+},
+{
+"odd": 732,
+"odd_rel": "Idiophones/Struck Idiophones/Hi-Hat Cymbal/HiHat_Close_rr2_Mid.wav",
+"sibling_a": 741,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Hi-Hat Cymbal/HiHat_HitLoose_rr1_Mid.wav",
+"sibling_b": 742,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Hi-Hat Cymbal/HiHat_HitLoose_rr2_Mid.wav"
+},
+{
+"odd": 731,
+"odd_rel": "Idiophones/Struck Idiophones/Hi-Hat Cymbal/HiHat_Close_rr1_Mid.wav",
+"sibling_a": 744,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Hi-Hat Cymbal/HiHat_HitO_rr1_Mid.wav",
+"sibling_b": 745,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Hi-Hat Cymbal/HiHat_HitO_rr2_Mid.wav"
+},
+{
+"odd": 784,
+"odd_rel": "Idiophones/Struck Idiophones/Ratchet/Ratchet1_Fast_rr1_Mid.wav",
+"sibling_a": 782,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Ratchet/Ratchet1_Crank_rr1_Mid.wav",
+"sibling_b": 783,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Ratchet/Ratchet1_Crank_rr3_Mid.wav"
+},
+{
+"odd": 785,
+"odd_rel": "Idiophones/Struck Idiophones/Ratchet/Ratchet1_Slow_rr1_Mid.wav",
+"sibling_a": 786,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Ratchet/Ratchet2_Crank_v1_rr1_Mid.wav",
+"sibling_b": 787,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Ratchet/Ratchet2_Crank_v1_rr2_Mid.wav"
+},
+{
+"odd": 796,
+"odd_rel": "Idiophones/Struck Idiophones/Shaker, Large/LShaker_Shake1U_rr1_Mid.wav",
+"sibling_a": 792,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Shaker, Large/LShaker_Hit_rr1_Mid.wav",
+"sibling_b": 793,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Shaker, Large/LShaker_Hit_rr2_Mid.wav"
+},
+{
+"odd": 797,
+"odd_rel": "Idiophones/Struck Idiophones/Shaker, Large/LShaker_Shake1U_rr4_Mid.wav",
+"sibling_a": 794,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Shaker, Large/LShaker_Shake1D_rr2_Mid.wav",
+"sibling_b": 795,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Shaker, Large/LShaker_Shake1D_rr3_Mid.wav"
+},
+{
+"odd": 795,
+"odd_rel": "Idiophones/Struck Idiophones/Shaker, Large/LShaker_Shake1D_rr3_Mid.wav",
+"sibling_a": 796,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Shaker, Large/LShaker_Shake1U_rr1_Mid.wav",
+"sibling_b": 797,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Shaker, Large/LShaker_Shake1U_rr4_Mid.wav"
+},
+{
+"odd": 802,
+"odd_rel": "Idiophones/Struck Idiophones/Shaker, Small/Mid_ShakerHighFaster_Down_rr1.wav",
+"sibling_a": 798,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Shaker, Small/Mid_ShakerDouble_Down_rr1.wav",
+"sibling_b": 799,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Shaker, Small/Mid_ShakerDouble_Down_rr2.wav"
+},
+{
+"odd": 802,
+"odd_rel": "Idiophones/Struck Idiophones/Shaker, Small/Mid_ShakerHighFaster_Down_rr1.wav",
+"sibling_a": 800,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Shaker, Small/Mid_ShakerDouble_Up_rr1.wav",
+"sibling_b": 801,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Shaker, Small/Mid_ShakerDouble_Up_rr2.wav"
+},
+{
+"odd": 798,
+"odd_rel": "Idiophones/Struck Idiophones/Shaker, Small/Mid_ShakerDouble_Down_rr1.wav",
+"sibling_a": 802,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Shaker, Small/Mid_ShakerHighFaster_Down_rr1.wav",
+"sibling_b": 803,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Shaker, Small/Mid_ShakerHighFaster_Down_rr2.wav"
+},
+{
+"odd": 812,
+"odd_rel": "Idiophones/Struck Idiophones/Shaker, Small/Mid_Shaker_Slap_rr1.wav",
+"sibling_a": 804,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Shaker, Small/Mid_ShakerHighFaster_Up_rr1.wav",
+"sibling_b": 805,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Shaker, Small/Mid_ShakerHighFaster_Up_rr2.wav"
+},
+{
+"odd": 800,
+"odd_rel": "Idiophones/Struck Idiophones/Shaker, Small/Mid_ShakerDouble_Up_rr1.wav",
+"sibling_a": 806,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Shaker, Small/Mid_ShakerLowFaster_Down_rr1.wav",
+"sibling_b": 807,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Shaker, Small/Mid_ShakerLowFaster_Down_rr2.wav"
+},
+{
+"odd": 811,
+"odd_rel": "Idiophones/Struck Idiophones/Shaker, Small/Mid_Shaker_Roll_Fast_rr2.wav",
+"sibling_a": 808,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Shaker, Small/Mid_ShakerLowFaster_Up_rr1.wav",
+"sibling_b": 809,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Shaker, Small/Mid_ShakerLowFaster_Up_rr2.wav"
+},
+{
+"odd": 808,
+"odd_rel": "Idiophones/Struck Idiophones/Shaker, Small/Mid_ShakerLowFaster_Up_rr1.wav",
+"sibling_a": 810,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Shaker, Small/Mid_Shaker_Roll_Fast_rr1.wav",
+"sibling_b": 811,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Shaker, Small/Mid_Shaker_Roll_Fast_rr2.wav"
+},
+{
+"odd": 799,
+"odd_rel": "Idiophones/Struck Idiophones/Shaker, Small/Mid_ShakerDouble_Down_rr2.wav",
+"sibling_a": 812,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Shaker, Small/Mid_Shaker_Slap_rr1.wav",
+"sibling_b": 813,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Shaker, Small/Mid_Shaker_Slap_rr2.wav"
+},
+{
+"odd": 814,
+"odd_rel": "Idiophones/Struck Idiophones/Slapstick/slapstick_quiet_rr1.wav",
+"sibling_a": 816,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Slapstick/slapstick_rr1.wav",
+"sibling_b": 818,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Slapstick/slapstick_rr3.wav"
+},
+{
+"odd": 818,
+"odd_rel": "Idiophones/Struck Idiophones/Slapstick/slapstick_rr3.wav",
+"sibling_a": 814,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Slapstick/slapstick_quiet_rr1.wav",
+"sibling_b": 815,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Slapstick/slapstick_quiet_rr2.wav"
+},
+{
+"odd": 821,
+"odd_rel": "Idiophones/Struck Idiophones/Sleigh Bells/sleighbell1_shake1.wav",
+"sibling_a": 819,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Sleigh Bells/Sleighbells_Hit_rr1_Mid.wav",
+"sibling_b": 820,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Sleigh Bells/Sleighbells_Hit_rr2_Mid.wav"
+},
+{
+"odd": 882,
+"odd_rel": "Idiophones/Struck Idiophones/Tambourine 1/Tamb1_Roll_v2_rr1_Mid.wav",
+"sibling_a": 884,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Tambourine 1/Tamb1_Shake_rr1_Mid.wav",
+"sibling_b": 885,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Tambourine 1/Tamb1_Shake_rr2_Mid.wav"
+},
+{
+"odd": 890,
+"odd_rel": "Idiophones/Struck Idiophones/Tambourine 2/Tamb2_Roll_v3_rr1_Mid.wav",
+"sibling_a": 891,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Tambourine 2/Tamb2_Shake_rr3_Mid.wav",
+"sibling_b": 892,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Tambourine 2/Tamb2_Shake_rr4_Mid.wav"
+},
+{
+"odd": 896,
+"odd_rel": "Idiophones/Struck Idiophones/Tambourine 3 - Legacy/tambourine_up_rr2.wav",
+"sibling_a": 893,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Tambourine 3 - Legacy/tambourine_down_rr1.wav",
+"sibling_b": 894,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Tambourine 3 - Legacy/tambourine_down_rr2.wav"
+},
+{
+"odd": 894,
+"odd_rel": "Idiophones/Struck Idiophones/Tambourine 3 - Legacy/tambourine_down_rr2.wav",
+"sibling_a": 895,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Tambourine 3 - Legacy/tambourine_up_rr1.wav",
+"sibling_b": 896,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Tambourine 3 - Legacy/tambourine_up_rr2.wav"
+},
+{
+"odd": 898,
+"odd_rel": "Idiophones/Struck Idiophones/Tambourine 4 - Legacy/tamb2_rollSlow.wav",
+"sibling_a": 899,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Tambourine 4 - Legacy/tamb2_rr1.wav",
+"sibling_b": 901,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Tambourine 4 - Legacy/tamb2_rr3.wav"
+},
+{
+"odd": 903,
+"odd_rel": "Idiophones/Struck Idiophones/Tambourine 5 - Legacy/tamb3_roll.wav",
+"sibling_a": 904,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Tambourine 5 - Legacy/tamb3_rr1.wav",
+"sibling_b": 909,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Tambourine 5 - Legacy/tamb3_rr6.wav"
+},
+{
+"odd": 950,
+"odd_rel": "Idiophones/Struck Idiophones/Triangles/Triangle3_HitFM_v1_rr2_Mid.wav",
+"sibling_a": 938,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Triangles/Triangle1_HitFM_v1_rr1_Mid.wav",
+"sibling_b": 939,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Triangles/Triangle1_HitFM_v1_rr2_Mid.wav"
+},
+{
+"odd": 963,
+"odd_rel": "Idiophones/Struck Idiophones/Triangles/Triangle6_HitFM_v1_rr2_Mid.wav",
+"sibling_a": 940,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Triangles/Triangle1_HitM_v1_rr2_Mid.wav",
+"sibling_b": 941,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Triangles/Triangle1_HitM_v1_rr4_Mid.wav"
+},
+{
+"odd": 959,
+"odd_rel": "Idiophones/Struck Idiophones/Triangles/Triangle3_Hit_v2_rr1_Mid.wav",
+"sibling_a": 942,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Triangles/Triangle1_Hit_v1_rr1_Mid.wav",
+"sibling_b": 943,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Triangles/Triangle1_Hit_v1_rr2_Mid.wav"
+},
+{
+"odd": 968,
+"odd_rel": "Idiophones/Struck Idiophones/Triangles/Triangle6_HitM_v2_rr1_Mid.wav",
+"sibling_a": 944,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Triangles/Triangle1_Hit_v2_rr1_Mid.wav",
+"sibling_b": 945,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Triangles/Triangle1_Hit_v2_rr2_Mid.wav"
+},
+{
+"odd": 973,
+"odd_rel": "Idiophones/Struck Idiophones/Triangles/Triangle6_Hit_v2_rr2_Mid.wav",
+"sibling_a": 947,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Triangles/Triangle1_hitFM_v2_rr1_Mid.wav",
+"sibling_b": 948,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Triangles/Triangle1_hitFM_v2_rr2_Mid.wav"
+},
+{
+"odd": 951,
+"odd_rel": "Idiophones/Struck Idiophones/Triangles/Triangle3_HitFM_v2_rr1_Mid.wav",
+"sibling_a": 949,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Triangles/Triangle3_HitFM_v1_rr1_Mid.wav",
+"sibling_b": 950,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Triangles/Triangle3_HitFM_v1_rr2_Mid.wav"
+},
+{
+"odd": 968,
+"odd_rel": "Idiophones/Struck Idiophones/Triangles/Triangle6_HitM_v2_rr1_Mid.wav",
+"sibling_a": 951,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Triangles/Triangle3_HitFM_v2_rr1_Mid.wav",
+"sibling_b": 952,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Triangles/Triangle3_HitFM_v2_rr2_Mid.wav"
+},
+{
+"odd": 968,
+"odd_rel": "Idiophones/Struck Idiophones/Triangles/Triangle6_HitM_v2_rr1_Mid.wav",
+"sibling_a": 953,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Triangles/Triangle3_HitM_v1_rr1_Mid.wav",
+"sibling_b": 954,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Triangles/Triangle3_HitM_v1_rr2_Mid.wav"
+},
+{
+"odd": 954,
+"odd_rel": "Idiophones/Struck Idiophones/Triangles/Triangle3_HitM_v1_rr2_Mid.wav",
+"sibling_a": 955,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Triangles/Triangle3_HitM_v2_rr1_Mid.wav",
+"sibling_b": 956,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Triangles/Triangle3_HitM_v2_rr2_Mid.wav"
+},
+{
+"odd": 969,
+"odd_rel": "Idiophones/Struck Idiophones/Triangles/Triangle6_HitM_v2_rr2_Mid.wav",
+"sibling_a": 957,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Triangles/Triangle3_Hit_v1_rr1_Mid.wav",
+"sibling_b": 958,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Triangles/Triangle3_Hit_v1_rr2_Mid.wav"
+},
+{
+"odd": 951,
+"odd_rel": "Idiophones/Struck Idiophones/Triangles/Triangle3_HitFM_v2_rr1_Mid.wav",
+"sibling_a": 959,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Triangles/Triangle3_Hit_v2_rr1_Mid.wav",
+"sibling_b": 960,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Triangles/Triangle3_Hit_v2_rr2_Mid.wav"
+},
+{
+"odd": 944,
+"odd_rel": "Idiophones/Struck Idiophones/Triangles/Triangle1_Hit_v2_rr1_Mid.wav",
+"sibling_a": 962,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Triangles/Triangle6_HitFM_v1_rr1_Mid.wav",
+"sibling_b": 963,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Triangles/Triangle6_HitFM_v1_rr2_Mid.wav"
+},
+{
+"odd": 945,
+"odd_rel": "Idiophones/Struck Idiophones/Triangles/Triangle1_Hit_v2_rr2_Mid.wav",
+"sibling_a": 964,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Triangles/Triangle6_HitFM_v2_rr1_Mid.wav",
+"sibling_b": 965,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Triangles/Triangle6_HitFM_v2_rr2_Mid.wav"
+},
+{
+"odd": 951,
+"odd_rel": "Idiophones/Struck Idiophones/Triangles/Triangle3_HitFM_v2_rr1_Mid.wav",
+"sibling_a": 966,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Triangles/Triangle6_HitM_v1_rr1_Mid.wav",
+"sibling_b": 967,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Triangles/Triangle6_HitM_v1_rr2_Mid.wav"
+},
+{
+"odd": 967,
+"odd_rel": "Idiophones/Struck Idiophones/Triangles/Triangle6_HitM_v1_rr2_Mid.wav",
+"sibling_a": 968,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Triangles/Triangle6_HitM_v2_rr1_Mid.wav",
+"sibling_b": 969,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Triangles/Triangle6_HitM_v2_rr2_Mid.wav"
+},
+{
+"odd": 963,
+"odd_rel": "Idiophones/Struck Idiophones/Triangles/Triangle6_HitFM_v1_rr2_Mid.wav",
+"sibling_a": 970,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Triangles/Triangle6_Hit_v1_rr1_Mid.wav",
+"sibling_b": 971,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Triangles/Triangle6_Hit_v1_rr2_Mid.wav"
+},
+{
+"odd": 941,
+"odd_rel": "Idiophones/Struck Idiophones/Triangles/Triangle1_HitM_v1_rr4_Mid.wav",
+"sibling_a": 972,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Triangles/Triangle6_Hit_v2_rr1_Mid.wav",
+"sibling_b": 973,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Triangles/Triangle6_Hit_v2_rr2_Mid.wav"
+},
+{
+"odd": 1103,
+"odd_rel": "Idiophones/Struck Idiophones/Woodblock/wood_click_pp_rr1.wav",
+"sibling_a": 1099,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Woodblock/wood_click_f_rr1.wav",
+"sibling_b": 1100,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Woodblock/wood_click_f_rr2.wav"
+},
+{
+"odd": 1099,
+"odd_rel": "Idiophones/Struck Idiophones/Woodblock/wood_click_f_rr1.wav",
+"sibling_a": 1104,
+"sibling_a_rel": "Idiophones/Struck Idiophones/Woodblock/wood_click_pp_rr2.wav",
+"sibling_b": 1105,
+"sibling_b_rel": "Idiophones/Struck Idiophones/Woodblock/wood_click_pp_rr3.wav"
+},
+{
+"odd": 1159,
+"odd_rel": "Membranophones/Struck Membranophones/Bass Drum 1/BDrumNew_hit_v3_rr1_Sum.wav",
+"sibling_a": 1157,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Bass Drum 1/BDrumNew_hit_v2_rr1_Sum.wav",
+"sibling_b": 1158,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Bass Drum 1/BDrumNew_hit_v2_rr2_Sum.wav"
+},
+{
+"odd": 1161,
+"odd_rel": "Membranophones/Struck Membranophones/Bass Drum 1/BDrumNew_hit_v5_rr1_Sum.wav",
+"sibling_a": 1159,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Bass Drum 1/BDrumNew_hit_v3_rr1_Sum.wav",
+"sibling_b": 1160,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Bass Drum 1/BDrumNew_hit_v3_rr2_Sum.wav"
+},
+{
+"odd": 1159,
+"odd_rel": "Membranophones/Struck Membranophones/Bass Drum 1/BDrumNew_hit_v3_rr1_Sum.wav",
+"sibling_a": 1161,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Bass Drum 1/BDrumNew_hit_v5_rr1_Sum.wav",
+"sibling_b": 1162,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Bass Drum 1/BDrumNew_hit_v5_rr2_Sum.wav"
+},
+{
+"odd": 1160,
+"odd_rel": "Membranophones/Struck Membranophones/Bass Drum 1/BDrumNew_hit_v3_rr2_Sum.wav",
+"sibling_a": 1163,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Bass Drum 1/BDrumNew_hit_v7_rr1_Sum.wav",
+"sibling_b": 1164,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Bass Drum 1/BDrumNew_hit_v7_rr2_Sum.wav"
+},
+{
+"odd": 1204,
+"odd_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum_f_rr2.wav",
+"sibling_a": 1195,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum2_pp_rr1.wav",
+"sibling_b": 1196,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum2_pp_rr2.wav"
+},
+{
+"odd": 1201,
+"odd_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum3_p_rr1.wav",
+"sibling_a": 1197,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum2_ppp_rr1.wav",
+"sibling_b": 1198,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum2_ppp_rr2.wav"
+},
+{
+"odd": 1209,
+"odd_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum_mp_rr2.wav",
+"sibling_a": 1203,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum_f_rr1.wav",
+"sibling_b": 1204,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum_f_rr2.wav"
+},
+{
+"odd": 1203,
+"odd_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum_f_rr1.wav",
+"sibling_a": 1206,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum_fff_rr1.wav",
+"sibling_b": 1207,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum_fff_rr2.wav"
+},
+{
+"odd": 1215,
+"odd_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum_muted_mp_rr2.wav",
+"sibling_a": 1208,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum_mp_rr1.wav",
+"sibling_b": 1209,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum_mp_rr2.wav"
+},
+{
+"odd": 1225,
+"odd_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum_ppp_rr2.wav",
+"sibling_a": 1211,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum_muted_fff_rr1.wav",
+"sibling_b": 1212,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum_muted_fff_rr2.wav"
+},
+{
+"odd": 1232,
+"odd_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum_roll_short_rr2.wav",
+"sibling_a": 1214,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum_muted_mp_rr1.wav",
+"sibling_b": 1215,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum_muted_mp_rr2.wav"
+},
+{
+"odd": 1232,
+"odd_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum_roll_short_rr2.wav",
+"sibling_a": 1216,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum_muted_pp_rr1.wav",
+"sibling_b": 1218,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum_muted_pp_rr3.wav"
+},
+{
+"odd": 1213,
+"odd_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum_muted_mf_rr1.wav",
+"sibling_a": 1219,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum_muted_ppp_rr1.wav",
+"sibling_b": 1220,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum_muted_ppp_rr2.wav"
+},
+{
+"odd": 1210,
+"odd_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum_muted_ff_rr1.wav",
+"sibling_a": 1222,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum_pp_rr1.wav",
+"sibling_b": 1223,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum_pp_rr2.wav"
+},
+{
+"odd": 1210,
+"odd_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum_muted_ff_rr1.wav",
+"sibling_a": 1224,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum_ppp_rr1.wav",
+"sibling_b": 1226,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum_ppp_rr3.wav"
+},
+{
+"odd": 1229,
+"odd_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum_roll_long1.wav",
+"sibling_a": 1231,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum_roll_short_rr1.wav",
+"sibling_b": 1232,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy/bdrum_roll_short_rr2.wav"
+},
+{
+"odd": 1245,
+"odd_rel": "Membranophones/Struck Membranophones/Bongos/BongoH_HitMuted1_v3_rr2_Mid.wav",
+"sibling_a": 1234,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Bongos/BongoH_Hit1_v1_rr1_Mid.wav",
+"sibling_b": 1235,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Bongos/BongoH_Hit1_v1_rr2_Mid.wav"
+},
+{
+"odd": 1244,
+"odd_rel": "Membranophones/Struck Membranophones/Bongos/BongoH_HitMuted1_v3_rr1_Mid.wav",
+"sibling_a": 1236,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Bongos/BongoH_Hit1_v2_rr1_Mid.wav",
+"sibling_b": 1237,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Bongos/BongoH_Hit1_v2_rr2_Mid.wav"
+},
+{
+"odd": 1234,
+"odd_rel": "Membranophones/Struck Membranophones/Bongos/BongoH_Hit1_v1_rr1_Mid.wav",
+"sibling_a": 1238,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Bongos/BongoH_Hit1_v3_rr1_Mid.wav",
+"sibling_b": 1239,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Bongos/BongoH_Hit1_v3_rr2_Mid.wav"
+},
+{
+"odd": 1251,
+"odd_rel": "Membranophones/Struck Membranophones/Bongos/BongoL_Hit1_v2_rr2_Mid.wav",
+"sibling_a": 1240,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Bongos/BongoH_HitMuted1_v1_rr1_Mid.wav",
+"sibling_b": 1241,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Bongos/BongoH_HitMuted1_v1_rr2_Mid.wav"
+},
+{
+"odd": 1236,
+"odd_rel": "Membranophones/Struck Membranophones/Bongos/BongoH_Hit1_v2_rr1_Mid.wav",
+"sibling_a": 1242,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Bongos/BongoH_HitMuted1_v2_rr1_Mid.wav",
+"sibling_b": 1243,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Bongos/BongoH_HitMuted1_v2_rr2_Mid.wav"
+},
+{
+"odd": 1239,
+"odd_rel": "Membranophones/Struck Membranophones/Bongos/BongoH_Hit1_v3_rr2_Mid.wav",
+"sibling_a": 1244,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Bongos/BongoH_HitMuted1_v3_rr1_Mid.wav",
+"sibling_b": 1245,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Bongos/BongoH_HitMuted1_v3_rr2_Mid.wav"
+},
+{
+"odd": 1236,
+"odd_rel": "Membranophones/Struck Membranophones/Bongos/BongoH_Hit1_v2_rr1_Mid.wav",
+"sibling_a": 1248,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Bongos/BongoL_Hit1_v1_rr1_Mid.wav",
+"sibling_b": 1249,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Bongos/BongoL_Hit1_v1_rr2_Mid.wav"
+},
+{
+"odd": 1260,
+"odd_rel": "Membranophones/Struck Membranophones/Bongos/BongoL_Roll_v2_rr1_Mid.wav",
+"sibling_a": 1250,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Bongos/BongoL_Hit1_v2_rr1_Mid.wav",
+"sibling_b": 1251,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Bongos/BongoL_Hit1_v2_rr2_Mid.wav"
+},
+{
+"odd": 1238,
+"odd_rel": "Membranophones/Struck Membranophones/Bongos/BongoH_Hit1_v3_rr1_Mid.wav",
+"sibling_a": 1252,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Bongos/BongoL_Hit1_v3_rr1_Mid.wav",
+"sibling_b": 1253,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Bongos/BongoL_Hit1_v3_rr2_Mid.wav"
+},
+{
+"odd": 1243,
+"odd_rel": "Membranophones/Struck Membranophones/Bongos/BongoH_HitMuted1_v2_rr2_Mid.wav",
+"sibling_a": 1254,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Bongos/BongoL_HitMuted2_v1_rr1_Mid.wav",
+"sibling_b": 1255,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Bongos/BongoL_HitMuted2_v1_rr2_Mid.wav"
+},
+{
+"odd": 1252,
+"odd_rel": "Membranophones/Struck Membranophones/Bongos/BongoL_Hit1_v3_rr1_Mid.wav",
+"sibling_a": 1256,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Bongos/BongoL_HitMuted2_v2_rr1_Mid.wav",
+"sibling_b": 1257,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Bongos/BongoL_HitMuted2_v2_rr2_Mid.wav"
+},
+{
+"odd": 1237,
+"odd_rel": "Membranophones/Struck Membranophones/Bongos/BongoH_Hit1_v2_rr2_Mid.wav",
+"sibling_a": 1258,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Bongos/BongoL_HitMuted2_v3_rr1_Mid.wav",
+"sibling_b": 1259,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Bongos/BongoL_HitMuted2_v3_rr2_Mid.wav"
+},
+{
+"odd": 1277,
+"odd_rel": "Membranophones/Struck Membranophones/Conga/Quinto_HitN_v1_rr2_Sum.wav",
+"sibling_a": 1262,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Conga/Conga_HitFM_v1_rr1_Sum.wav",
+"sibling_b": 1263,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Conga/Conga_HitFM_v1_rr2_Sum.wav"
+},
+{
+"odd": 1291,
+"odd_rel": "Membranophones/Struck Membranophones/Conga/Tumba_HitN_v2_rr2_Sum.wav",
+"sibling_a": 1264,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Conga/Conga_HitFM_v2_rr1_Sum.wav",
+"sibling_b": 1265,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Conga/Conga_HitFM_v2_rr2_Sum.wav"
+},
+{
+"odd": 1269,
+"odd_rel": "Membranophones/Struck Membranophones/Conga/Conga_HitN_v2_rr2_Sum.wav",
+"sibling_a": 1266,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Conga/Conga_HitN_v1_rr1_Sum.wav",
+"sibling_b": 1267,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Conga/Conga_HitN_v1_rr2_Sum.wav"
+},
+{
+"odd": 1277,
+"odd_rel": "Membranophones/Struck Membranophones/Conga/Quinto_HitN_v1_rr2_Sum.wav",
+"sibling_a": 1268,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Conga/Conga_HitN_v2_rr1_Sum.wav",
+"sibling_b": 1269,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Conga/Conga_HitN_v2_rr2_Sum.wav"
+},
+{
+"odd": 1264,
+"odd_rel": "Membranophones/Struck Membranophones/Conga/Conga_HitFM_v2_rr1_Sum.wav",
+"sibling_a": 1270,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Conga/Conga_HitN_v3_rr1_Sum.wav",
+"sibling_b": 1271,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Conga/Conga_HitN_v3_rr2_Sum.wav"
+},
+{
+"odd": 1295,
+"odd_rel": "Membranophones/Struck Membranophones/Conga/Tumba_HitN_v4_rr2_Sum.wav",
+"sibling_a": 1272,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Conga/Quinto_HitFM1_v1_rr1_Sum.wav",
+"sibling_b": 1273,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Conga/Quinto_HitFM1_v1_rr2_Sum.wav"
+},
+{
+"odd": 1280,
+"odd_rel": "Membranophones/Struck Membranophones/Conga/Quinto_HitN_v3_rr1_Sum.wav",
+"sibling_a": 1274,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Conga/Quinto_HitFM1_v2_rr1_Sum.wav",
+"sibling_b": 1275,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Conga/Quinto_HitFM1_v2_rr2_Sum.wav"
+},
+{
+"odd": 1272,
+"odd_rel": "Membranophones/Struck Membranophones/Conga/Quinto_HitFM1_v1_rr1_Sum.wav",
+"sibling_a": 1276,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Conga/Quinto_HitN_v1_rr1_Sum.wav",
+"sibling_b": 1277,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Conga/Quinto_HitN_v1_rr2_Sum.wav"
+},
+{
+"odd": 1274,
+"odd_rel": "Membranophones/Struck Membranophones/Conga/Quinto_HitFM1_v2_rr1_Sum.wav",
+"sibling_a": 1278,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Conga/Quinto_HitN_v2_rr1_Sum.wav",
+"sibling_b": 1279,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Conga/Quinto_HitN_v2_rr2_Sum.wav"
+},
+{
+"odd": 1274,
+"odd_rel": "Membranophones/Struck Membranophones/Conga/Quinto_HitFM1_v2_rr1_Sum.wav",
+"sibling_a": 1280,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Conga/Quinto_HitN_v3_rr1_Sum.wav",
+"sibling_b": 1281,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Conga/Quinto_HitN_v3_rr2_Sum.wav"
+},
+{
+"odd": 1266,
+"odd_rel": "Membranophones/Struck Membranophones/Conga/Conga_HitN_v1_rr1_Sum.wav",
+"sibling_a": 1282,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Conga/Tumba_HitFM_v2_rr1_Sum.wav",
+"sibling_b": 1283,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Conga/Tumba_HitFM_v2_rr2_Sum.wav"
+},
+{
+"odd": 1286,
+"odd_rel": "Membranophones/Struck Membranophones/Conga/Tumba_HitFM_v4_rr1_Sum.wav",
+"sibling_a": 1284,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Conga/Tumba_HitFM_v3_rr1_Sum.wav",
+"sibling_b": 1285,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Conga/Tumba_HitFM_v3_rr2_Sum.wav"
+},
+{
+"odd": 1292,
+"odd_rel": "Membranophones/Struck Membranophones/Conga/Tumba_HitN_v3_rr1_Sum.wav",
+"sibling_a": 1286,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Conga/Tumba_HitFM_v4_rr1_Sum.wav",
+"sibling_b": 1287,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Conga/Tumba_HitFM_v4_rr2_Sum.wav"
+},
+{
+"odd": 1277,
+"odd_rel": "Membranophones/Struck Membranophones/Conga/Quinto_HitN_v1_rr2_Sum.wav",
+"sibling_a": 1288,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Conga/Tumba_HitN_v1_rr1_Sum.wav",
+"sibling_b": 1289,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Conga/Tumba_HitN_v1_rr2_Sum.wav"
+},
+{
+"odd": 1276,
+"odd_rel": "Membranophones/Struck Membranophones/Conga/Quinto_HitN_v1_rr1_Sum.wav",
+"sibling_a": 1290,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Conga/Tumba_HitN_v2_rr1_Sum.wav",
+"sibling_b": 1291,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Conga/Tumba_HitN_v2_rr2_Sum.wav"
+},
+{
+"odd": 1295,
+"odd_rel": "Membranophones/Struck Membranophones/Conga/Tumba_HitN_v4_rr2_Sum.wav",
+"sibling_a": 1292,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Conga/Tumba_HitN_v3_rr1_Sum.wav",
+"sibling_b": 1293,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Conga/Tumba_HitN_v3_rr2_Sum.wav"
+},
+{
+"odd": 1282,
+"odd_rel": "Membranophones/Struck Membranophones/Conga/Tumba_HitFM_v2_rr1_Sum.wav",
+"sibling_a": 1294,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Conga/Tumba_HitN_v4_rr1_Sum.wav",
+"sibling_b": 1295,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Conga/Tumba_HitN_v4_rr2_Sum.wav"
+},
+{
+"odd": 1303,
+"odd_rel": "Membranophones/Struck Membranophones/Darbuka/Darbuka_2_hit_vl2_rr2.wav",
+"sibling_a": 1296,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Darbuka/Darbuka_1_hit_vl1_rr1.wav",
+"sibling_b": 1297,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Darbuka/Darbuka_1_hit_vl1_rr2.wav"
+},
+{
+"odd": 1313,
+"odd_rel": "Membranophones/Struck Membranophones/Darbuka/Darbuka_5_hit_vl1_rr2.wav",
+"sibling_a": 1298,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Darbuka/Darbuka_1_hit_vl2_rr1.wav",
+"sibling_b": 1299,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Darbuka/Darbuka_1_hit_vl2_rr2.wav"
+},
+{
+"odd": 1313,
+"odd_rel": "Membranophones/Struck Membranophones/Darbuka/Darbuka_5_hit_vl1_rr2.wav",
+"sibling_a": 1300,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Darbuka/Darbuka_2_hit_vl1_rr1.wav",
+"sibling_b": 1301,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Darbuka/Darbuka_2_hit_vl1_rr2.wav"
+},
+{
+"odd": 1313,
+"odd_rel": "Membranophones/Struck Membranophones/Darbuka/Darbuka_5_hit_vl1_rr2.wav",
+"sibling_a": 1302,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Darbuka/Darbuka_2_hit_vl2_rr1.wav",
+"sibling_b": 1303,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Darbuka/Darbuka_2_hit_vl2_rr2.wav"
+},
+{
+"odd": 1313,
+"odd_rel": "Membranophones/Struck Membranophones/Darbuka/Darbuka_5_hit_vl1_rr2.wav",
+"sibling_a": 1304,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Darbuka/Darbuka_3_hit_vl1_rr1.wav",
+"sibling_b": 1305,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Darbuka/Darbuka_3_hit_vl1_rr2.wav"
+},
+{
+"odd": 1301,
+"odd_rel": "Membranophones/Struck Membranophones/Darbuka/Darbuka_2_hit_vl1_rr2.wav",
+"sibling_a": 1306,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Darbuka/Darbuka_3_hit_vl2_rr1.wav",
+"sibling_b": 1307,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Darbuka/Darbuka_3_hit_vl2_rr2.wav"
+},
+{
+"odd": 1297,
+"odd_rel": "Membranophones/Struck Membranophones/Darbuka/Darbuka_1_hit_vl1_rr2.wav",
+"sibling_a": 1308,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Darbuka/Darbuka_4_hit_vl1_rr1.wav",
+"sibling_b": 1309,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Darbuka/Darbuka_4_hit_vl1_rr2.wav"
+},
+{
+"odd": 1312,
+"odd_rel": "Membranophones/Struck Membranophones/Darbuka/Darbuka_5_hit_vl1_rr1.wav",
+"sibling_a": 1310,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Darbuka/Darbuka_4_hit_vl2_rr1.wav",
+"sibling_b": 1311,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Darbuka/Darbuka_4_hit_vl2_rr2.wav"
+},
+{
+"odd": 1305,
+"odd_rel": "Membranophones/Struck Membranophones/Darbuka/Darbuka_3_hit_vl1_rr2.wav",
+"sibling_a": 1312,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Darbuka/Darbuka_5_hit_vl1_rr1.wav",
+"sibling_b": 1313,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Darbuka/Darbuka_5_hit_vl1_rr2.wav"
+},
+{
+"odd": 1308,
+"odd_rel": "Membranophones/Struck Membranophones/Darbuka/Darbuka_4_hit_vl1_rr1.wav",
+"sibling_a": 1314,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Darbuka/Darbuka_5_hit_vl2_rr1.wav",
+"sibling_b": 1315,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Darbuka/Darbuka_5_hit_vl2_rr2.wav"
+},
+{
+"odd": 1316,
+"odd_rel": "Membranophones/Struck Membranophones/Frame Drum/HDrumL_Hand_rr1_Sum.wav",
+"sibling_a": 1317,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Frame Drum/HDrumL_HitMuted_v2_rr1_Sum.wav",
+"sibling_b": 1318,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Frame Drum/HDrumL_HitMuted_v2_rr2_Sum.wav"
+},
+{
+"odd": 1317,
+"odd_rel": "Membranophones/Struck Membranophones/Frame Drum/HDrumL_HitMuted_v2_rr1_Sum.wav",
+"sibling_a": 1319,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Frame Drum/HDrumL_HitMuted_v3_rr1_Sum.wav",
+"sibling_b": 1320,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Frame Drum/HDrumL_HitMuted_v3_rr2_Sum.wav"
+},
+{
+"odd": 1329,
+"odd_rel": "Membranophones/Struck Membranophones/Frame Drum/HDrumS_HitMuted_v3_rr2_Sum.wav",
+"sibling_a": 1321,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Frame Drum/HDrumL_Hit_v2_rr1_Sum.wav",
+"sibling_b": 1322,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Frame Drum/HDrumL_Hit_v2_rr2_Sum.wav"
+},
+{
+"odd": 1319,
+"odd_rel": "Membranophones/Struck Membranophones/Frame Drum/HDrumL_HitMuted_v3_rr1_Sum.wav",
+"sibling_a": 1323,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Frame Drum/HDrumL_Hit_v3_rr1_Sum.wav",
+"sibling_b": 1324,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Frame Drum/HDrumL_Hit_v3_rr2_Sum.wav"
+},
+{
+"odd": 1329,
+"odd_rel": "Membranophones/Struck Membranophones/Frame Drum/HDrumS_HitMuted_v3_rr2_Sum.wav",
+"sibling_a": 1326,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Frame Drum/HDrumS_HitMuted_v2_rr1_Sum.wav",
+"sibling_b": 1327,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Frame Drum/HDrumS_HitMuted_v2_rr2_Sum.wav"
+},
+{
+"odd": 1326,
+"odd_rel": "Membranophones/Struck Membranophones/Frame Drum/HDrumS_HitMuted_v2_rr1_Sum.wav",
+"sibling_a": 1328,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Frame Drum/HDrumS_HitMuted_v3_rr1_Sum.wav",
+"sibling_b": 1329,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Frame Drum/HDrumS_HitMuted_v3_rr2_Sum.wav"
+},
+{
+"odd": 1323,
+"odd_rel": "Membranophones/Struck Membranophones/Frame Drum/HDrumL_Hit_v3_rr1_Sum.wav",
+"sibling_a": 1330,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Frame Drum/HDrumS_Hit_v2_rr1_Sum.wav",
+"sibling_b": 1331,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Frame Drum/HDrumS_Hit_v2_rr2_Sum.wav"
+},
+{
+"odd": 1327,
+"odd_rel": "Membranophones/Struck Membranophones/Frame Drum/HDrumS_HitMuted_v2_rr2_Sum.wav",
+"sibling_a": 1332,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Frame Drum/HDrumS_Hit_v3_rr1_Sum.wav",
+"sibling_b": 1333,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Frame Drum/HDrumS_Hit_v3_rr2_Sum.wav"
+},
+{
+"odd": 1376,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum1/snare1_nosnare_ppp_rr2.wav",
+"sibling_a": 1353,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum1/snare1_f_rr1.wav",
+"sibling_b": 1355,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum1/snare1_f_rr3.wav"
+},
+{
+"odd": 1351,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum1/snare1_click3.wav",
+"sibling_a": 1356,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum1/snare1_ff_rr1.wav",
+"sibling_b": 1357,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum1/snare1_ff_rr2.wav"
+},
+{
+"odd": 1380,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum1/snare1_ppp_rr1.wav",
+"sibling_a": 1358,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum1/snare1_fff_rr1.wav",
+"sibling_b": 1359,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum1/snare1_fff_rr2.wav"
+},
+{
+"odd": 1386,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum1/snare1_rimshot_f.wav",
+"sibling_a": 1360,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum1/snare1_mp_rr1.wav",
+"sibling_b": 1361,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum1/snare1_mp_rr2.wav"
+},
+{
+"odd": 1368,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum1/snare1_nosnare_fff_rr2.wav",
+"sibling_a": 1364,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum1/snare1_nosnare_f_rr2.wav",
+"sibling_b": 1365,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum1/snare1_nosnare_f_rr3.wav"
+},
+{
+"odd": 1355,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum1/snare1_f_rr3.wav",
+"sibling_a": 1367,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum1/snare1_nosnare_fff_rr1.wav",
+"sibling_b": 1369,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum1/snare1_nosnare_fff_rr3.wav"
+},
+{
+"odd": 1363,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum1/snare1_mp_snare2.wav",
+"sibling_a": 1370,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum1/snare1_nosnare_mf_rr1.wav",
+"sibling_b": 1371,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum1/snare1_nosnare_mf_rr2.wav"
+},
+{
+"odd": 1368,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum1/snare1_nosnare_fff_rr2.wav",
+"sibling_a": 1372,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum1/snare1_nosnare_mp_rr1.wav",
+"sibling_b": 1373,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum1/snare1_nosnare_mp_rr2.wav"
+},
+{
+"odd": 1387,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum1/snare1_rimshot_fff_rr1.wav",
+"sibling_a": 1376,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum1/snare1_nosnare_ppp_rr2.wav",
+"sibling_b": 1377,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum1/snare1_nosnare_ppp_rr3.wav"
+},
+{
+"odd": 1354,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum1/snare1_f_rr2.wav",
+"sibling_a": 1380,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum1/snare1_ppp_rr1.wav",
+"sibling_b": 1381,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum1/snare1_ppp_rr2.wav"
+},
+{
+"odd": 1378,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum1/snare1_p_rr1.wav",
+"sibling_a": 1383,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum1/snare1_pppp_rr1.wav",
+"sibling_b": 1384,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum1/snare1_pppp_rr2.wav"
+},
+{
+"odd": 1412,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum2/snare2_p_rr1.wav",
+"sibling_a": 1391,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum2/snare2_f_rr1.wav",
+"sibling_b": 1392,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum2/snare2_f_rr2.wav"
+},
+{
+"odd": 1422,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum2/snare2_rimshot_f_rr2.wav",
+"sibling_a": 1396,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum2/snare2_mf_rr1.wav",
+"sibling_b": 1397,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum2/snare2_mf_rr2.wav"
+},
+{
+"odd": 1410,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum2/snare2_nosnare_pppp_rr1.wav",
+"sibling_a": 1399,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum2/snare2_nosnare_f_rr1.wav",
+"sibling_b": 1400,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum2/snare2_nosnare_f_rr2.wav"
+},
+{
+"odd": 1393,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum2/snare2_f_rr3.wav",
+"sibling_a": 1403,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum2/snare2_nosnare_mf_rr1.wav",
+"sibling_b": 1404,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum2/snare2_nosnare_mf_rr2.wav"
+},
+{
+"odd": 1391,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum2/snare2_f_rr1.wav",
+"sibling_a": 1406,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum2/snare2_nosnare_p_rr2.wav",
+"sibling_b": 1407,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum2/snare2_nosnare_p_rr3.wav"
+},
+{
+"odd": 1407,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum2/snare2_nosnare_p_rr3.wav",
+"sibling_a": 1412,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum2/snare2_p_rr1.wav",
+"sibling_b": 1414,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum2/snare2_p_rr3.wav"
+},
+{
+"odd": 1395,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum2/snare2_fff_rr1.wav",
+"sibling_a": 1415,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum2/snare2_pp_rr1.wav",
+"sibling_b": 1416,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum2/snare2_pp_rr2.wav"
+},
+{
+"odd": 1423,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum2/snare2_rimshot_ff_rr1.wav",
+"sibling_a": 1417,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum2/snare2_ppp_rr1.wav",
+"sibling_b": 1418,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum2/snare2_ppp_rr2.wav"
+},
+{
+"odd": 1405,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum2/snare2_nosnare_p_rr1.wav",
+"sibling_a": 1421,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum2/snare2_rimshot_f_rr1.wav",
+"sibling_b": 1422,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum2/snare2_rimshot_f_rr2.wav"
+},
+{
+"odd": 1436,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum3_marching/snare3_pp_rr2.wav",
+"sibling_a": 1425,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum3_marching/snare3_click_rr1.wav",
+"sibling_b": 1426,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum3_marching/snare3_click_rr2.wav"
+},
+{
+"odd": 1440,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum3_marching/snare3_rimshot_f_rr1.wav",
+"sibling_a": 1427,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum3_marching/snare3_f_rr1.wav",
+"sibling_b": 1428,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum3_marching/snare3_f_rr2.wav"
+},
+{
+"odd": 1439,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum3_marching/snare3_ppp_rr3.wav",
+"sibling_a": 1431,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum3_marching/snare3_p_rr1.wav",
+"sibling_b": 1433,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum3_marching/snare3_p_rr3.wav"
+},
+{
+"odd": 1430,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum3_marching/snare3_mp_rr1.wav",
+"sibling_a": 1435,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum3_marching/snare3_pp_rr1.wav",
+"sibling_b": 1436,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum3_marching/snare3_pp_rr2.wav"
+},
+{
+"odd": 1441,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum3_marching/snare3_rimshot_ff_rr1.wav",
+"sibling_a": 1437,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum3_marching/snare3_ppp_rr1.wav",
+"sibling_b": 1439,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Snares/drum3_marching/snare3_ppp_rr3.wav"
+},
+{
+"odd": 1451,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Toms/tenor_higher/tenorH_fff_rr1.wav",
+"sibling_a": 1442,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Toms/tenor_higher/tenorH_f_rr1.wav",
+"sibling_b": 1443,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Toms/tenor_higher/tenorH_f_rr2.wav"
+},
+{
+"odd": 1459,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Toms/tenor_higher/tenorH_mp_rr2.wav",
+"sibling_a": 1448,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Toms/tenor_higher/tenorH_ff_rr4.wav",
+"sibling_b": 1450,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Toms/tenor_higher/tenorH_ff_rr6.wav"
+},
+{
+"odd": 1443,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Toms/tenor_higher/tenorH_f_rr2.wav",
+"sibling_a": 1453,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Toms/tenor_higher/tenorH_fff_rr3.wav",
+"sibling_b": 1454,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Toms/tenor_higher/tenorH_fff_rr4.wav"
+},
+{
+"odd": 1449,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Toms/tenor_higher/tenorH_ff_rr5.wav",
+"sibling_a": 1455,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Toms/tenor_higher/tenorH_mf_rr1.wav",
+"sibling_b": 1457,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Toms/tenor_higher/tenorH_mf_rr3.wav"
+},
+{
+"odd": 1443,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Toms/tenor_higher/tenorH_f_rr2.wav",
+"sibling_a": 1458,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Toms/tenor_higher/tenorH_mp_rr1.wav",
+"sibling_b": 1459,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Toms/tenor_higher/tenorH_mp_rr2.wav"
+},
+{
+"odd": 1455,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Toms/tenor_higher/tenorH_mf_rr1.wav",
+"sibling_a": 1461,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Toms/tenor_higher/tenorH_p_rr2.wav",
+"sibling_b": 1462,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Toms/tenor_higher/tenorH_p_rr3.wav"
+},
+{
+"odd": 1482,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Toms/tenor_lower/tenor_ppp_rr1.wav",
+"sibling_a": 1464,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Toms/tenor_lower/tenor_f_rr1.wav",
+"sibling_b": 1465,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Toms/tenor_lower/tenor_f_rr2.wav"
+},
+{
+"odd": 1477,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Toms/tenor_lower/tenor_mp_rr1.wav",
+"sibling_a": 1466,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Toms/tenor_lower/tenor_ff_rr1.wav",
+"sibling_b": 1468,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Toms/tenor_lower/tenor_ff_rr3.wav"
+},
+{
+"odd": 1482,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Toms/tenor_lower/tenor_ppp_rr1.wav",
+"sibling_a": 1471,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Toms/tenor_lower/tenor_fff_rr3.wav",
+"sibling_b": 1472,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Toms/tenor_lower/tenor_fff_rr4.wav"
+},
+{
+"odd": 1477,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Toms/tenor_lower/tenor_mp_rr1.wav",
+"sibling_a": 1474,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Toms/tenor_lower/tenor_mf_rr2.wav",
+"sibling_b": 1476,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Toms/tenor_lower/tenor_mf_rr4.wav"
+},
+{
+"odd": 1467,
+"odd_rel": "Membranophones/Struck Membranophones/Legacy Toms/tenor_lower/tenor_ff_rr2.wav",
+"sibling_a": 1480,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Legacy Toms/tenor_lower/tenor_pp_rr3.wav",
+"sibling_b": 1481,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Legacy Toms/tenor_lower/tenor_pp_rr4.wav"
+},
+{
+"odd": 1499,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 1/Snare2_HitSN_v9_rr1_Mid.wav",
+"sibling_a": 1483,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 1/Snare2_HitNS_v2_rr1_Mid.wav",
+"sibling_b": 1484,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 1/Snare2_HitNS_v2_rr2_Mid.wav"
+},
+{
+"odd": 1483,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 1/Snare2_HitNS_v2_rr1_Mid.wav",
+"sibling_a": 1485,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 1/Snare2_HitNS_v4_rr1_Mid.wav",
+"sibling_b": 1486,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 1/Snare2_HitNS_v4_rr2_Mid.wav"
+},
+{
+"odd": 1501,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 1/Snare2_rollNS_v2_rr1_Mid.wav",
+"sibling_a": 1487,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 1/Snare2_HitNS_v5_rr1_Mid.wav",
+"sibling_b": 1488,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 1/Snare2_HitNS_v5_rr2_Mid.wav"
+},
+{
+"odd": 1503,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 1/Snare2_rollNS_v4_rr1_Mid.wav",
+"sibling_a": 1489,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 1/Snare2_HitNS_v6_rr1_Mid.wav",
+"sibling_b": 1490,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 1/Snare2_HitNS_v6_rr2_Mid.wav"
+},
+{
+"odd": 1488,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 1/Snare2_HitNS_v5_rr2_Mid.wav",
+"sibling_a": 1491,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 1/Snare2_HitSN_v3_rr1_Mid.wav",
+"sibling_b": 1492,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 1/Snare2_HitSN_v3_rr2_Mid.wav"
+},
+{
+"odd": 1506,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 1/Snare2_rollSN_v4_rr1_Mid.wav",
+"sibling_a": 1493,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 1/Snare2_HitSN_v5_rr1_Mid.wav",
+"sibling_b": 1494,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 1/Snare2_HitSN_v5_rr2_Mid.wav"
+},
+{
+"odd": 1491,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 1/Snare2_HitSN_v3_rr1_Mid.wav",
+"sibling_a": 1495,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 1/Snare2_HitSN_v6_rr1_Mid.wav",
+"sibling_b": 1496,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 1/Snare2_HitSN_v6_rr2_Mid.wav"
+},
+{
+"odd": 1487,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 1/Snare2_HitNS_v5_rr1_Mid.wav",
+"sibling_a": 1497,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 1/Snare2_HitSN_v7_rr1_Mid.wav",
+"sibling_b": 1498,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 1/Snare2_HitSN_v7_rr2_Mid.wav"
+},
+{
+"odd": 1493,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 1/Snare2_HitSN_v5_rr1_Mid.wav",
+"sibling_a": 1499,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 1/Snare2_HitSN_v9_rr1_Mid.wav",
+"sibling_b": 1500,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 1/Snare2_HitSN_v9_rr2_Mid.wav"
+},
+{
+"odd": 1490,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 1/Snare2_HitNS_v6_rr2_Mid.wav",
+"sibling_a": 1508,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 1/Snare2_stick_v1_rr1_Mid.wav",
+"sibling_b": 1509,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 1/Snare2_stick_v1_rr2_Mid.wav"
+},
+{
+"odd": 1491,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 1/Snare2_HitSN_v3_rr1_Mid.wav",
+"sibling_a": 1510,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 1/Snare2_taps_v4_rr1_Mid.wav",
+"sibling_b": 1511,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 1/Snare2_taps_v4_rr2_Mid.wav"
+},
+{
+"odd": 1516,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 2/Snare3M_HitNS_v5_rr1_Mid.wav",
+"sibling_a": 1512,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 2/Snare3M_HitNS_v2_rr1_Mid.wav",
+"sibling_b": 1513,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 2/Snare3M_HitNS_v2_rr2_Mid.wav"
+},
+{
+"odd": 1521,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 2/Snare3M_HitSN_v3_rr2_Mid.wav",
+"sibling_a": 1514,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 2/Snare3M_HitNS_v4_rr1_Mid.wav",
+"sibling_b": 1515,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 2/Snare3M_HitNS_v4_rr2_Mid.wav"
+},
+{
+"odd": 1523,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 2/Snare3M_HitSN_v4_rr2_Mid.wav",
+"sibling_a": 1516,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 2/Snare3M_HitNS_v5_rr1_Mid.wav",
+"sibling_b": 1517,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 2/Snare3M_HitNS_v5_rr2_Mid.wav"
+},
+{
+"odd": 1530,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 2/Snare3M_rollSN_v3_rr1_Mid.wav",
+"sibling_a": 1518,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 2/Snare3M_HitSN_v2_rr1_Mid.wav",
+"sibling_b": 1519,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 2/Snare3M_HitSN_v2_rr2_Mid.wav"
+},
+{
+"odd": 1528,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 2/Snare3M_rollNS_v3_rr1_Mid.wav",
+"sibling_a": 1520,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 2/Snare3M_HitSN_v3_rr1_Mid.wav",
+"sibling_b": 1521,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 2/Snare3M_HitSN_v3_rr2_Mid.wav"
+},
+{
+"odd": 1512,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 2/Snare3M_HitNS_v2_rr1_Mid.wav",
+"sibling_a": 1522,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 2/Snare3M_HitSN_v4_rr1_Mid.wav",
+"sibling_b": 1523,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 2/Snare3M_HitSN_v4_rr2_Mid.wav"
+},
+{
+"odd": 1517,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 2/Snare3M_HitNS_v5_rr2_Mid.wav",
+"sibling_a": 1524,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 2/Snare3M_HitSN_v5_rr1_Mid.wav",
+"sibling_b": 1525,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 2/Snare3M_HitSN_v5_rr2_Mid.wav"
+},
+{
+"odd": 1515,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 2/Snare3M_HitNS_v4_rr2_Mid.wav",
+"sibling_a": 1526,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 2/Snare3M_Xstick_v2_rr1_Mid.wav",
+"sibling_b": 1527,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 2/Snare3M_Xstick_v2_rr2_Mid.wav"
+},
+{
+"odd": 1515,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 2/Snare3M_HitNS_v4_rr2_Mid.wav",
+"sibling_a": 1532,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 2/Snare3M_stick_v3_rr1_Mid.wav",
+"sibling_b": 1533,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 2/Snare3M_stick_v3_rr2_Mid.wav"
+},
+{
+"odd": 1523,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 2/Snare3M_HitSN_v4_rr2_Mid.wav",
+"sibling_a": 1534,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 2/Snare3M_taps_v4_rr1_Mid.wav",
+"sibling_b": 1535,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 2/Snare3M_taps_v4_rr2_Mid.wav"
+},
+{
+"odd": 1544,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 3/Snare4_rimshot_v2_rr1_Mid.wav",
+"sibling_a": 1536,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 3/Snare4_HitSN_v2_rr1_Mid.wav",
+"sibling_b": 1537,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 3/Snare4_HitSN_v2_rr2_Mid.wav"
+},
+{
+"odd": 1536,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 3/Snare4_HitSN_v2_rr1_Mid.wav",
+"sibling_a": 1538,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 3/Snare4_HitSN_v4_rr1_Mid.wav",
+"sibling_b": 1539,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 3/Snare4_HitSN_v4_rr2_Mid.wav"
+},
+{
+"odd": 1552,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 3/Snare4_stick_v3_rr2_Mid.wav",
+"sibling_a": 1540,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 3/Snare4_HitSN_v5_rr1_Mid.wav",
+"sibling_b": 1541,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 3/Snare4_HitSN_v5_rr2_Mid.wav"
+},
+{
+"odd": 1548,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 3/Snare4_rollSN_v3_rr1_Mid.wav",
+"sibling_a": 1542,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 3/Snare4_Xstick_v2_rr1_Mid.wav",
+"sibling_b": 1543,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 3/Snare4_Xstick_v2_rr2_Mid.wav"
+},
+{
+"odd": 1536,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 3/Snare4_HitSN_v2_rr1_Mid.wav",
+"sibling_a": 1544,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 3/Snare4_rimshot_v2_rr1_Mid.wav",
+"sibling_b": 1545,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 3/Snare4_rimshot_v2_rr2_Mid.wav"
+},
+{
+"odd": 1541,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 3/Snare4_HitSN_v5_rr2_Mid.wav",
+"sibling_a": 1546,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 3/Snare4_rimshot_v4_rr1_Mid.wav",
+"sibling_b": 1547,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 3/Snare4_rimshot_v4_rr2_Mid.wav"
+},
+{
+"odd": 1537,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 3/Snare4_HitSN_v2_rr2_Mid.wav",
+"sibling_a": 1551,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 3/Snare4_stick_v3_rr1_Mid.wav",
+"sibling_b": 1552,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 3/Snare4_stick_v3_rr2_Mid.wav"
+},
+{
+"odd": 1541,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 3/Snare4_HitSN_v5_rr2_Mid.wav",
+"sibling_a": 1553,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 3/Snare4_taps_v4_rr1_Mid.wav",
+"sibling_b": 1554,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Modern 3/Snare4_taps_v4_rr2_Mid.wav"
+},
+{
+"odd": 1562,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Hi/RopeSnare_hi_sn_Main_vl4_rr2.wav",
+"sibling_a": 1555,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Hi/RopeSnare_hi_sn_Main_vl1_rr1.wav",
+"sibling_b": 1556,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Hi/RopeSnare_hi_sn_Main_vl1_rr2.wav"
+},
+{
+"odd": 1560,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Hi/RopeSnare_hi_sn_Main_vl3_rr3.wav",
+"sibling_a": 1557,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Hi/RopeSnare_hi_sn_Main_vl2_rr1.wav",
+"sibling_b": 1558,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Hi/RopeSnare_hi_sn_Main_vl2_rr2.wav"
+},
+{
+"odd": 1557,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Hi/RopeSnare_hi_sn_Main_vl2_rr1.wav",
+"sibling_a": 1559,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Hi/RopeSnare_hi_sn_Main_vl3_rr1.wav",
+"sibling_b": 1560,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Hi/RopeSnare_hi_sn_Main_vl3_rr3.wav"
+},
+{
+"odd": 1556,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Hi/RopeSnare_hi_sn_Main_vl1_rr2.wav",
+"sibling_a": 1561,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Hi/RopeSnare_hi_sn_Main_vl4_rr1.wav",
+"sibling_b": 1562,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Hi/RopeSnare_hi_sn_Main_vl4_rr2.wav"
+},
+{
+"odd": 1579,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Low/RopeSnare_low_tsn_Main_vl3_rr1.wav",
+"sibling_a": 1563,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Low/RopeSnare_low_ns_Main_vl1_rr2.wav",
+"sibling_b": 1564,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Low/RopeSnare_low_ns_Main_vl1_rr3.wav"
+},
+{
+"odd": 1581,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Low/RopeSnare_low_tsn_Main_vl4_rr1.wav",
+"sibling_a": 1565,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Low/RopeSnare_low_ns_Main_vl2_rr1.wav",
+"sibling_b": 1566,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Low/RopeSnare_low_ns_Main_vl2_rr2.wav"
+},
+{
+"odd": 1575,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Low/RopeSnare_low_tsn_Main_vl1_rr1.wav",
+"sibling_a": 1567,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Low/RopeSnare_low_ns_Main_vl3_rr1.wav",
+"sibling_b": 1568,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Low/RopeSnare_low_ns_Main_vl3_rr2.wav"
+},
+{
+"odd": 1574,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Low/RopeSnare_low_sn_Main_vl3_rr3.wav",
+"sibling_a": 1569,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Low/RopeSnare_low_sn_Main_vl1_rr1.wav",
+"sibling_b": 1570,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Low/RopeSnare_low_sn_Main_vl1_rr2.wav"
+},
+{
+"odd": 1576,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Low/RopeSnare_low_tsn_Main_vl1_rr2.wav",
+"sibling_a": 1571,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Low/RopeSnare_low_sn_Main_vl2_rr1.wav",
+"sibling_b": 1572,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Low/RopeSnare_low_sn_Main_vl2_rr2.wav"
+},
+{
+"odd": 1565,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Low/RopeSnare_low_ns_Main_vl2_rr1.wav",
+"sibling_a": 1573,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Low/RopeSnare_low_sn_Main_vl3_rr1.wav",
+"sibling_b": 1574,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Low/RopeSnare_low_sn_Main_vl3_rr3.wav"
+},
+{
+"odd": 1580,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Low/RopeSnare_low_tsn_Main_vl3_rr2.wav",
+"sibling_a": 1575,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Low/RopeSnare_low_tsn_Main_vl1_rr1.wav",
+"sibling_b": 1576,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Low/RopeSnare_low_tsn_Main_vl1_rr2.wav"
+},
+{
+"odd": 1567,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Low/RopeSnare_low_ns_Main_vl3_rr1.wav",
+"sibling_a": 1577,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Low/RopeSnare_low_tsn_Main_vl2_rr1.wav",
+"sibling_b": 1578,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Low/RopeSnare_low_tsn_Main_vl2_rr2.wav"
+},
+{
+"odd": 1569,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Low/RopeSnare_low_sn_Main_vl1_rr1.wav",
+"sibling_a": 1579,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Low/RopeSnare_low_tsn_Main_vl3_rr1.wav",
+"sibling_b": 1580,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Low/RopeSnare_low_tsn_Main_vl3_rr2.wav"
+},
+{
+"odd": 1563,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Low/RopeSnare_low_ns_Main_vl1_rr2.wav",
+"sibling_a": 1581,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Low/RopeSnare_low_tsn_Main_vl4_rr1.wav",
+"sibling_b": 1582,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/Low/RopeSnare_low_tsn_Main_vl4_rr4.wav"
+},
+{
+"odd": 1585,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/RopeSnare_stick_Main_vl1_rr1.wav",
+"sibling_a": 1583,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/RopeSnare_sidestick_Main_vl2_rr1.wav",
+"sibling_b": 1584,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/RopeSnare_sidestick_Main_vl2_rr2.wav"
+},
+{
+"odd": 1584,
+"odd_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/RopeSnare_sidestick_Main_vl2_rr2.wav",
+"sibling_a": 1585,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/RopeSnare_stick_Main_vl1_rr1.wav",
+"sibling_b": 1586,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension/RopeSnare_stick_Main_vl1_rr2.wav"
+},
+{
+"odd": 1606,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani4_Hit_v2_rr2_Sum.wav",
+"sibling_a": 1587,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani1_Hit_v2_rr1_Sum.wav",
+"sibling_b": 1588,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani1_Hit_v2_rr2_Sum.wav"
+},
+{
+"odd": 1603,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani3_Hit_v4_rr1_Sum.wav",
+"sibling_a": 1589,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani1_Hit_v3_rr3_Sum.wav",
+"sibling_b": 1590,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani1_Hit_v3_rr4_Sum.wav"
+},
+{
+"odd": 1613,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani5_Hit_v3_rr1_Sum.wav",
+"sibling_a": 1591,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani1_Hit_v4_rr1_Sum.wav",
+"sibling_b": 1592,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani1_Hit_v4_rr2_Sum.wav"
+},
+{
+"odd": 1589,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani1_Hit_v3_rr3_Sum.wav",
+"sibling_a": 1593,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani2_Hit_v2_rr1_Sum.wav",
+"sibling_b": 1594,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani2_Hit_v2_rr2_Sum.wav"
+},
+{
+"odd": 1603,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani3_Hit_v4_rr1_Sum.wav",
+"sibling_a": 1595,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani2_Hit_v3_rr1_Sum.wav",
+"sibling_b": 1596,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani2_Hit_v3_rr2_Sum.wav"
+},
+{
+"odd": 1605,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani4_Hit_v2_rr1_Sum.wav",
+"sibling_a": 1597,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani2_Hit_v4_rr1_Sum.wav",
+"sibling_b": 1598,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani2_Hit_v4_rr2_Sum.wav"
+},
+{
+"odd": 1610,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani4_Hit_v4_rr2_Sum.wav",
+"sibling_a": 1599,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani3_Hit_v2_rr1_Sum.wav",
+"sibling_b": 1600,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani3_Hit_v2_rr2_Sum.wav"
+},
+{
+"odd": 1593,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani2_Hit_v2_rr1_Sum.wav",
+"sibling_a": 1601,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani3_Hit_v3_rr1_Sum.wav",
+"sibling_b": 1602,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani3_Hit_v3_rr2_Sum.wav"
+},
+{
+"odd": 1596,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani2_Hit_v3_rr2_Sum.wav",
+"sibling_a": 1603,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani3_Hit_v4_rr1_Sum.wav",
+"sibling_b": 1604,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani3_Hit_v4_rr2_Sum.wav"
+},
+{
+"odd": 1595,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani2_Hit_v3_rr1_Sum.wav",
+"sibling_a": 1605,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani4_Hit_v2_rr1_Sum.wav",
+"sibling_b": 1606,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani4_Hit_v2_rr2_Sum.wav"
+},
+{
+"odd": 1611,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani5_Hit_v2_rr1_Sum.wav",
+"sibling_a": 1607,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani4_Hit_v3_rr1_Sum.wav",
+"sibling_b": 1608,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani4_Hit_v3_rr2_Sum.wav"
+},
+{
+"odd": 1594,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani2_Hit_v2_rr2_Sum.wav",
+"sibling_a": 1609,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani4_Hit_v4_rr1_Sum.wav",
+"sibling_b": 1610,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani4_Hit_v4_rr2_Sum.wav"
+},
+{
+"odd": 1589,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani1_Hit_v3_rr3_Sum.wav",
+"sibling_a": 1611,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani5_Hit_v2_rr1_Sum.wav",
+"sibling_b": 1612,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani5_Hit_v2_rr2_Sum.wav"
+},
+{
+"odd": 1599,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani3_Hit_v2_rr1_Sum.wav",
+"sibling_a": 1613,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani5_Hit_v3_rr1_Sum.wav",
+"sibling_b": 1614,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani5_Hit_v3_rr2_Sum.wav"
+},
+{
+"odd": 1611,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani5_Hit_v2_rr1_Sum.wav",
+"sibling_a": 1615,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani5_Hit_v4_rr1_Sum.wav",
+"sibling_b": 1616,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 1/Hit/Timpani5_Hit_v4_rr2_Sum.wav"
+},
+{
+"odd": 1758,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6J_hit_v5_rr2_main.wav",
+"sibling_a": 1627,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1A_hit_v2_rr1_main.wav",
+"sibling_b": 1628,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1A_hit_v2_rr2_main.wav"
+},
+{
+"odd": 1628,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1A_hit_v2_rr2_main.wav",
+"sibling_a": 1629,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1A_hit_v3_rr1_main.wav",
+"sibling_b": 1630,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1A_hit_v3_rr2_main.wav"
+},
+{
+"odd": 1630,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1A_hit_v3_rr2_main.wav",
+"sibling_a": 1631,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1A_hit_v5_rr1_main.wav",
+"sibling_b": 1632,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1A_hit_v5_rr2_main.wav"
+},
+{
+"odd": 1801,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8A_hit_v2_rr1_main.wav",
+"sibling_a": 1633,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1B_hit_v2_rr1_main.wav",
+"sibling_b": 1634,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1B_hit_v2_rr2_main.wav"
+},
+{
+"odd": 1709,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6B_hit_v5_rr1_main.wav",
+"sibling_a": 1635,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1B_hit_v3_rr1_main.wav",
+"sibling_b": 1636,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1B_hit_v3_rr2_main.wav"
+},
+{
+"odd": 1635,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1B_hit_v3_rr1_main.wav",
+"sibling_a": 1637,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1B_hit_v5_rr1_main.wav",
+"sibling_b": 1638,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1B_hit_v5_rr2_main.wav"
+},
+{
+"odd": 1760,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7A_hit_v2_rr2_main.wav",
+"sibling_a": 1639,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1C_hit_v2_rr1_main.wav",
+"sibling_b": 1640,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1C_hit_v2_rr2_main.wav"
+},
+{
+"odd": 1760,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7A_hit_v2_rr2_main.wav",
+"sibling_a": 1641,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1C_hit_v3_rr1_main.wav",
+"sibling_b": 1642,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1C_hit_v3_rr2_main.wav"
+},
+{
+"odd": 1737,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6G_hit_v3_rr1_main.wav",
+"sibling_a": 1643,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1C_hit_v5_rr1_main.wav",
+"sibling_b": 1644,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1C_hit_v5_rr2_main.wav"
+},
+{
+"odd": 1825,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8E_hit_v2_rr1_main.wav",
+"sibling_a": 1645,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1D_hit_v2_rr1_main.wav",
+"sibling_b": 1646,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1D_hit_v2_rr2_main.wav"
+},
+{
+"odd": 1767,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7B_hit_v3_rr1_main.wav",
+"sibling_a": 1647,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1D_hit_v3_rr1_main.wav",
+"sibling_b": 1648,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1D_hit_v3_rr2_main.wav"
+},
+{
+"odd": 1705,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6B_hit_v2_rr1_main.wav",
+"sibling_a": 1649,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1D_hit_v5_rr1_main.wav",
+"sibling_b": 1650,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1D_hit_v5_rr2_main.wav"
+},
+{
+"odd": 1745,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6H_hit_v5_rr1_main.wav",
+"sibling_a": 1651,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani2A_hit_v2_rr1_main.wav",
+"sibling_b": 1652,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani2A_hit_v2_rr2_main.wav"
+},
+{
+"odd": 1671,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani3B_hit_v3_rr1_main.wav",
+"sibling_a": 1653,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani2A_hit_v3_rr1_main.wav",
+"sibling_b": 1654,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani2A_hit_v3_rr2_main.wav"
+},
+{
+"odd": 1680,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani3C_hit_v5_rr2_main.wav",
+"sibling_a": 1655,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani2A_hit_v5_rr1_main.wav",
+"sibling_b": 1656,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani2A_hit_v5_rr2_main.wav"
+},
+{
+"odd": 1723,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6E_hit_v2_rr1_main.wav",
+"sibling_a": 1657,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani2B_hit_v2_rr1_main.wav",
+"sibling_b": 1658,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani2B_hit_v2_rr2_main.wav"
+},
+{
+"odd": 1627,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1A_hit_v2_rr1_main.wav",
+"sibling_a": 1659,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani2B_hit_v3_rr1_main.wav",
+"sibling_b": 1660,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani2B_hit_v3_rr2_main.wav"
+},
+{
+"odd": 1766,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7B_hit_v2_rr2_main.wav",
+"sibling_a": 1661,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani2B_hit_v5_rr1_main.wav",
+"sibling_b": 1662,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani2B_hit_v5_rr2_main.wav"
+},
+{
+"odd": 1652,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani2A_hit_v2_rr2_main.wav",
+"sibling_a": 1663,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani3A_hit_v2_rr1_main.wav",
+"sibling_b": 1664,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani3A_hit_v2_rr2_main.wav"
+},
+{
+"odd": 1729,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6F_hit_v2_rr1_main.wav",
+"sibling_a": 1665,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani3A_hit_v3_rr1_main.wav",
+"sibling_b": 1666,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani3A_hit_v3_rr2_main.wav"
+},
+{
+"odd": 1745,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6H_hit_v5_rr1_main.wav",
+"sibling_a": 1667,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani3A_hit_v5_rr1_main.wav",
+"sibling_b": 1668,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani3A_hit_v5_rr2_main.wav"
+},
+{
+"odd": 1656,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani2A_hit_v5_rr2_main.wav",
+"sibling_a": 1669,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani3B_hit_v2_rr1_main.wav",
+"sibling_b": 1670,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani3B_hit_v2_rr2_main.wav"
+},
+{
+"odd": 1712,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6C_hit_v2_rr2_main.wav",
+"sibling_a": 1671,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani3B_hit_v3_rr1_main.wav",
+"sibling_b": 1672,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani3B_hit_v3_rr2_main.wav"
+},
+{
+"odd": 1803,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8A_hit_v2_rr3_main.wav",
+"sibling_a": 1673,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani3B_hit_v5_rr1_main.wav",
+"sibling_b": 1674,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani3B_hit_v5_rr2_main.wav"
+},
+{
+"odd": 1811,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8B_hit_v5_rr1_main.wav",
+"sibling_a": 1675,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani3C_hit_v2_rr1_main.wav",
+"sibling_b": 1676,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani3C_hit_v2_rr2_main.wav"
+},
+{
+"odd": 1799,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7G_hit_v5_rr1_main.wav",
+"sibling_a": 1677,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani3C_hit_v3_rr1_main.wav",
+"sibling_b": 1678,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani3C_hit_v3_rr2_main.wav"
+},
+{
+"odd": 1695,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani5B_hit_v3_rr1_main.wav",
+"sibling_a": 1679,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani3C_hit_v5_rr1_main.wav",
+"sibling_b": 1680,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani3C_hit_v5_rr2_main.wav"
+},
+{
+"odd": 1765,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7B_hit_v2_rr1_main.wav",
+"sibling_a": 1681,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani4A_hit_v2_rr1_main.wav",
+"sibling_b": 1682,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani4A_hit_v2_rr2_main.wav"
+},
+{
+"odd": 1648,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1D_hit_v3_rr2_main.wav",
+"sibling_a": 1683,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani4A_hit_v3_rr1_main.wav",
+"sibling_b": 1684,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani4A_hit_v3_rr2_main.wav"
+},
+{
+"odd": 1705,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6B_hit_v2_rr1_main.wav",
+"sibling_a": 1685,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani4A_hit_v5_rr1_main.wav",
+"sibling_b": 1686,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani4A_hit_v5_rr2_main.wav"
+},
+{
+"odd": 1714,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6C_hit_v3_rr2_main.wav",
+"sibling_a": 1687,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani5A_hit_v2_rr1_main.wav",
+"sibling_b": 1688,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani5A_hit_v2_rr2_main.wav"
+},
+{
+"odd": 1688,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani5A_hit_v2_rr2_main.wav",
+"sibling_a": 1689,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani5A_hit_v3_rr1_main.wav",
+"sibling_b": 1690,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani5A_hit_v3_rr2_main.wav"
+},
+{
+"odd": 1728,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6E_hit_v5_rr2_main.wav",
+"sibling_a": 1691,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani5A_hit_v5_rr1_main.wav",
+"sibling_b": 1692,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani5A_hit_v5_rr2_main.wav"
+},
+{
+"odd": 1676,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani3C_hit_v2_rr2_main.wav",
+"sibling_a": 1693,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani5B_hit_v2_rr1_main.wav",
+"sibling_b": 1694,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani5B_hit_v2_rr2_main.wav"
+},
+{
+"odd": 1684,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani4A_hit_v3_rr2_main.wav",
+"sibling_a": 1695,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani5B_hit_v3_rr1_main.wav",
+"sibling_b": 1696,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani5B_hit_v3_rr2_main.wav"
+},
+{
+"odd": 1676,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani3C_hit_v2_rr2_main.wav",
+"sibling_a": 1697,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani5B_hit_v5_rr1_main.wav",
+"sibling_b": 1698,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani5B_hit_v5_rr2_main.wav"
+},
+{
+"odd": 1802,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8A_hit_v2_rr2_main.wav",
+"sibling_a": 1699,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6A_hit_v2_rr1_main.wav",
+"sibling_b": 1700,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6A_hit_v2_rr2_main.wav"
+},
+{
+"odd": 1724,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6E_hit_v2_rr2_main.wav",
+"sibling_a": 1701,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6A_hit_v3_rr1_main.wav",
+"sibling_b": 1702,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6A_hit_v3_rr2_main.wav"
+},
+{
+"odd": 1697,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani5B_hit_v5_rr1_main.wav",
+"sibling_a": 1703,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6A_hit_v5_rr1_main.wav",
+"sibling_b": 1704,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6A_hit_v5_rr2_main.wav"
+},
+{
+"odd": 1636,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1B_hit_v3_rr2_main.wav",
+"sibling_a": 1705,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6B_hit_v2_rr1_main.wav",
+"sibling_b": 1706,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6B_hit_v2_rr2_main.wav"
+},
+{
+"odd": 1717,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6D_hit_v2_rr1_main.wav",
+"sibling_a": 1707,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6B_hit_v3_rr1_main.wav",
+"sibling_b": 1708,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6B_hit_v3_rr2_main.wav"
+},
+{
+"odd": 1712,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6C_hit_v2_rr2_main.wav",
+"sibling_a": 1709,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6B_hit_v5_rr1_main.wav",
+"sibling_b": 1710,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6B_hit_v5_rr2_main.wav"
+},
+{
+"odd": 1690,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani5A_hit_v3_rr2_main.wav",
+"sibling_a": 1711,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6C_hit_v2_rr1_main.wav",
+"sibling_b": 1712,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6C_hit_v2_rr2_main.wav"
+},
+{
+"odd": 1803,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8A_hit_v2_rr3_main.wav",
+"sibling_a": 1713,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6C_hit_v3_rr1_main.wav",
+"sibling_b": 1714,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6C_hit_v3_rr2_main.wav"
+},
+{
+"odd": 1658,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani2B_hit_v2_rr2_main.wav",
+"sibling_a": 1715,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6C_hit_v5_rr1_main.wav",
+"sibling_b": 1716,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6C_hit_v5_rr2_main.wav"
+},
+{
+"odd": 1812,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8B_hit_v5_rr2_main.wav",
+"sibling_a": 1717,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6D_hit_v2_rr1_main.wav",
+"sibling_b": 1718,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6D_hit_v2_rr2_main.wav"
+},
+{
+"odd": 1659,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani2B_hit_v3_rr1_main.wav",
+"sibling_a": 1719,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6D_hit_v3_rr1_main.wav",
+"sibling_b": 1720,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6D_hit_v3_rr2_main.wav"
+},
+{
+"odd": 1691,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani5A_hit_v5_rr1_main.wav",
+"sibling_a": 1721,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6D_hit_v5_rr1_main.wav",
+"sibling_b": 1722,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6D_hit_v5_rr2_main.wav"
+},
+{
+"odd": 1715,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6C_hit_v5_rr1_main.wav",
+"sibling_a": 1723,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6E_hit_v2_rr1_main.wav",
+"sibling_b": 1724,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6E_hit_v2_rr2_main.wav"
+},
+{
+"odd": 1826,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8E_hit_v2_rr2_main.wav",
+"sibling_a": 1725,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6E_hit_v3_rr1_main.wav",
+"sibling_b": 1726,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6E_hit_v3_rr2_main.wav"
+},
+{
+"odd": 1647,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1D_hit_v3_rr1_main.wav",
+"sibling_a": 1727,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6E_hit_v5_rr1_main.wav",
+"sibling_b": 1728,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6E_hit_v5_rr2_main.wav"
+},
+{
+"odd": 1722,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6D_hit_v5_rr2_main.wav",
+"sibling_a": 1729,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6F_hit_v2_rr1_main.wav",
+"sibling_b": 1730,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6F_hit_v2_rr2_main.wav"
+},
+{
+"odd": 1709,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6B_hit_v5_rr1_main.wav",
+"sibling_a": 1731,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6F_hit_v3_rr1_main.wav",
+"sibling_b": 1732,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6F_hit_v3_rr2_main.wav"
+},
+{
+"odd": 1739,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6G_hit_v5_rr1_main.wav",
+"sibling_a": 1733,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6F_hit_v5_rr1_main.wav",
+"sibling_b": 1734,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6F_hit_v5_rr2_main.wav"
+},
+{
+"odd": 1670,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani3B_hit_v2_rr2_main.wav",
+"sibling_a": 1735,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6G_hit_v2_rr1_main.wav",
+"sibling_b": 1736,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6G_hit_v2_rr2_main.wav"
+},
+{
+"odd": 1642,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1C_hit_v3_rr2_main.wav",
+"sibling_a": 1737,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6G_hit_v3_rr1_main.wav",
+"sibling_b": 1738,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6G_hit_v3_rr2_main.wav"
+},
+{
+"odd": 1763,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7A_hit_v5_rr1_main.wav",
+"sibling_a": 1739,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6G_hit_v5_rr1_main.wav",
+"sibling_b": 1740,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6G_hit_v5_rr2_main.wav"
+},
+{
+"odd": 1777,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7D_hit_v2_rr1_main.wav",
+"sibling_a": 1741,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6H_hit_v2_rr1_main.wav",
+"sibling_b": 1742,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6H_hit_v2_rr2_main.wav"
+},
+{
+"odd": 1698,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani5B_hit_v5_rr2_main.wav",
+"sibling_a": 1743,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6H_hit_v3_rr1_main.wav",
+"sibling_b": 1744,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6H_hit_v3_rr2_main.wav"
+},
+{
+"odd": 1738,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6G_hit_v3_rr2_main.wav",
+"sibling_a": 1745,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6H_hit_v5_rr1_main.wav",
+"sibling_b": 1746,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6H_hit_v5_rr2_main.wav"
+},
+{
+"odd": 1633,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1B_hit_v2_rr1_main.wav",
+"sibling_a": 1747,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6I_hit_v2_rr1_main.wav",
+"sibling_b": 1748,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6I_hit_v2_rr2_main.wav"
+},
+{
+"odd": 1661,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani2B_hit_v5_rr1_main.wav",
+"sibling_a": 1749,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6I_hit_v3_rr1_main.wav",
+"sibling_b": 1750,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6I_hit_v3_rr2_main.wav"
+},
+{
+"odd": 1790,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7F_hit_v2_rr2_main.wav",
+"sibling_a": 1751,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6I_hit_v5_rr1_main.wav",
+"sibling_b": 1752,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6I_hit_v5_rr2_main.wav"
+},
+{
+"odd": 1747,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6I_hit_v2_rr1_main.wav",
+"sibling_a": 1753,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6J_hit_v2_rr1_main.wav",
+"sibling_b": 1754,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6J_hit_v2_rr2_main.wav"
+},
+{
+"odd": 1711,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6C_hit_v2_rr1_main.wav",
+"sibling_a": 1755,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6J_hit_v3_rr1_main.wav",
+"sibling_b": 1756,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6J_hit_v3_rr2_main.wav"
+},
+{
+"odd": 1633,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1B_hit_v2_rr1_main.wav",
+"sibling_a": 1757,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6J_hit_v5_rr1_main.wav",
+"sibling_b": 1758,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6J_hit_v5_rr2_main.wav"
+},
+{
+"odd": 1779,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7D_hit_v3_rr1_main.wav",
+"sibling_a": 1759,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7A_hit_v2_rr1_main.wav",
+"sibling_b": 1760,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7A_hit_v2_rr2_main.wav"
+},
+{
+"odd": 1714,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6C_hit_v3_rr2_main.wav",
+"sibling_a": 1761,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7A_hit_v3_rr1_main.wav",
+"sibling_b": 1762,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7A_hit_v3_rr2_main.wav"
+},
+{
+"odd": 1767,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7B_hit_v3_rr1_main.wav",
+"sibling_a": 1763,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7A_hit_v5_rr1_main.wav",
+"sibling_b": 1764,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7A_hit_v5_rr2_main.wav"
+},
+{
+"odd": 1749,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6I_hit_v3_rr1_main.wav",
+"sibling_a": 1765,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7B_hit_v2_rr1_main.wav",
+"sibling_b": 1766,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7B_hit_v2_rr2_main.wav"
+},
+{
+"odd": 1663,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani3A_hit_v2_rr1_main.wav",
+"sibling_a": 1767,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7B_hit_v3_rr1_main.wav",
+"sibling_b": 1768,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7B_hit_v3_rr2_main.wav"
+},
+{
+"odd": 1758,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6J_hit_v5_rr2_main.wav",
+"sibling_a": 1769,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7B_hit_v5_rr1_main.wav",
+"sibling_b": 1770,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7B_hit_v5_rr2_main.wav"
+},
+{
+"odd": 1685,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani4A_hit_v5_rr1_main.wav",
+"sibling_a": 1771,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7C_hit_v2_rr1_main.wav",
+"sibling_b": 1772,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7C_hit_v2_rr2_main.wav"
+},
+{
+"odd": 1698,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani5B_hit_v5_rr2_main.wav",
+"sibling_a": 1773,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7C_hit_v3_rr1_main.wav",
+"sibling_b": 1774,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7C_hit_v3_rr2_main.wav"
+},
+{
+"odd": 1767,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7B_hit_v3_rr1_main.wav",
+"sibling_a": 1775,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7C_hit_v5_rr1_main.wav",
+"sibling_b": 1776,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7C_hit_v5_rr2_main.wav"
+},
+{
+"odd": 1742,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6H_hit_v2_rr2_main.wav",
+"sibling_a": 1777,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7D_hit_v2_rr1_main.wav",
+"sibling_b": 1778,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7D_hit_v2_rr2_main.wav"
+},
+{
+"odd": 1735,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6G_hit_v2_rr1_main.wav",
+"sibling_a": 1779,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7D_hit_v3_rr1_main.wav",
+"sibling_b": 1780,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7D_hit_v3_rr2_main.wav"
+},
+{
+"odd": 1730,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6F_hit_v2_rr2_main.wav",
+"sibling_a": 1781,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7D_hit_v5_rr1_main.wav",
+"sibling_b": 1782,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7D_hit_v5_rr2_main.wav"
+},
+{
+"odd": 1791,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7F_hit_v3_rr1_main.wav",
+"sibling_a": 1783,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7E_hit_v2_rr1_main.wav",
+"sibling_b": 1784,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7E_hit_v2_rr2_main.wav"
+},
+{
+"odd": 1812,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8B_hit_v5_rr2_main.wav",
+"sibling_a": 1785,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7E_hit_v3_rr1_main.wav",
+"sibling_b": 1786,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7E_hit_v3_rr2_main.wav"
+},
+{
+"odd": 1657,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani2B_hit_v2_rr1_main.wav",
+"sibling_a": 1787,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7E_hit_v5_rr1_main.wav",
+"sibling_b": 1788,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7E_hit_v5_rr2_main.wav"
+},
+{
+"odd": 1807,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8B_hit_v2_rr1_main.wav",
+"sibling_a": 1789,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7F_hit_v2_rr1_main.wav",
+"sibling_b": 1790,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7F_hit_v2_rr2_main.wav"
+},
+{
+"odd": 1731,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6F_hit_v3_rr1_main.wav",
+"sibling_a": 1791,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7F_hit_v3_rr1_main.wav",
+"sibling_b": 1792,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7F_hit_v3_rr2_main.wav"
+},
+{
+"odd": 1662,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani2B_hit_v5_rr2_main.wav",
+"sibling_a": 1793,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7F_hit_v5_rr1_main.wav",
+"sibling_b": 1794,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7F_hit_v5_rr2_main.wav"
+},
+{
+"odd": 1717,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6D_hit_v2_rr1_main.wav",
+"sibling_a": 1795,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7G_hit_v2_rr1_main.wav",
+"sibling_b": 1796,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7G_hit_v2_rr2_main.wav"
+},
+{
+"odd": 1726,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6E_hit_v3_rr2_main.wav",
+"sibling_a": 1797,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7G_hit_v3_rr1_main.wav",
+"sibling_b": 1798,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7G_hit_v3_rr2_main.wav"
+},
+{
+"odd": 1790,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7F_hit_v2_rr2_main.wav",
+"sibling_a": 1799,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7G_hit_v5_rr1_main.wav",
+"sibling_b": 1800,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7G_hit_v5_rr2_main.wav"
+},
+{
+"odd": 1704,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6A_hit_v5_rr2_main.wav",
+"sibling_a": 1802,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8A_hit_v2_rr2_main.wav",
+"sibling_b": 1803,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8A_hit_v2_rr3_main.wav"
+},
+{
+"odd": 1757,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6J_hit_v5_rr1_main.wav",
+"sibling_a": 1805,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8A_hit_v5_rr1_main.wav",
+"sibling_b": 1806,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8A_hit_v5_rr2_main.wav"
+},
+{
+"odd": 1775,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7C_hit_v5_rr1_main.wav",
+"sibling_a": 1807,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8B_hit_v2_rr1_main.wav",
+"sibling_b": 1808,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8B_hit_v2_rr2_main.wav"
+},
+{
+"odd": 1794,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7F_hit_v5_rr2_main.wav",
+"sibling_a": 1809,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8B_hit_v3_rr1_main.wav",
+"sibling_b": 1810,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8B_hit_v3_rr2_main.wav"
+},
+{
+"odd": 1732,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6F_hit_v3_rr2_main.wav",
+"sibling_a": 1811,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8B_hit_v5_rr1_main.wav",
+"sibling_b": 1812,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8B_hit_v5_rr2_main.wav"
+},
+{
+"odd": 1689,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani5A_hit_v3_rr1_main.wav",
+"sibling_a": 1813,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8C_hit_v2_rr1_main.wav",
+"sibling_b": 1814,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8C_hit_v2_rr2_main.wav"
+},
+{
+"odd": 1749,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6I_hit_v3_rr1_main.wav",
+"sibling_a": 1815,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8C_hit_v3_rr1_main.wav",
+"sibling_b": 1816,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8C_hit_v3_rr2_main.wav"
+},
+{
+"odd": 1648,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani1D_hit_v3_rr2_main.wav",
+"sibling_a": 1817,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8C_hit_v5_rr1_main.wav",
+"sibling_b": 1818,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8C_hit_v5_rr2_main.wav"
+},
+{
+"odd": 1672,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani3B_hit_v3_rr2_main.wav",
+"sibling_a": 1819,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8D_hit_v2_rr1_main.wav",
+"sibling_b": 1820,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8D_hit_v2_rr2_main.wav"
+},
+{
+"odd": 1655,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani2A_hit_v5_rr1_main.wav",
+"sibling_a": 1821,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8D_hit_v3_rr1_main.wav",
+"sibling_b": 1822,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8D_hit_v3_rr2_main.wav"
+},
+{
+"odd": 1812,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8B_hit_v5_rr2_main.wav",
+"sibling_a": 1823,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8D_hit_v5_rr1_main.wav",
+"sibling_b": 1824,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8D_hit_v5_rr2_main.wav"
+},
+{
+"odd": 1693,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani5B_hit_v2_rr1_main.wav",
+"sibling_a": 1825,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8E_hit_v2_rr1_main.wav",
+"sibling_b": 1826,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8E_hit_v2_rr2_main.wav"
+},
+{
+"odd": 1719,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani6D_hit_v3_rr1_main.wav",
+"sibling_a": 1827,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8E_hit_v3_rr1_main.wav",
+"sibling_b": 1828,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8E_hit_v3_rr2_main.wav"
+},
+{
+"odd": 1792,
+"odd_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani7F_hit_v3_rr2_main.wav",
+"sibling_a": 1829,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8E_hit_v5_rr1_main.wav",
+"sibling_b": 1830,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Timpani 2/Hit/Timpani8E_hit_v5_rr2_main.wav"
+},
+{
+"odd": 1836,
+"odd_rel": "Membranophones/Struck Membranophones/Tom 1/Mallet/TomH_HitM_v4_rr2_Mid.wav",
+"sibling_a": 1831,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Tom 1/Mallet/TomH_HitM_v2_rr1_Mid.wav",
+"sibling_b": 1832,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Tom 1/Mallet/TomH_HitM_v2_rr2_Mid.wav"
+},
+{
+"odd": 1831,
+"odd_rel": "Membranophones/Struck Membranophones/Tom 1/Mallet/TomH_HitM_v2_rr1_Mid.wav",
+"sibling_a": 1833,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Tom 1/Mallet/TomH_HitM_v3_rr1_Mid.wav",
+"sibling_b": 1834,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Tom 1/Mallet/TomH_HitM_v3_rr2_Mid.wav"
+},
+{
+"odd": 1838,
+"odd_rel": "Membranophones/Struck Membranophones/Tom 1/Mallet/TomH_RollM_v2_rr1_Mid.wav",
+"sibling_a": 1835,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Tom 1/Mallet/TomH_HitM_v4_rr1_Mid.wav",
+"sibling_b": 1836,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Tom 1/Mallet/TomH_HitM_v4_rr2_Mid.wav"
+},
+{
+"odd": 1844,
+"odd_rel": "Membranophones/Struck Membranophones/Tom 1/Stick/TomH_HitS_v4_rr2_Mid.wav",
+"sibling_a": 1839,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Tom 1/Stick/TomH_HitS_v2_rr1_Mid.wav",
+"sibling_b": 1840,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Tom 1/Stick/TomH_HitS_v2_rr2_Mid.wav"
+},
+{
+"odd": 1840,
+"odd_rel": "Membranophones/Struck Membranophones/Tom 1/Stick/TomH_HitS_v2_rr2_Mid.wav",
+"sibling_a": 1841,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Tom 1/Stick/TomH_HitS_v3_rr1_Mid.wav",
+"sibling_b": 1842,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Tom 1/Stick/TomH_HitS_v3_rr2_Mid.wav"
+},
+{
+"odd": 1839,
+"odd_rel": "Membranophones/Struck Membranophones/Tom 1/Stick/TomH_HitS_v2_rr1_Mid.wav",
+"sibling_a": 1843,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Tom 1/Stick/TomH_HitS_v4_rr1_Mid.wav",
+"sibling_b": 1844,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Tom 1/Stick/TomH_HitS_v4_rr2_Mid.wav"
+},
+{
+"odd": 1850,
+"odd_rel": "Membranophones/Struck Membranophones/Tom 1/TomH_rimS_v2_rr2_Mid.wav",
+"sibling_a": 1847,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Tom 1/TomH_rimFLS_rr2_Mid.wav",
+"sibling_b": 1848,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Tom 1/TomH_rimFLS_rr4_Mid.wav"
+},
+{
+"odd": 1852,
+"odd_rel": "Membranophones/Struck Membranophones/Tom 1/TomH_rimS_v4_rr2_Mid.wav",
+"sibling_a": 1849,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Tom 1/TomH_rimS_v2_rr1_Mid.wav",
+"sibling_b": 1850,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Tom 1/TomH_rimS_v2_rr2_Mid.wav"
+},
+{
+"odd": 1850,
+"odd_rel": "Membranophones/Struck Membranophones/Tom 1/TomH_rimS_v2_rr2_Mid.wav",
+"sibling_a": 1851,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Tom 1/TomH_rimS_v4_rr1_Mid.wav",
+"sibling_b": 1852,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Tom 1/TomH_rimS_v4_rr2_Mid.wav"
+},
+{
+"odd": 1855,
+"odd_rel": "Membranophones/Struck Membranophones/Tom 2/Mallet/TomL_HitM_v3_rr1_Mid.wav",
+"sibling_a": 1853,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Tom 2/Mallet/TomL_HitM_v2_rr1_Mid.wav",
+"sibling_b": 1854,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Tom 2/Mallet/TomL_HitM_v2_rr2_Mid.wav"
+},
+{
+"odd": 1859,
+"odd_rel": "Membranophones/Struck Membranophones/Tom 2/Mallet/TomL_RollM_v1_rr1_Mid.wav",
+"sibling_a": 1855,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Tom 2/Mallet/TomL_HitM_v3_rr1_Mid.wav",
+"sibling_b": 1856,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Tom 2/Mallet/TomL_HitM_v3_rr2_Mid.wav"
+},
+{
+"odd": 1856,
+"odd_rel": "Membranophones/Struck Membranophones/Tom 2/Mallet/TomL_HitM_v3_rr2_Mid.wav",
+"sibling_a": 1857,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Tom 2/Mallet/TomL_HitM_v4_rr1_Mid.wav",
+"sibling_b": 1858,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Tom 2/Mallet/TomL_HitM_v4_rr2_Mid.wav"
+},
+{
+"odd": 1865,
+"odd_rel": "Membranophones/Struck Membranophones/Tom 2/Stick/TomL_HitS_v4_rr1_Mid.wav",
+"sibling_a": 1861,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Tom 2/Stick/TomL_HitS_v2_rr1_Mid.wav",
+"sibling_b": 1862,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Tom 2/Stick/TomL_HitS_v2_rr2_Mid.wav"
+},
+{
+"odd": 1861,
+"odd_rel": "Membranophones/Struck Membranophones/Tom 2/Stick/TomL_HitS_v2_rr1_Mid.wav",
+"sibling_a": 1863,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Tom 2/Stick/TomL_HitS_v3_rr1_Mid.wav",
+"sibling_b": 1864,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Tom 2/Stick/TomL_HitS_v3_rr2_Mid.wav"
+},
+{
+"odd": 1862,
+"odd_rel": "Membranophones/Struck Membranophones/Tom 2/Stick/TomL_HitS_v2_rr2_Mid.wav",
+"sibling_a": 1865,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Tom 2/Stick/TomL_HitS_v4_rr1_Mid.wav",
+"sibling_b": 1866,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Tom 2/Stick/TomL_HitS_v4_rr2_Mid.wav"
+},
+{
+"odd": 1874,
+"odd_rel": "Membranophones/Struck Membranophones/Tom 2/TomL_rimS_v4_rr2_Mid.wav",
+"sibling_a": 1869,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Tom 2/TomL_rimFLS_rr2_Mid.wav",
+"sibling_b": 1870,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Tom 2/TomL_rimFLS_rr4_Mid.wav"
+},
+{
+"odd": 1873,
+"odd_rel": "Membranophones/Struck Membranophones/Tom 2/TomL_rimS_v4_rr1_Mid.wav",
+"sibling_a": 1871,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Tom 2/TomL_rimS_v2_rr1_Mid.wav",
+"sibling_b": 1872,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Tom 2/TomL_rimS_v2_rr2_Mid.wav"
+},
+{
+"odd": 1872,
+"odd_rel": "Membranophones/Struck Membranophones/Tom 2/TomL_rimS_v2_rr2_Mid.wav",
+"sibling_a": 1873,
+"sibling_a_rel": "Membranophones/Struck Membranophones/Tom 2/TomL_rimS_v4_rr1_Mid.wav",
+"sibling_b": 1874,
+"sibling_b_rel": "Membranophones/Struck Membranophones/Tom 2/TomL_rimS_v4_rr2_Mid.wav"
+}
+]
+}
