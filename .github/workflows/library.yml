@@ -427,7 +427,12 @@ jobs:
           # wrapper revision 2 (N29) needs -CopyFrom (one source folder) and a new -Samples folder; the app sessions are closed by CI as in control P2
           $cp = Join-Path $env:RUNNER_TEMP "p1a-smoke\copy"
           powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $d 'P1a-Check.ps1') -CopyFrom $sm -Samples $cp -SkipBench -CiAutoCloseSeconds 10 -CiReopenAnswer y | Tee-Object out\p1a-smoke.txt
-          if (-not (Select-String -Path out\p1a-smoke.txt -Pattern 'RESULT: CLEAN' -Quiet)) { throw "P-1a script smoke test did not end CLEAN" }
+          if (-not (Select-String -Path out\p1a-smoke.txt -Pattern 'RESULT: CLEAN' -Quiet)) {
+            # CI data is synthetic, so the private (unredacted) evidence may be shown to diagnose the STOP
+            Get-ChildItem (Join-Path $d 'Trial\Evidence') -Directory -Filter '*-private-not-for-sharing' | ForEach-Object {
+              Get-ChildItem $_.FullName -Recurse -File | ForEach-Object { "----- $($_.Name)"; Get-Content $_.FullName } } | Tee-Object out\p1a-smoke-private.txt
+            Get-ChildItem $cp -Recurse -Force | ForEach-Object { "$($_.FullName)  $($_.Attributes)  created $($_.CreationTimeUtc.ToString('o'))  written $($_.LastWriteTimeUtc.ToString('o'))" } | Tee-Object -Append out\p1a-smoke-private.txt
+            throw "P-1a script smoke test did not end CLEAN" }
           $ez = Get-ChildItem (Join-Path $d 'Trial\Evidence') -Filter 'P1a-evidence-*.zip'
           if (-not $ez) { throw "P-1a script made no evidence zip" }
           Copy-Item $ez.FullName out\p1a-smoke-evidence.zip
