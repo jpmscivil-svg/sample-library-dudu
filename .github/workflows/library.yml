@@ -53,14 +53,30 @@ jobs:
           ok = re.compile(rb"\A(library|core)/.*\Z|\A\.github/workflows/(library|eval)[^/]*\Z|\AREADME\.md\Z", re.S)
           # hr17: every path must also be a valid Windows path (the windows job checks it out): no reserved device names
           # (CON, PRN, AUX, NUL, COM1-9, LPT1-9, with any extension), no trailing dot or space, no <>:"|?*\\ or control bytes
-          win_bad = re.compile(rb"(\A|/)(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.[^/]*)?(/|\Z)|[. ](/|\Z)|[<>:\"|?*\\\x00-\x1f]", re.I)
+          # hr19: also COM/LPT with superscript digits 1-3 (UTF-8 C2 B9/B2/B3) and CONIN$/CONOUT$; Windows treats them as devices
+          win_bad = re.compile(rb"(\A|/)(con|prn|aux|nul|conin\$|conout\$|(com|lpt)([1-9]|\xc2[\xb9\xb2\xb3]))(\.[^/]*)?(/|\Z)|[. ](/|\Z)|[<>:\"|?*\\\x00-\x1f]", re.I)
           tree = paths(git("ls-tree", "-r", "-z", "--name-only", "HEAD"))
+          # hr19: tree entries too (-t), so an entry holding an empty tree (e.g. a top-level outside/) is checked like a file
+          trees = [p for p in paths(git("ls-tree", "-r", "-t", "-z", "--name-only", "HEAD")) if p not in set(tree)]
+          tree_ok = re.compile(rb"\A(library|core)(/.*)?\Z|\A\.github(/workflows)?\Z", re.S)
+          # hr19: names must be UTF-8 and unique when compared case-insensitively (the Windows checkout folds case)
+          def fold(p):
+              try: return p.decode("utf-8").casefold()
+              except UnicodeDecodeError: return None
+          seen, collide = {}, []
+          for p in tree + trees:
+              k = fold(p)
+              if k is not None and k in seen: collide += [seen[k], p]
+              elif k is not None: seen[k] = p
           changed = paths(git("diff", "-z", "--name-only", "--diff-filter=d", os.environ["TRIAL_PIN"], "HEAD"))
           wfs = [p for p in tree if p.startswith(b".github/")]
           bad = {"workflows": [p for p in wfs if not wf_ok.match(p)],
                  "changed": [p for p in changed if not ok.match(p)],
                  "tree": [p for p in tree if not ok.match(p)],
-                 "windows": [p for p in tree if win_bad.search(p)]}
+                 "tree_entries": [p for p in trees if not tree_ok.match(p)],
+                 "windows": [p for p in tree + trees if win_bad.search(p)],
+                 "not_utf8": [p for p in tree + trees if fold(p) is None],
+                 "case_collision": collide}
           dec = lambda v: [p.hex() for p in v]   # hr17: exact bytes, hex-encoded (unambiguous)
           rec = {"path_encoding": "hex of the raw git path bytes", "trial_pin": os.environ["TRIAL_PIN"], "tree_paths": len(tree), "changed": dec(changed), "bad": {k: dec(v) for k, v in bad.items()}}
           with open("isolation.json", "w") as f: json.dump(rec, f, indent=1, ensure_ascii=True)
@@ -197,6 +213,7 @@ jobs:
         with: { name: results-linux-juce, path: out }
 
   windows:
+    needs: isolation   # hr19: no Windows package can be built or published when the isolation job fails
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
@@ -433,7 +450,9 @@ jobs:
           Copy-Item $P, $B $d
           Copy-Item "library\p1a\P1a-Check.ps1", "library\p1a\P1a-INSTRUCTIONS.txt", "library\p1a\Start Sample Library Dudu.cmd", "library\p1a\Run P-1a check.cmd" $d
           foreach ($f in Get-ChildItem $d -File | Where-Object { $_.Extension -in '.ps1', '.txt', '.cmd' }) {
-            $t = [IO.File]::ReadAllText($f.FullName) -replace "`r?`n", "`r`n"; [IO.File]::WriteAllText($f.FullName, $t, (New-Object Text.ASCIIEncoding)) }
+            # hr19: only line endings change; a non-ASCII byte would be lost by the ASCII encoder, so it stops the build instead
+            $raw = [IO.File]::ReadAllBytes($f.FullName); if (@($raw | Where-Object { $_ -gt 127 }).Count) { throw "$($f.Name) is not pure ASCII; the CRLF rewrite would change it" }
+            $t = [Text.Encoding]::ASCII.GetString($raw) -replace "`r?`n", "`r`n"; [IO.File]::WriteAllText($f.FullName, $t, (New-Object Text.ASCIIEncoding)) }
           $cxx = (Get-ChildItem build\CMakeFiles -Recurse -Filter CMakeCXXCompiler.cmake | Select-Object -First 1 | Select-String 'set\(CMAKE_CXX_COMPILER_VERSION "' | Select-Object -First 1).Line
           $prov = @(
             "product: CI TEST BUILD of Sample Library Dudu - NOT an owner package, never for the owner PC (portable Windows x64; not an installer; not code-signed)",
@@ -464,6 +483,14 @@ jobs:
           $x = Join-Path $xr $name
           if (-not (Test-Path (Join-Path $x 'sld_bench.exe')) -or -not (Test-Path (Join-Path $x 'SHA256SUMS.txt'))) { throw "the two zips do not extract into one complete folder" }
           foreach ($l in Get-Content (Join-Path $x 'SHA256SUMS.txt')) { $hh, $fn = $l -split '  ', 2; if ((Get-FileHash (Join-Path $x $fn) -Algorithm SHA256).Hash -ne $hh) { throw "SHA256SUMS mismatch after extraction: $fn" } }
+          # hr19: not only self-consistent: the extracted binaries must be the ones hashed at build time, and the folder must hold
+          # exactly the listed files plus SHA256SUMS.txt (nothing extra, nothing missing)
+          if ((Get-FileHash (Join-Path $x 'SampleLibraryDudu.exe') -Algorithm SHA256).Hash -ne $hb) { throw "extracted exe is not the exe hashed at build ($hb)" }
+          if ((Get-FileHash (Join-Path $x 'sld_bench.exe') -Algorithm SHA256).Hash -ne $hBb) { throw "extracted sld_bench.exe is not the one hashed at build ($hBb)" }
+          $want = @('PROVENANCE.txt', 'P1a-Check.ps1', 'P1a-INSTRUCTIONS.txt', 'Run P-1a check.cmd', 'SHA256SUMS.txt', 'SampleLibraryDudu.exe', 'Start Sample Library Dudu.cmd', 'sld_bench.exe') | Sort-Object
+          $have = @(Get-ChildItem $x -Recurse -Force | ForEach-Object { $_.FullName.Substring($x.Length + 1) }) | Sort-Object
+          $listed = @((Get-Content (Join-Path $x 'SHA256SUMS.txt')) | ForEach-Object { ($_ -split '  ', 2)[1] }) + 'SHA256SUMS.txt' | Sort-Object
+          if ((($have -join '|') -ne ($want -join '|')) -or (($listed -join '|') -ne ($want -join '|'))) { throw "package file set differs: have [$($have -join ', ')], listed [$($listed -join ', ')]" }
           $sm = Join-Path $env:RUNNER_TEMP "p1a-smoke\samples"; New-Item -ItemType Directory -Force $sm | Out-Null
           python library/tools/make_selftest_wav.py $sm | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "make_selftest_wav.py failed ($LASTEXITCODE)" }
@@ -492,7 +519,7 @@ jobs:
           $cp = Join-Path $env:RUNNER_TEMP "p1a-smoke\copy"
           powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $x 'P1a-Check.ps1') -CopyFrom (Join-Path $sm 'Keys') -Samples $cp -SkipBench -CiAutoCloseSeconds 10 -CiReopenAnswer y | Tee-Object out\p1a-smoke.txt
           $rcS = $LASTEXITCODE
-          if ($rcS -ne 0 -or -not (Select-String -Path out\p1a-smoke.txt -Pattern '^\s*RESULT: CLEAN' -Quiet)) {
+          if ($rcS -ne 0 -or -not (Select-String -Path out\p1a-smoke.txt -Pattern '^\s*RESULT: CLEAN(;|\s*$)' -Quiet)) {
             "P-1a smoke: script exit code $rcS (CLEAN must exit 0)" | Tee-Object -Append out\p1a-smoke.txt
             # CI data is synthetic, so the private (unredacted) evidence may be shown to diagnose the STOP
             Get-ChildItem (Join-Path $x 'Trial\Evidence') -Directory -Filter '*-private-not-for-sharing' | ForEach-Object {
@@ -500,21 +527,25 @@ jobs:
             Get-ChildItem $cp -Recurse -Force | ForEach-Object { "$($_.FullName)  $($_.Attributes)  created $($_.CreationTimeUtc.ToString('o'))  written $($_.LastWriteTimeUtc.ToString('o'))" } | Tee-Object -Append out\p1a-smoke-private.txt
             throw "P-1a script smoke test did not end CLEAN" }
           $ez = Get-ChildItem (Join-Path $x 'Trial\Evidence') -Filter 'P1a-evidence-*.zip'
-          if (-not $ez) { throw "P-1a script made no evidence zip" }
+          if (@($ez).Count -ne 1) { throw "P-1a script made $(@($ez).Count) evidence zips, expected 1" }
+          # hr19: the evidence zip must be a readable archive with at least one file, not just a file with the right name
+          python -c "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); bad=z.testzip(); n=[i.filename for i in z.infolist() if not i.is_dir()]; print('evidence zip entries:', n); sys.exit(1 if bad or not n else 0)" $ez.FullName
+          if ($LASTEXITCODE -ne 0) { throw "P-1a evidence zip is corrupt or empty" }
           Copy-Item $ez.FullName out\p1a-smoke-evidence.zip
           # the smoke ended CLEAN: publish the two zips and their hashes
-          # hr17: assembled in out\p1a.partial and renamed only when complete, so a failed copy never leaves a partial out\p1a
-          $pp = 'out\p1a.partial'; New-Item -ItemType Directory -Force $pp | Out-Null
+          # hr17/hr19: assembled in a staging folder OUTSIDE out\ (out\ is always uploaded) and moved to out\p1a only after the
+          # copies are verified and both log exports succeeded, so out\ never holds a partial or unexported package
+          $pp = Join-Path $env:RUNNER_TEMP 'p1a.partial'; New-Item -ItemType Directory -Force $pp | Out-Null
           Copy-Item $zip, $bzip $pp
           foreach ($z in (Join-Path $pp "$name.zip"), (Join-Path $pp "$name-bench-addon.zip")) {
             if ((Get-FileHash $z -Algorithm SHA256).Hash -ne (Get-FileHash (Join-Path $po (Split-Path $z -Leaf)) -Algorithm SHA256).Hash) { throw "copy of $z differs" }
             "package $(Split-Path $z -Leaf) $((Get-Item $z).Length) bytes sha256 $((Get-FileHash $z -Algorithm SHA256).Hash)" | Tee-Object -Append (Join-Path $pp 'PACKAGE.txt') }
           "exe sha256 $h" | Tee-Object -Append (Join-Path $pp 'PACKAGE.txt')
-          Rename-Item $pp p1a; $zip = "out\p1a\$name.zip"; $bzip = "out\p1a\$name-bench-addon.zip"
-          foreach ($z in $zip, $bzip) {
+          foreach ($z in (Join-Path $pp "$name.zip"), (Join-Path $pp "$name-bench-addon.zip")) {
             python -c "import base64,hashlib,sys; d=open(sys.argv[1],'rb').read(); print('----- BEGIN P1A PACKAGE %s sha256=%s bytes=%d -----' % (sys.argv[1], hashlib.sha256(d).hexdigest(), len(d))); b=base64.b64encode(d).decode(); [print(b[i:i+120]) for i in range(0, len(b), 120)]; print('----- END P1A PACKAGE -----')" $z
             if ($LASTEXITCODE -ne 0) { throw "log export of $z failed ($LASTEXITCODE)" }
           }
+          Move-Item $pp out\p1a
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: results-windows, path: out }
