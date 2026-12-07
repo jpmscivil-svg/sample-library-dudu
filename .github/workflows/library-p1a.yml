@@ -21,6 +21,13 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 150
     steps:
+      - name: Refuse outside SamplerDudu (no owner package is built in this repository)
+        shell: pwsh
+        run: |
+          # S0 (engine gate hr13): this file mirrors the frozen wrapper-2 packaging workflow of SamplerDudu. Here it would take the
+          # wrapper scripts from whatever branch triggered it and label the result "wrapper2". Owner packages are only ever built
+          # in SamplerDudu under the founder's approval, so this repository refuses before doing anything.
+          if ("$env:GITHUB_REPOSITORY" -ne 'jpmscivil-svg/SamplerDudu') { throw "owner packages are not built in $env:GITHUB_REPOSITORY" }
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
       - name: Accepted binaries from run 47554471841 (artifact results-windows)
