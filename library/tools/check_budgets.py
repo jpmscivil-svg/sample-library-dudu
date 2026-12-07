@@ -1,68 +1,312 @@
 # L0b WP7 / T-L11: checks an sld_bench JSON against the N01 §10 budgets and the owner budget (UI 800 MB, audition cache
 # 256 MB, workers 512 MB each). Synthetic library on a CI runner; real-PC figures are P-1a. L-P5 is reported, not gated
-# (N01 marks it unproven). Prints one line per budget; exit 1 if any gated budget fails.
-import json, sys
-b = json.load(open(sys.argv[1]))
-rows, bad = [], 0
-def gate(name, value, limit, ok):
-    global bad
-    rows.append(f"{'PASS' if ok else 'FAIL'}  {name}: {value} (limit {limit})"); bad += not ok
-def report(name, value): rows.append(f"INFO  {name}: {value}")
-gate("corpus indexed", b["scan_identified"], f"== {b['corpus_files']}", b["scan_completed"] is True and b["scan_identified"] == b["corpus_files"])
-gate("sources registered", [b[k] for k in ("add_Src", "add_Src2", "add_Src3")], "all ok", all(b[k] == "ok" for k in ("add_Src", "add_Src2", "add_Src3")))
-gate("L-P1 start, warm (ms)", b["LP1_start_warm_ms"], "<= 2000", b["LP1_start_warm_ms"] <= 2000)
-gate("L-P2 filter p95 idle (ms)", b["LP2_filter_idle_ms"]["p95"], "<= 100", b["LP2_filter_idle_ms"]["p95"] <= 100 and b["LP2_filter_idle_ms"]["n"] >= 100)
-gate("L-P2 filter p95 while indexing (ms)", b["LP2_filter_while_indexing_ms"]["p95"], "<= 200", b["LP2_filter_while_indexing_ms"]["p95"] <= 200 and b["LP2_filter_while_indexing_ms"]["n"] >= 100)
-gate("L-P4 audition prefetched p95 (ms)", b["LP4_audition_prefetched_ms"]["p95"], "<= 30", b["LP4_audition_prefetched_ms"]["p95"] <= 30)
-report("L-P4 audition first after start, incl. worker start (ms)", b["LP4_first_audition_after_start_ms"])
-gate("L-P4 audition not-yet-decoded p95, OS cache warm (ms)", b["LP4_audition_cold_ms"]["p95"], "<= 80 over >= 20 files", b["LP4_audition_cold_ms"]["p95"] <= 80 and b["LP4_audition_cold_ms"]["n"] >= 20)
-report("L-P5 small files (files/s)", b["LP5_files_per_s"])
-report("L-P5 large files (files/s, MB/s, MB)", (b.get("LP5_large_files_per_s"), b.get("LP5_large_mb_per_s"), b.get("LP5_large_mb")))
-gate("L-P7 index bytes per file", b["LP7_index_bytes_per_file"], "<= 1536", b["LP7_index_bytes_per_file"] <= 1536)
-idx = b["LP7_index_bytes_per_file"] * b["indexed_files"]
-gate("L-P7 WAL+SHM after indexing (bytes)", b["LP7_wal_shm_bytes"], f"<= 25% of index ({int(idx * 0.25)})", b["LP7_wal_shm_bytes"] <= idx * 0.25)
-gate("L-P7 WAL+SHM peak while indexing (bytes)", b["LP7_wal_shm_peak_while_indexing_bytes"], f"<= 25% of index ({int(idx * 0.25)})", b["LP7_wal_shm_peak_while_indexing_bytes"] <= idx * 0.25)
-gate("L-P8 UI process (MB)", b["LP8_ui_peak_rss_mb"], "<= 800", b["LP8_ui_peak_rss_mb"] <= 800)
-gate("audition cache budget (bytes)", b["audition_cache_budget"], "== 256 MB", b["audition_cache_budget"] == 256 << 20 and b["audition_cache_bytes"] <= b["audition_cache_budget"])
-gate("worker peak (MB, every worker of the run incl. large files)", b["worker_peak_mb"], "<= 512", 0 < b["worker_peak_mb"] <= 512)
-if "worker_peak_rss_mb" in b: report("reaped children ru_maxrss (MB, POSIX; NOT worker memory: Linux keeps the fork-time high-water mark across exec, so it includes the parent pages shared at fork)", b["worker_peak_rss_mb"])
-gate("worker cap", b["worker_cap"], "== 2", b["worker_cap"] == 2)
-gate("L-P12 cancel takes effect (a running scan stops)", b["LP12_cancel_was_running"], "true", b["LP12_cancel_was_running"] is True)
-report("L-P12 cancel signalled (ms; an atomic flag)", b["LP12_cancel_signalled_ms"])
-report("L-P12 cancel quiescent (ms; N01: reported separately)", b["LP12_cancel_quiescent_ms"])
-gate("L-P12 shutdown (ms)", b["LP12_shutdown_ms"], "< 2000", b["LP12_shutdown_ms"] < 2000)
-gate("L-P13 idle CPU (%)", b["LP13_idle_cpu_percent"], "< 1", b["LP13_idle_cpu_percent"] < 1)
-# L0c/L0d (D5)
-if "LP3_similar_ms" in b:
-    gate("L-P3 similarity p95 (ms, real descriptors, global + family)", b["LP3_similar_ms"]["p95"], "<= 150 over >= 100", b["LP3_similar_ms"]["p95"] <= 150 and b["LP3_similar_ms"]["n"] >= 100)
-    gate("L-P7 vector bytes per audio (stored pages per descriptor)", b["LP7_vector_bytes_per_audio"], "<= 256", b["LP7_vector_bytes_per_audio"] <= 256)
-    # B3-16: the figures above must come from real work - every file analysed, every query answered with k hits
-    gate("similarity analysis complete", (b["describe_analysed"], b["descriptors_stored"], b["describe_failed"], b["describe_remaining"], b["describe_errors"]),
-         "analysed == stored > 0, 0 failed, 0 remaining, no error (B4-08)",
-         int(b["describe_analysed"]) > 0 and int(b["describe_analysed"]) == int(b["descriptors_stored"]) and int(b["describe_failed"]) == 0
-         and int(b["describe_remaining"]) == 0 and b["describe_errors"] == "none")
-    gate("similarity queries answered", (b["similar_errors"], b["similar_short_results"]), "0 errors, 0 short", int(b["similar_errors"]) == 0 and int(b["similar_short_results"]) == 0)
-    gate("L-P3 cold similarity query incl. index rebuild (ms)", b["LP3_similar_cold_ms"], "<= 2000", b["LP3_similar_cold_ms"] <= 2000)
-    gate("50k items tagged for the rule queries", b["organise_tagged"], ">= 50000", int(b["organise_tagged"]) >= 50000)
-    gate("L-P2 rule query p95 with 50k tagged, same view again (ms)", b["LP2_rule_query_50k_tagged_ms"]["p95"], "<= 100", b["LP2_rule_query_50k_tagged_ms"]["p95"] <= 100 and b["LP2_rule_query_50k_tagged_ms"]["n"] >= 100)
-    report("L-P2 rule query, first after a user-data change (cold; max of 4 rules, ms) - NOT gated, disclosed", b["LP2_rule_query_cold_ms"]["max"] if "max" in b["LP2_rule_query_cold_ms"] else b["LP2_rule_query_cold_ms"])
-    # SLD-G2a (N25): the shell shows the first page at once and counts in the background - the response is the first page
-    gate("L-P2 first page, cold (first after a user-data change), count in the background: p95 (ms)", b["LP2_async_first_page_cold_ms"]["p95"], "<= 100",
-         b["LP2_async_first_page_cold_ms"]["p95"] <= 100 and b["LP2_async_first_page_cold_ms"]["n"] >= 8)
-    gate("background counts exact and correct (cold views)", (b["LP2_async_count_exact"], b["LP2_async_count_wrong"]), "8 exact, 0 wrong",
-         int(b["LP2_async_count_exact"]) == 8 and int(b["LP2_async_count_wrong"]) == 0)
-    gate("rapid view changes: newest count delivered, never an older one after it", (b["LP2_async_rapid_newest_delivered"], b["LP2_async_rapid_in_order"]), "true, true",
-         b["LP2_async_rapid_newest_delivered"] is True and b["LP2_async_rapid_in_order"] is True)
-    gate("L-P2 page p95 during rapid view changes (ms)", b["LP2_async_rapid_page_ms"]["p95"], "<= 100", b["LP2_async_rapid_page_ms"]["p95"] <= 100)
-    gate("L-P2 page p95 while editing + indexing with counts running (ms)", b["LP2_async_busy_page_ms"]["p95"], "<= 200",
-         b["LP2_async_busy_page_ms"]["p95"] <= 200 and b["LP2_async_busy_page_ms"]["n"] >= 10)
-    gate("count exact and correct once the data is still", b["LP2_async_after_busy_exact_correct"], "true", b["LP2_async_after_busy_exact_correct"] is True)
-    gate("L-P8 UI process peak incl. the background count (MB)", b["LP8_ui_peak_rss_after_async_mb"], "<= 800", b["LP8_ui_peak_rss_after_async_mb"] <= 800)
-    report("pages measured while the source was being indexed", b["LP2_async_busy_pages_while_indexing"])
-    report("background count completion, cold views (ms) - reported (the page does not wait for it)", b["LP2_async_count_completion_cold_ms"])
-    report("counts delivered while editing + indexing: exact / labelled stale", (b["LP2_async_busy_exact"], b["LP2_async_busy_stale"]))
-    report("similarity analysis rate (files/s)", b.get("describe_per_s"))
-    report("facts upgrade rate (rows/s)", b.get("facts_upgrade_per_s"))
-report("scale", b.get("scale_note"))
-report("L-P8 note", "headless session (no UI table); the shell's own figure is P-1a")
-print("\n".join(rows)); print(f"{bad} budget(s) failed"); sys.exit(1 if bad else 0)
+# (N01 marks it unproven).
+#
+# WO-L2 (BenchGates): ALL 31 gates are evaluated on every input. A field a gate reads that is missing, null, of the wrong
+# JSON type (Appendix G v1.4), or a non-finite token (NaN, Infinity, -Infinity) is a FAIL of that gate, naming the field
+# and the reason - never a skip and never a traceback. Output contract:
+#   one line per gate, all 31: "PASS  <gate>: <value> (limit <limit>)" or "FAIL  <gate>: <field reasons> (limit <limit>)"
+#   then "N of 31 evaluated, F failed"; exit 0 only if N = 31 and F = 0, else 1.
+# A file that cannot be used at all (unreadable, empty, invalid JSON, top level not an object) gives one line
+# "INPUT REJECTED: <reason>", 31 FAIL lines with reason "input rejected", "31 of 31 evaluated, 31 failed", exit 1.
+# INFO lines are reports, not gates: they never change a gate line, the summary or the exit code.
+import json, math, sys
+
+GATES = 31
+
+
+class Bad:
+    """A non-finite token (NaN, Infinity, -Infinity) read from the JSON: kept in its field and reported there."""
+    def __init__(self, token): self.token = token
+    def __repr__(self): return self.token
+
+
+MISSING = object()
+
+
+def kind(v):
+    if v is MISSING: return "missing"
+    if v is None: return "null"
+    if isinstance(v, Bad): return "non-finite " + v.token
+    if isinstance(v, bool): return "boolean"
+    if isinstance(v, int): return "integer"
+    if isinstance(v, float): return "number" if math.isfinite(v) else "non-finite " + repr(v)
+    if isinstance(v, str): return "string"
+    if isinstance(v, list): return "array"
+    if isinstance(v, dict): return "object"
+    return type(v).__name__
+
+
+# type checks (Appendix G v1.4): each returns None when the value is valid, else the reason
+def type_reason(v, t):
+    if v is MISSING: return "missing"
+    if v is None: return "null"
+    if isinstance(v, Bad): return "non-finite value " + v.token
+    if t == "N":
+        if isinstance(v, bool) or not isinstance(v, (int, float)): return "wrong type: " + kind(v) + " (expected a number)"
+        if not math.isfinite(v): return "non-finite value " + repr(v)
+        return None
+    if t == "I":
+        if isinstance(v, bool) or not isinstance(v, int): return "wrong type: " + kind(v) + " (expected an integer)"
+        return None
+    if t == "B":
+        return None if isinstance(v, bool) else "wrong type: " + kind(v) + " (expected true or false)"
+    if t == "S":
+        return None if isinstance(v, str) else "wrong type: " + kind(v) + " (expected a string)"
+    raise ValueError(t)
+
+
+class Ctx:
+    """Field access for one gate: every problem is collected as (field, reason); values come back as None if invalid."""
+    def __init__(self, b): self.b, self.problems = b, []
+
+    def get(self, key, t):
+        v = self.b.get(key, MISSING)
+        r = type_reason(v, t)
+        if r: self.problems.append((key, r)); return None
+        return v
+
+    def dist(self, key, need_n=True):
+        """A p95/n object (type D): both p95 (number) and n (integer) must be present and valid."""
+        v = self.b.get(key, MISSING)
+        if not isinstance(v, dict) or isinstance(v, bool):
+            r = type_reason(v, "N") if v is MISSING or v is None or isinstance(v, Bad) else "wrong type: " + kind(v) + " (expected an object with p95 and n)"
+            self.problems.append((key, r)); return None, None
+        p95, n = v.get("p95", MISSING), v.get("n", MISSING)
+        rp, rn = type_reason(p95, "N"), type_reason(n, "I")
+        if rp: self.problems.append((key + ".p95", rp))
+        if rn: self.problems.append((key + ".n", rn))
+        return (None if rp else p95), (None if rn else n)
+
+    def limit(self, field, ok, why):
+        """A threshold: recorded as that field's FAIL when the (valid) value breaks it."""
+        if not ok: self.problems.append((field, why))
+
+    @property
+    def valid(self): return not self.problems
+
+
+def gates_of(b):
+    """Yields (label, limit, fn); fn(ctx) returns the value shown on the PASS line (problems are collected in ctx)."""
+    def g1(c):
+        ident, files, done = c.get("scan_identified", "I"), c.get("corpus_files", "I"), c.get("scan_completed", "B")
+        if c.valid:
+            c.limit("scan_completed", done is True, "not true")
+            c.limit("scan_identified", ident == files, f"{ident} != corpus_files {files}")
+        return ident
+    def g2(c):
+        vals = [c.get(k, "S") for k in ("add_Src", "add_Src2", "add_Src3")]
+        if c.valid:
+            for k, v in zip(("add_Src", "add_Src2", "add_Src3"), vals): c.limit(k, v == "ok", f"{v!r} is not 'ok'")
+        return vals
+    def num(key, op, lim):
+        def f(c):
+            v = c.get(key, "N")
+            if c.valid: c.limit(key, op(v, lim), f"{v} breaks the limit")
+            return v
+        return f
+    def dist(key, p95_lim, n_min=None):
+        def f(c):
+            p95, n = c.dist(key)
+            if c.valid:
+                c.limit(key + ".p95", p95 <= p95_lim, f"{p95} > {p95_lim}")
+                if n_min is not None: c.limit(key + ".n", n >= n_min, f"{n} < {n_min}")
+            return p95
+        return f
+    le, lt = (lambda v, l: v <= l), (lambda v, l: v < l)
+
+    def idx_limit():
+        per, files = b.get("LP7_index_bytes_per_file", MISSING), b.get("indexed_files", MISSING)
+        if type_reason(per, "N") or type_reason(files, "N"): return "<= 25% of index"
+        return f"<= 25% of index ({int(per * files * 0.25)})"
+    def wal(key):
+        def f(c):
+            v, per, files = c.get(key, "N"), c.get("LP7_index_bytes_per_file", "N"), c.get("indexed_files", "N")
+            if c.valid: c.limit(key, v <= per * files * 0.25, f"{v} > 25% of index ({int(per * files * 0.25)})")
+            return v
+        return f
+    def g12(c):
+        budget, used = c.get("audition_cache_budget", "I"), c.get("audition_cache_bytes", "I")
+        if c.valid:
+            c.limit("audition_cache_budget", budget == 256 << 20, f"{budget} != {256 << 20}")
+            c.limit("audition_cache_bytes", used <= budget, f"{used} > audition_cache_budget {budget}")
+        return budget
+    def g13(c):
+        v = c.get("worker_peak_mb", "N")
+        if c.valid: c.limit("worker_peak_mb", 0 < v <= 512, f"{v} is not in (0, 512]")
+        return v
+    def g14(c):
+        v = c.get("worker_cap", "I")
+        if c.valid: c.limit("worker_cap", v == 2, f"{v} != 2")
+        return v
+    def true(key):
+        def f(c):
+            v = c.get(key, "B")
+            if c.valid: c.limit(key, v is True, "not true")
+            return v
+        return f
+    def g20(c):
+        keys = ("describe_analysed", "descriptors_stored", "describe_failed", "describe_remaining")
+        a, s, fl, r = (c.get(k, "I") for k in keys)
+        e = c.get("describe_errors", "S")
+        if c.valid:
+            c.limit("describe_analysed", a > 0, f"{a} is not > 0")
+            c.limit("descriptors_stored", a == s, f"{s} != describe_analysed {a}")
+            c.limit("describe_failed", fl == 0, f"{fl} != 0")
+            c.limit("describe_remaining", r == 0, f"{r} != 0")
+            c.limit("describe_errors", e == "none", f"{e!r} is not 'none'")
+        return (a, s, fl, r, e)
+    def zeros(*keys, expect=None):
+        def f(c):
+            vals = [c.get(k, "I") for k in keys]
+            if c.valid:
+                for k, v, want in zip(keys, vals, expect or [0] * len(keys)): c.limit(k, v == want, f"{v} != {want}")
+            return tuple(vals)
+        return f
+    def g23(c):
+        v = c.get("organise_tagged", "I")
+        if c.valid: c.limit("organise_tagged", v >= 50000, f"{v} < 50000")
+        return v
+    def g27(c):
+        a, o = c.get("LP2_async_rapid_newest_delivered", "B"), c.get("LP2_async_rapid_in_order", "B")
+        if c.valid:
+            c.limit("LP2_async_rapid_newest_delivered", a is True, "not true")
+            c.limit("LP2_async_rapid_in_order", o is True, "not true")
+        return (a, o)
+
+    return [
+        ("corpus indexed", lambda: f"== {b['corpus_files']}" if type_reason(b.get("corpus_files", MISSING), "I") is None else "== corpus_files", g1),
+        ("sources registered", "all ok", g2),
+        ("L-P1 start, warm (ms)", "<= 2000", num("LP1_start_warm_ms", le, 2000)),
+        ("L-P2 filter p95 idle (ms)", "<= 100", dist("LP2_filter_idle_ms", 100, 100)),
+        ("L-P2 filter p95 while indexing (ms)", "<= 200", dist("LP2_filter_while_indexing_ms", 200, 100)),
+        ("L-P4 audition prefetched p95 (ms)", "<= 30", dist("LP4_audition_prefetched_ms", 30)),
+        ("L-P4 audition not-yet-decoded p95, OS cache warm (ms)", "<= 80 over >= 20 files", dist("LP4_audition_cold_ms", 80, 20)),
+        ("L-P7 index bytes per file", "<= 1536", num("LP7_index_bytes_per_file", le, 1536)),
+        ("L-P7 WAL+SHM after indexing (bytes)", idx_limit, wal("LP7_wal_shm_bytes")),
+        ("L-P7 WAL+SHM peak while indexing (bytes)", idx_limit, wal("LP7_wal_shm_peak_while_indexing_bytes")),
+        ("L-P8 UI process (MB)", "<= 800", num("LP8_ui_peak_rss_mb", le, 800)),
+        ("audition cache budget (bytes)", "== 256 MB", g12),
+        ("worker peak (MB, every worker of the run incl. large files)", "<= 512", g13),
+        ("worker cap", "== 2", g14),
+        ("L-P12 cancel takes effect (a running scan stops)", "true", true("LP12_cancel_was_running")),
+        ("L-P12 shutdown (ms)", "< 2000", num("LP12_shutdown_ms", lt, 2000)),
+        ("L-P13 idle CPU (%)", "< 1", num("LP13_idle_cpu_percent", lt, 1)),
+        # L0c/L0d (D5): evaluated on every input (WO-L2: a missing similarity section fails these gates, it is never skipped)
+        ("L-P3 similarity p95 (ms, real descriptors, global + family)", "<= 150 over >= 100", dist("LP3_similar_ms", 150, 100)),
+        ("L-P7 vector bytes per audio (stored pages per descriptor)", "<= 256", num("LP7_vector_bytes_per_audio", le, 256)),
+        # B3-16: the figures above must come from real work - every file analysed, every query answered with k hits
+        ("similarity analysis complete", "analysed == stored > 0, 0 failed, 0 remaining, no error (B4-08)", g20),
+        ("similarity queries answered", "0 errors, 0 short", zeros("similar_errors", "similar_short_results")),
+        ("L-P3 cold similarity query incl. index rebuild (ms)", "<= 2000", num("LP3_similar_cold_ms", le, 2000)),
+        ("50k items tagged for the rule queries", ">= 50000", g23),
+        ("L-P2 rule query p95 with 50k tagged, same view again (ms)", "<= 100", dist("LP2_rule_query_50k_tagged_ms", 100, 100)),
+        # SLD-G2a (N25): the shell shows the first page at once and counts in the background - the response is the first page
+        ("L-P2 first page, cold (first after a user-data change), count in the background: p95 (ms)", "<= 100", dist("LP2_async_first_page_cold_ms", 100, 8)),
+        ("background counts exact and correct (cold views)", "8 exact, 0 wrong", zeros("LP2_async_count_exact", "LP2_async_count_wrong", expect=[8, 0])),
+        ("rapid view changes: newest count delivered, never an older one after it", "true, true", g27),
+        ("L-P2 page p95 during rapid view changes (ms)", "<= 100", dist("LP2_async_rapid_page_ms", 100)),
+        ("L-P2 page p95 while editing + indexing with counts running (ms)", "<= 200", dist("LP2_async_busy_page_ms", 200, 10)),
+        ("count exact and correct once the data is still", "true", true("LP2_async_after_busy_exact_correct")),
+        ("L-P8 UI process peak incl. the background count (MB)", "<= 800", num("LP8_ui_peak_rss_after_async_mb", le, 800)),
+    ]
+
+
+# INFO lines (not gates), placed after the gate they followed before WO-L2; each is computed defensively (never raises)
+def infos(b):
+    def get(k): return b.get(k)
+    def rule_cold():
+        v = b.get("LP2_rule_query_cold_ms")
+        return v["max"] if isinstance(v, dict) and "max" in v else v
+    after = {
+        6: [("L-P4 audition first after start, incl. worker start (ms)", lambda: get("LP4_first_audition_after_start_ms"))],
+        7: [("L-P5 small files (files/s)", lambda: get("LP5_files_per_s")),
+            ("L-P5 large files (files/s, MB/s, MB)", lambda: (get("LP5_large_files_per_s"), get("LP5_large_mb_per_s"), get("LP5_large_mb")))],
+        13: [("reaped children ru_maxrss (MB, POSIX; NOT worker memory: Linux keeps the fork-time high-water mark across exec, so it includes the parent pages shared at fork)",
+              lambda: get("worker_peak_rss_mb"), "worker_peak_rss_mb")],
+        15: [("L-P12 cancel signalled (ms; an atomic flag)", lambda: get("LP12_cancel_signalled_ms")),
+             ("L-P12 cancel quiescent (ms; N01: reported separately)", lambda: get("LP12_cancel_quiescent_ms"))],
+        24: [("L-P2 rule query, first after a user-data change (cold; max of 4 rules, ms) - NOT gated, disclosed", rule_cold)],
+        31: [("pages measured while the source was being indexed", lambda: get("LP2_async_busy_pages_while_indexing")),
+             ("background count completion, cold views (ms) - reported (the page does not wait for it)", lambda: get("LP2_async_count_completion_cold_ms")),
+             ("counts delivered while editing + indexing: exact / labelled stale", lambda: (get("LP2_async_busy_exact"), get("LP2_async_busy_stale"))),
+             ("similarity analysis rate (files/s)", lambda: get("describe_per_s")),
+             ("facts upgrade rate (rows/s)", lambda: get("facts_upgrade_per_s")),
+             ("scale", lambda: get("scale_note")),
+             ("L-P8 note", lambda: "headless session (no UI table); the shell's own figure is P-1a")],
+    }
+    out = {}
+    for i, items in after.items():
+        lines = []
+        for item in items:
+            try:
+                if len(item) == 3 and item[2] not in b: continue          # optional: reported only when present
+                lines.append(f"INFO  {item[0]}: {item[1]()}")
+            except Exception:                                            # an INFO input can never break the check
+                lines.append(f"INFO  {item[0]}: (unavailable)")
+        out[i] = lines
+    return out
+
+
+def load(argv):
+    """Returns (dict, None) or (None, reason)."""
+    if len(argv) < 2: return None, "no bench JSON file given"
+    try:
+        with open(argv[1], "rb") as f: raw = f.read()
+    except OSError as e:
+        return None, f"cannot read the file ({e.strerror or e})"
+    if not raw.strip(): return None, "empty file"
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return None, "not UTF-8 text"
+    try:
+        b = json.loads(text, parse_constant=Bad)
+    except (ValueError, RecursionError) as e:
+        return None, f"invalid JSON ({str(e)[:120]})"
+    if not isinstance(b, dict): return None, f"the top level is {kind(b)}, not an object"
+    return b, None
+
+
+def main(argv):
+    try: sys.stdout.reconfigure(errors="backslashreplace")   # odd text in a field never stops the output (Windows consoles)
+    except Exception: pass
+    b, why = load(argv)
+    rows, evaluated, failed = [], 0, 0
+    if b is None:
+        rows.append(f"INPUT REJECTED: {why}")
+        for label, limit, _ in gates_of({}):
+            rows.append(f"FAIL  {label}: input rejected (limit {limit() if callable(limit) else limit})")
+            evaluated += 1; failed += 1
+    else:
+        info = infos(b)
+        for i, (label, limit, fn) in enumerate(gates_of(b), start=1):
+            c = Ctx(b)
+            try:
+                value = fn(c)
+            except Exception as e:                                       # defensive: a gate never aborts the check
+                c.problems.append(("(gate)", f"internal error {type(e).__name__}"))
+                value = None
+            try: lim = limit() if callable(limit) else limit
+            except Exception: lim = "?"
+            if c.problems:
+                rows.append(f"FAIL  {label}: " + "; ".join(f"field {k}: {r}" for k, r in c.problems) + f" (limit {lim})")
+                failed += 1
+            else:
+                rows.append(f"PASS  {label}: {value} (limit {lim})")
+            evaluated += 1
+            rows.extend(info.get(i, []))
+    rows.append(f"{evaluated} of {GATES} evaluated, {failed} failed")
+    print("\n".join(rows))
+    sys.stdout.flush()
+    return 0 if evaluated == GATES and failed == 0 else 1
+
+
+if __name__ == "__main__":
+    try:
+        code = main(sys.argv)
+    except BaseException as e:                                           # last resort: still the contract's exit code
+        try: print(f"check_budgets: unexpected error {type(e).__name__}", file=sys.stderr)
+        except Exception: pass
+        code = 1
+    sys.exit(code)
