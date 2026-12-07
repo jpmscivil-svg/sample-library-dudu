@@ -36,34 +36,38 @@ jobs:
             echo "::error::Sampler files differ from the trial pin"; git diff --stat "$TRIAL_PIN" HEAD -- $paths; exit 1
           fi
           echo "sampler tree identical to $TRIAL_PIN" | tee isolation.txt
-      - name: Only library workflows on library refs
+      - name: Library-only repository layout (workflows, changes vs the trial pin, whole tree)
+        shell: python3 {0}
         run: |
-          set -e
-          ls .github/workflows
-          extra=$(ls .github/workflows | grep -v -E '^(library|eval)' || true)
-          if [ -n "$extra" ]; then echo "::error::non-library workflow present: $extra"; exit 1; fi
-          echo "workflows: $(ls .github/workflows | tr '\n' ' ')" | tee -a isolation.txt
-      - name: Changed paths are library-only
-        run: |
-          set -e
-          # NUL-separated, unquoted paths (hr14): a name with special characters is checked as itself, never as git's quoted form
-          git -c core.quotePath=false diff -z --name-only --diff-filter=d "$TRIAL_PIN" HEAD > changed.z
-          tr '\0' '\n' < changed.z | tee changed.txt
-          # count NUL records (hr15): a name that is only a newline is still counted, never lost in text handling
-          nbad=$(grep -z -c -v -E '^(library/|\.github/workflows/(library|eval)|README\.md$)' changed.z || true)
-          if [ "${nbad:-0}" -ne 0 ]; then echo "::error::$nbad change(s) outside library/:"; grep -z -v -E '^(library/|\.github/workflows/(library|eval)|README\.md$)' changed.z | od -c | head -40; exit 1; fi
-      - name: Whole tree is library-only (not only the diff against the sampler pin)
-        run: |
-          set -e
-          # hr15: a file identical to the sampler pin (e.g. a restored root CMakeLists.txt) is not in the diff, so every path of
-          # HEAD is checked against the allowed layout of this repository, also NUL-separated and counted
-          git -c core.quotePath=false ls-tree -r -z --name-only HEAD > tree.z
-          allowed='^(library/|core/|\.github/workflows/(library|eval)[^/]*$|README\.md$)'
-          nbad=$(grep -z -c -v -E "$allowed" tree.z || true)
-          if [ "${nbad:-0}" -ne 0 ]; then echo "::error::$nbad path(s) outside the allowed layout:"; grep -z -v -E "$allowed" tree.z | od -c | head -40; exit 1; fi
-          echo "tree: $(tr -cd '\0' < tree.z | wc -c) paths, all in the allowed layout" | tee -a isolation.txt
+          # One byte-exact check (engine Codex gates hr14-hr16): paths are NUL-separated bytes from git, matched with a bytes
+          # regex (no locale, no quoting, no newline splitting); every git call must succeed; the artifact is JSON with the
+          # exact paths. Allowed layout: library/**, core/**, .github/workflows/(library|eval)* at top level, README.md.
+          import json, os, re, subprocess, sys
+          def git(*a):
+              return subprocess.run(["git", "-c", "core.quotePath=false", *a], check=True, stdout=subprocess.PIPE).stdout
+          def paths(b):
+              if b and not b.endswith(b"\0"): sys.exit("::error::git output not NUL-terminated")
+              return b.split(b"\0")[:-1]
+          wf_ok = re.compile(rb"\A\.github/workflows/(library|eval)[^/]*\Z", re.S)
+          ok = re.compile(rb"\A(library|core)/.*\Z|\A\.github/workflows/(library|eval)[^/]*\Z|\AREADME\.md\Z", re.S)
+          tree = paths(git("ls-tree", "-r", "-z", "--name-only", "HEAD"))
+          changed = paths(git("diff", "-z", "--name-only", "--diff-filter=d", os.environ["TRIAL_PIN"], "HEAD"))
+          wfs = [p for p in tree if p.startswith(b".github/")]
+          bad = {"workflows": [p for p in wfs if not wf_ok.match(p)],
+                 "changed": [p for p in changed if not ok.match(p)],
+                 "tree": [p for p in tree if not ok.match(p)]}
+          dec = lambda v: [p.decode("utf-8", "backslashreplace") for p in v]
+          rec = {"trial_pin": os.environ["TRIAL_PIN"], "tree_paths": len(tree), "changed": dec(changed), "bad": {k: dec(v) for k, v in bad.items()}}
+          with open("isolation.json", "w") as f: json.dump(rec, f, indent=1, ensure_ascii=True)
+          with open("isolation.txt", "a") as f:
+              f.write("tree: %d paths; changed vs trial pin: %d; workflows: %d\n" % (len(tree), len(changed), len(wfs)))
+          for k, v in bad.items():
+              for p in v: print("::error::%s path outside the allowed layout: %r" % (k, p))
+          if any(bad.values()): sys.exit(1)
+          print("layout OK:", len(tree), "paths,", len(changed), "changed vs", os.environ["TRIAL_PIN"])
       - uses: actions/upload-artifact@v4
-        with: { name: isolation, path: "isolation.txt\nchanged.txt" }
+        if: always()
+        with: { name: isolation, path: "isolation.txt\nisolation.json" }
 
   sqlite-provenance:
     runs-on: ubuntu-24.04
@@ -405,20 +409,10 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          # product sources are those of the approved candidate 10fea90 (only library/p1a and this step differ).
-          # library/eval (the WO-L1 evaluation harness, Python, not built into any binary: library/CMakeLists.txt lists
-          # its sources explicitly) is not a product source either, so it is excluded like library/p1a.
-          # the baseline file is pinned by hash here (hr14), so a change to it in the same checkout cannot move the baseline
-          if ((Get-FileHash library\p1a\BASE-TREE-10fea90.txt -Algorithm SHA256).Hash -ne '3FAA01644CAB9025510F7FE8BC6E257BF533ED8654AF29881087E2F991D6287F') { throw "BASE-TREE-10fea90.txt differs from its pinned hash" }
-          $base = Get-Content library\p1a\BASE-TREE-10fea90.txt | Where-Object { $_ -notmatch "`tlibrary/(p1a|eval)$" }
-          $now = git ls-tree HEAD library/ | Where-Object { $_ -notmatch "`tlibrary/(p1a|eval)$" }
-          # S0 (7 Dec, WO-L2 author ruling and engine Codex gate hr03): a package built here is ALWAYS a CI test build, never an
-          # owner package, whether or not the product sources equal 10fea90. No owner package is built in this repository: the
-          # accepted owner package (P-1a wrapper revision 2) was assembled in SamplerDudu and is frozen. Product orders (WO-L2,
-          # WO-L-D15, ...) change product sources by design; that is reported here, not treated as an error.
-          $diff = @(Compare-Object $base $now -CaseSensitive)   # hr15: a case-only rename is a difference
-          $same = $diff.Count -eq 0
-          if (-not $same) { $diff | Out-Host; Write-Host "::warning::product sources DIFFER from 10fea90: CI test build, NOT an owner package" }
+          # S0 (7 Dec; engine Codex gates hr03-hr16): a package built here is ALWAYS a CI test build, never an owner package. No
+          # owner package is built in this repository (the accepted wrapper-2 package was assembled in SamplerDudu and is frozen).
+          # The former comparison with the 10fea90 tree is removed: it no longer decides anything, and a label it cannot bind
+          # to 10fea90 is worse than none. The package names only its source commit.
           $P = (Get-ChildItem build -Recurse -Filter SampleLibraryDudu.exe | Select-Object -First 1).FullName
           $B = (Get-ChildItem build -Recurse -Filter sld_bench.exe | Select-Object -First 1).FullName
           $h = (Get-FileHash $P -Algorithm SHA256).Hash
@@ -437,7 +431,7 @@ jobs:
             "exe_sha256: $h",
             "sld_bench_sha256: $((Get-FileHash $B -Algorithm SHA256).Hash)",
             "source_commit: $env:GITHUB_SHA",
-            $(if ($same) { "product_sources: identical to the approved candidate 10fea90e4410d4e2e434744db9d3c317c62260b3 (git ls-tree of library/ equal except library/p1a and library/eval; checked in this step); still a CI test build, NOT an owner package" } else { "product_sources: DIFFER from the approved candidate 10fea90e4410d4e2e434744db9d3c317c62260b3 (git ls-tree of library/ compared except library/p1a and library/eval; differences printed in the CI log of this step); CI test build, NOT an owner package" }),
+            "product_sources: those of source_commit (not compared with any approved candidate); CI test build, NOT an owner package",
             "ci_run: https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID (attempt $env:GITHUB_RUN_ATTEMPT), job windows",
             "built_with: runner $env:ImageOS $env:ImageVersion; $cxx; JUCE $env:JUCE_COMMIT; static MSVC runtime (no VC++ redistributable needed)",
             "tested: this exact file ran every Windows test of the run above (sld_tests, sld_juce_tests, selftest, selftest-quit, write monitors, N19 B session, 100k bench); SHA-256 at build = at packaging",
