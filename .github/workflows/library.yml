@@ -31,9 +31,10 @@ jobs:
       - name: Pinned sampler core unchanged vs trial pin (defence in depth, R-ISO-3)
         run: |
           set -e
-          paths="core"
-          if ! git diff --quiet "$TRIAL_PIN" HEAD -- $paths; then
-            echo "::error::Sampler files differ from the trial pin"; git diff --stat "$TRIAL_PIN" HEAD -- $paths; exit 1
+          # hr17: compare the core/ TREE OBJECTS, so any change (including an empty subtree) is a difference
+          pin=$(git rev-parse "$TRIAL_PIN:core"); now=$(git rev-parse "HEAD:core")
+          if [ "$pin" != "$now" ]; then
+            echo "::error::Sampler files differ from the trial pin (core tree $now, pin $pin)"; git diff --stat "$TRIAL_PIN" HEAD -- core; exit 1
           fi
           echo "sampler tree identical to $TRIAL_PIN" | tee isolation.txt
       - name: Library-only repository layout (workflows, changes vs the trial pin, whole tree)
@@ -50,14 +51,18 @@ jobs:
               return b.split(b"\0")[:-1]
           wf_ok = re.compile(rb"\A\.github/workflows/(library|eval)[^/]*\Z", re.S)
           ok = re.compile(rb"\A(library|core)/.*\Z|\A\.github/workflows/(library|eval)[^/]*\Z|\AREADME\.md\Z", re.S)
+          # hr17: every path must also be a valid Windows path (the windows job checks it out): no reserved device names
+          # (CON, PRN, AUX, NUL, COM1-9, LPT1-9, with any extension), no trailing dot or space, no <>:"|?*\\ or control bytes
+          win_bad = re.compile(rb"(\A|/)(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.[^/]*)?(/|\Z)|[. ](/|\Z)|[<>:\"|?*\\\x00-\x1f]", re.I)
           tree = paths(git("ls-tree", "-r", "-z", "--name-only", "HEAD"))
           changed = paths(git("diff", "-z", "--name-only", "--diff-filter=d", os.environ["TRIAL_PIN"], "HEAD"))
           wfs = [p for p in tree if p.startswith(b".github/")]
           bad = {"workflows": [p for p in wfs if not wf_ok.match(p)],
                  "changed": [p for p in changed if not ok.match(p)],
-                 "tree": [p for p in tree if not ok.match(p)]}
-          dec = lambda v: [p.decode("utf-8", "backslashreplace") for p in v]
-          rec = {"trial_pin": os.environ["TRIAL_PIN"], "tree_paths": len(tree), "changed": dec(changed), "bad": {k: dec(v) for k, v in bad.items()}}
+                 "tree": [p for p in tree if not ok.match(p)],
+                 "windows": [p for p in tree if win_bad.search(p)]}
+          dec = lambda v: [p.hex() for p in v]   # hr17: exact bytes, hex-encoded (unambiguous)
+          rec = {"path_encoding": "hex of the raw git path bytes", "trial_pin": os.environ["TRIAL_PIN"], "tree_paths": len(tree), "changed": dec(changed), "bad": {k: dec(v) for k, v in bad.items()}}
           with open("isolation.json", "w") as f: json.dump(rec, f, indent=1, ensure_ascii=True)
           with open("isolation.txt", "a") as f:
               f.write("tree: %d paths; changed vs trial pin: %d; workflows: %d\n" % (len(tree), len(changed), len(wfs)))
@@ -224,6 +229,8 @@ jobs:
           New-Item -ItemType Directory -Force out | Out-Null
           # P-1a provenance: the SHA-256 of the product exe right after the build (compared again when it is packaged)
           (Get-FileHash (Get-ChildItem build -Recurse -Filter SampleLibraryDudu.exe | Select-Object -First 1).FullName -Algorithm SHA256).Hash | Out-File -Encoding ascii out\exe-sha256-at-build.txt
+          # hr17: the benchmark tool too, so packaging can prove it is the file that was built and tested
+          (Get-FileHash (Get-ChildItem build -Recurse -Filter sld_bench.exe | Select-Object -First 1).FullName -Algorithm SHA256).Hash | Out-File -Encoding ascii out\bench-sha256-at-build.txt
           $T = (Get-ChildItem build -Recurse -Filter sld_tests.exe | Select-Object -First 1).FullName
           $J = (Get-ChildItem build -Recurse -Filter sld_juce_tests.exe | Select-Object -First 1).FullName
           $env:SLD_CI_GATE_PROBE = '1'; & $T --filter CIGate | Out-Null; $probe = $LASTEXITCODE; Remove-Item Env:SLD_CI_GATE_PROBE
@@ -418,6 +425,8 @@ jobs:
           $h = (Get-FileHash $P -Algorithm SHA256).Hash
           $hb = (Get-Content out\exe-sha256-at-build.txt).Trim()
           if ($h -ne $hb) { throw "the exe changed after it was built ($hb -> $h)" }
+          $hB = (Get-FileHash $B -Algorithm SHA256).Hash; $hBb = (Get-Content out\bench-sha256-at-build.txt).Trim()
+          if ($hB -ne $hBb) { throw "sld_bench.exe changed after it was built ($hBb -> $hB)" }
           $short = $env:GITHUB_SHA.Substring(0, 7)
           $name = "SampleLibraryDudu-P1a-$short-ci-test-build"
           $d = Join-Path $env:RUNNER_TEMP "p1a\$name"; New-Item -ItemType Directory -Force $d | Out-Null
@@ -457,6 +466,7 @@ jobs:
           foreach ($l in Get-Content (Join-Path $x 'SHA256SUMS.txt')) { $hh, $fn = $l -split '  ', 2; if ((Get-FileHash (Join-Path $x $fn) -Algorithm SHA256).Hash -ne $hh) { throw "SHA256SUMS mismatch after extraction: $fn" } }
           $sm = Join-Path $env:RUNNER_TEMP "p1a-smoke\samples"; New-Item -ItemType Directory -Force $sm | Out-Null
           python library/tools/make_selftest_wav.py $sm | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "make_selftest_wav.py failed ($LASTEXITCODE)" }
           # D4 (KR10), a known defect of the shipped wrapper revision 2: P1a-Check.ps1 keys its fingerprint rows by relative
           # path in a hashtable and iterates $h.Rows.Keys. A top-level folder named "Keys" in the copy shadows the .Keys
           # property (PowerShell resolves the entry first), so the compare iterates that row's value and reports
@@ -482,7 +492,7 @@ jobs:
           $cp = Join-Path $env:RUNNER_TEMP "p1a-smoke\copy"
           powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $x 'P1a-Check.ps1') -CopyFrom (Join-Path $sm 'Keys') -Samples $cp -SkipBench -CiAutoCloseSeconds 10 -CiReopenAnswer y | Tee-Object out\p1a-smoke.txt
           $rcS = $LASTEXITCODE
-          if ($rcS -ne 0 -or -not (Select-String -Path out\p1a-smoke.txt -Pattern 'RESULT: CLEAN' -Quiet)) {
+          if ($rcS -ne 0 -or -not (Select-String -Path out\p1a-smoke.txt -Pattern '^\s*RESULT: CLEAN' -Quiet)) {
             "P-1a smoke: script exit code $rcS (CLEAN must exit 0)" | Tee-Object -Append out\p1a-smoke.txt
             # CI data is synthetic, so the private (unredacted) evidence may be shown to diagnose the STOP
             Get-ChildItem (Join-Path $x 'Trial\Evidence') -Directory -Filter '*-private-not-for-sharing' | ForEach-Object {
@@ -493,12 +503,17 @@ jobs:
           if (-not $ez) { throw "P-1a script made no evidence zip" }
           Copy-Item $ez.FullName out\p1a-smoke-evidence.zip
           # the smoke ended CLEAN: publish the two zips and their hashes
-          New-Item -ItemType Directory -Force out\p1a | Out-Null
-          Copy-Item $zip, $bzip out\p1a; $zip = "out\p1a\$name.zip"; $bzip = "out\p1a\$name-bench-addon.zip"
-          foreach ($z in $zip, $bzip) { "package $(Split-Path $z -Leaf) $((Get-Item $z).Length) bytes sha256 $((Get-FileHash $z -Algorithm SHA256).Hash)" | Tee-Object -Append out\p1a\PACKAGE.txt }
-          "exe sha256 $h" | Tee-Object -Append out\p1a\PACKAGE.txt
+          # hr17: assembled in out\p1a.partial and renamed only when complete, so a failed copy never leaves a partial out\p1a
+          $pp = 'out\p1a.partial'; New-Item -ItemType Directory -Force $pp | Out-Null
+          Copy-Item $zip, $bzip $pp
+          foreach ($z in (Join-Path $pp "$name.zip"), (Join-Path $pp "$name-bench-addon.zip")) {
+            if ((Get-FileHash $z -Algorithm SHA256).Hash -ne (Get-FileHash (Join-Path $po (Split-Path $z -Leaf)) -Algorithm SHA256).Hash) { throw "copy of $z differs" }
+            "package $(Split-Path $z -Leaf) $((Get-Item $z).Length) bytes sha256 $((Get-FileHash $z -Algorithm SHA256).Hash)" | Tee-Object -Append (Join-Path $pp 'PACKAGE.txt') }
+          "exe sha256 $h" | Tee-Object -Append (Join-Path $pp 'PACKAGE.txt')
+          Rename-Item $pp p1a; $zip = "out\p1a\$name.zip"; $bzip = "out\p1a\$name-bench-addon.zip"
           foreach ($z in $zip, $bzip) {
             python -c "import base64,hashlib,sys; d=open(sys.argv[1],'rb').read(); print('----- BEGIN P1A PACKAGE %s sha256=%s bytes=%d -----' % (sys.argv[1], hashlib.sha256(d).hexdigest(), len(d))); b=base64.b64encode(d).decode(); [print(b[i:i+120]) for i in range(0, len(b), 120)]; print('----- END P1A PACKAGE -----')" $z
+            if ($LASTEXITCODE -ne 0) { throw "log export of $z failed ($LASTEXITCODE)" }
           }
       - uses: actions/upload-artifact@v4
         if: always()
