@@ -160,9 +160,10 @@ bool AppModel::openImpl (const std::string& dataDir, const std::string& exePath,
     };
     const auto pin = writer_->lockDirectory ("data", "");   // the registered data folder: the path still leads to it after
     if (! pin->status.ok) { error = "data folder refused: " + pin->status.error + " " + pin->status.detail; return false; }
+    const fs::FileIdentity dataId = pin->identity;            // the artefact and a first start's store are made in THIS folder
     bool deferred = false;                                  // a store without an artefact: the artefact comes after the roots
     {
-        auto lk = store::DataFolderLock::acquire (dataDir_, op, false);
+        auto lk = store::DataFolderLock::acquire (dataDir_, op, false, &dataId);
         for (int round = 0; lk.outcome == store::DataFolderLock::Outcome::Absent || lk.outcome == store::DataFolderLock::Outcome::CannotCreate; ++round)
         {
             if (round >= 4) { error = lockFileError ("the lock file kept appearing and disappearing"); return false; }
@@ -174,7 +175,7 @@ bool AppModel::openImpl (const std::string& dataDir, const std::string& exePath,
             if (! observeStore (dbSeen)) { error = "user data unreadable: data folder cannot be read"; return false; }
             if (dbSeen)
             {
-                lk = store::DataFolderLock::acquire (dataDir_, op, false);
+                lk = store::DataFolderLock::acquire (dataDir_, op, false, &dataId);
                 if (lk.outcome == store::DataFolderLock::Outcome::Absent) { deferred = true; break; }
                 continue;                                   // created meanwhile by another starter: the normal path
             }
@@ -192,11 +193,11 @@ bool AppModel::openImpl (const std::string& dataDir, const std::string& exePath,
                                               + first + "; refusing to start without the saved roots)";
                 else
                     pending = "user data: sidecar_create_failed-wal";   // the existing first-start message for a folder nothing can be created in
-                lk = store::DataFolderLock::acquire (dataDir_, op, false);
+                lk = store::DataFolderLock::acquire (dataDir_, op, false, &dataId);
                 if (lk.outcome == store::DataFolderLock::Outcome::Absent) { error = pending; return false; }
                 continue;
             }
-            lk = store::DataFolderLock::acquire (dataDir_, op, true);   // no store: a first start creates the artefact
+            lk = store::DataFolderLock::acquire (dataDir_, op, true, &dataId);   // no store: a first start creates the artefact
         }
         if (! deferred)
         {
@@ -299,11 +300,11 @@ bool AppModel::openImpl (const std::string& dataDir, const std::string& exePath,
     {   // WO-L-D15 (D26): a store without an artefact. StoreLock is held and every saved root is re-proved (nothing has been
         // written): only now is the artefact created and the data-folder lock taken. A starter that opened an artefact
         // created meanwhile is refused at StoreLock and lets it go at once, so a held lock is retried briefly.
-        auto lk = store::DataFolderLock::acquire (dataDir_, op, true);
+        auto lk = store::DataFolderLock::acquire (dataDir_, op, true, &dataId);
         for (int i = 0; i < 50 && lk.outcome == store::DataFolderLock::Outcome::InUse; ++i)
         {
             std::this_thread::sleep_for (std::chrono::milliseconds (20));
-            lk = store::DataFolderLock::acquire (dataDir_, op, true);
+            lk = store::DataFolderLock::acquire (dataDir_, op, true, &dataId);
         }
         if (lk.outcome == store::DataFolderLock::Outcome::Held)
         {
@@ -323,7 +324,7 @@ bool AppModel::openImpl (const std::string& dataDir, const std::string& exePath,
         if (! folderLock_) { error = "user data: first start without the data-folder lock"; return false; }   // cannot happen (fallback needs a store)
         if (! resumeFirstStart)
         {
-            if (! store::StoreLock::createEmpty (s8 (p8 (dataDir_) / "userdata.sqlite"), le)) { error = "user data: " + le; return false; }
+            if (! folderLock_->createEmpty ("userdata.sqlite", le)) { error = "user data: " + le; return false; }
             if (testOpLog) testOpLog ("store_file_create");
         }
         if (testStartPause) testStartPause ("after_store_created");
@@ -337,7 +338,7 @@ bool AppModel::openImpl (const std::string& dataDir, const std::string& exePath,
     {   // the fallback (StoreLock alone): the artefact is tried once more right before the first write - a folder that has
         // become writable meanwhile gets the full lock; otherwise nothing can be created in it and StoreLock keeps the
         // session exclusive (every start takes StoreLock before any access to the store)
-        auto lk = store::DataFolderLock::acquire (dataDir_, op, true);
+        auto lk = store::DataFolderLock::acquire (dataDir_, op, true, &dataId);
         if (lk.outcome == store::DataFolderLock::Outcome::Held && pin->stillValid()) folderLock_ = std::move (lk.lock);
         else if (lk.outcome == store::DataFolderLock::Outcome::InUse) { error = "user data in use by another instance: " + lk.detail; return false; }
     }

@@ -219,9 +219,6 @@ class StoreLock
 {
 public:
     static std::unique_ptr<StoreLock> acquire (const std::string& dbPath, std::string& error);
-    // WO-L-D15: a first start creates the database file EMPTY (exclusively, never through a link) so the lock can be
-    // taken on it before anything is written into the store; false (with the reason) if it exists or cannot be created
-    static bool createEmpty (const std::string& dbPath, std::string& error);
     ~StoreLock();
     StoreLock (const StoreLock&) = delete;
     StoreLock& operator= (const StoreLock&) = delete;
@@ -260,7 +257,15 @@ public:
     // create = false: an existing artefact is opened and locked, a missing one is reported Absent (nothing is created).
     // POSIX: after the lock is taken the path must still name the locked file (an artefact unlinked or replaced
     // meanwhile is let go and the open is retried), so two starters never hold locks on two different files.
-    static Result acquire (const std::string& dataDir, const std::function<void (const char*)>& op = {}, bool create = true);
+    // dirId (optional, POSIX): the registered identity of the data folder. The folder is opened once, checked against it,
+    // and the artefact is opened/created RELATIVE to that verified directory (a parent swapped for a link meanwhile
+    // can never redirect it). Windows: the caller holds the folder's DirLock (no rename of the chain while held).
+    static Result acquire (const std::string& dataDir, const std::function<void (const char*)>& op = {}, bool create = true,
+                           const fs::FileIdentity* dirId = nullptr);
+    // WO-L-D15: a first start creates userdata.sqlite EMPTY in the verified data folder (exclusively, never through a
+    // link) so StoreLock can be taken on it before anything is written into the store; false (with the reason) if it
+    // exists or cannot be created
+    bool createEmpty (const std::string& name, std::string& error) const;
     // true while the artefact's path still names the locked file (POSIX: same device and inode; Windows: the held
     // handle denies delete and rename sharing, so the file cannot be removed or replaced while the lock is held)
     bool stillAtPath() const;
@@ -271,7 +276,8 @@ public:
 private:
     DataFolderLock() = default;
     std::intptr_t native_ = -1;
-    std::string path_;
+    std::string path_, dir_;
+    int dirFd_ = -1;               // POSIX: the verified data folder, for the session
 };
 
 } // namespace sld::store

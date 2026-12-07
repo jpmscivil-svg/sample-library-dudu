@@ -36,12 +36,12 @@ MUTANTS = {
             """            { first = s8 (it->path().filename()); return false; }   // MUTANT T3""")],
     # T4: a start that finds an existing store never acquires the data-folder lock (neither before the bootstrap nor
     # later): it runs on StoreLock alone
-    "T4": [("""        auto lk = store::DataFolderLock::acquire (dataDir_, op, false);
+    "T4": [("""        auto lk = store::DataFolderLock::acquire (dataDir_, op, false, &dataId);
         for (int round = 0;""",
             """        std::error_code me;   // MUTANT T4
         const bool mutantStore = fsys::exists (p8 (dataDir_) / "userdata.sqlite", me);
         store::DataFolderLock::Result mutantSkip; mutantSkip.outcome = store::DataFolderLock::Outcome::Held;
-        auto lk = mutantStore ? std::move (mutantSkip) : store::DataFolderLock::acquire (dataDir_, op, false);
+        auto lk = mutantStore ? std::move (mutantSkip) : store::DataFolderLock::acquire (dataDir_, op, false, &dataId);
         for (int round = 0;"""),
            ("""    if (! folderLock_)
     {   // the fallback (StoreLock alone)""",

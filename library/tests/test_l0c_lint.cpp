@@ -31,7 +31,7 @@ TEST (L0cLint, SourceFilesAreOpenedOnlyThroughTheReviewedPrimitives)
         { "src/kit/Draft.h",        {  1, "Draft::remove declaration (name only)" } },
         { "src/kit/Export.cpp",     {  7, "own scratch/exported files (hashOwnFile/fileProducer), STAGED export files; path joining; sources via beneathProducer; the fsys alias" } },
         { "src/scan/Follow.cpp",    {  4, "Follow's remove(db, loc) - a user-data row helper (SQL), not a file call" } },
-        { "src/store/Db.cpp",       { 49, "the library's own SQLite files and WAL/intent sidecars in the DATA root, and (WO-L-D15) the empty data-folder lock artefact and the empty userdata.sqlite of a first start, created exclusively without following links (link/reparse checks; WriteFile on the intent sidecar handle; WAL+SHM sizes, SLD-G2a-001); path helpers" } },
+        { "src/store/Db.cpp",       { 50, "the library's own SQLite files and WAL/intent sidecars in the DATA root, and (WO-L-D15) the data folder opened once and verified against its registered identity, the empty lock artefact and the empty userdata.sqlite of a first start created exclusively relative to it without following links (link/reparse checks; WriteFile on the intent sidecar handle; WAL+SHM sizes, SLD-G2a-001); path helpers" } },
         { "src/store/Db.h",         {  1, "Db::open declaration (DATA root only)" } },
         { "src/store/Stores.cpp",   {  2, "UserData/Index open (SQLite files in the DATA root)" } },
         { "src/store/Stores.h",     {  2, "UserData/Index open declarations (DATA root only)" } },

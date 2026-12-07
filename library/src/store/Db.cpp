@@ -759,22 +759,6 @@ std::unique_ptr<StoreLock> StoreLock::acquire (const std::string& dbPath, std::s
     return l;
 }
 
-bool StoreLock::createEmpty (const std::string& dbPath, std::string& error)
-{
-#ifdef _WIN32
-    const int n = MultiByteToWideChar (CP_UTF8, 0, dbPath.c_str(), -1, nullptr, 0);
-    std::wstring w ((size_t) n, L'\0'); MultiByteToWideChar (CP_UTF8, 0, dbPath.c_str(), -1, w.data(), n);
-    HANDLE h = CreateFileW (w.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (h == INVALID_HANDLE_VALUE) { error = GetLastError() == ERROR_FILE_EXISTS ? "store_appeared_during_first_start" : "store_create_failed"; return false; }
-    CloseHandle (h);
-#else
-    const int fd = ::open (dbPath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) { error = errno == EEXIST ? "store_appeared_during_first_start" : "store_create_failed"; return false; }
-    ::close (fd);
-#endif
-    return true;
-}
-
 StoreLock::~StoreLock()
 {
 #ifdef _WIN32
@@ -787,7 +771,8 @@ StoreLock::~StoreLock()
 // ---- DataFolderLock (WO-L-D15)
 bool DataFolderLock::testForceCreateFailure = false;
 
-DataFolderLock::Result DataFolderLock::acquire (const std::string& dataDir, const std::function<void (const char*)>& op, bool create)
+DataFolderLock::Result DataFolderLock::acquire (const std::string& dataDir, const std::function<void (const char*)>& op, bool create,
+                                                const fs::FileIdentity* dirId)
 {
     auto log = [&] (const char* what) { if (op) op (what); };
     Result res;
@@ -838,16 +823,26 @@ DataFolderLock::Result DataFolderLock::acquire (const std::string& dataDir, cons
         return res;
     }
     l->native_ = (std::intptr_t) h;
-    l->path_ = path;
+    l->path_ = path; l->dir_ = dataDir;
+    (void) dirId;
 #else
     const std::string path = dataDir + (! dataDir.empty() && dataDir.back() == '/' ? "" : "/") + kName;
+    struct DirFd { int fd = -1; ~DirFd() { if (fd >= 0) ::close (fd); } } dir;
+    dir.fd = ::open (dataDir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir.fd < 0) { res.outcome = Outcome::Indeterminate; res.detail = std::string ("the data folder cannot be opened: ") + std::strerror (errno); return res; }
+    if (dirId)
+    {
+        struct stat ds {};
+        if (::fstat (dir.fd, &ds) != 0 || (std::uint64_t) ds.st_dev != dirId->volume || (std::uint64_t) ds.st_ino != dirId->idLow)
+        { res.outcome = Outcome::Indeterminate; res.detail = "the data folder changed while it was being opened"; return res; }
+    }
     for (int relock = 0; ; ++relock)
     {
     int fd = -1;
     for (int attempt = 0; attempt < 3 && fd < 0; ++attempt)
     {
         // an existing artefact: never through a link, never blocking on a FIFO, a plain file only
-        fd = ::open (path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        fd = ::openat (dir.fd, kName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
         if (fd >= 0)
         {
             struct stat st {};
@@ -859,7 +854,7 @@ DataFolderLock::Result DataFolderLock::acquire (const std::string& dataDir, cons
         if (errno != ENOENT) { res.outcome = Outcome::CannotOpen; res.detail = std::strerror (errno); return res; }
         if (! create) { log ("artefact_absent"); res.outcome = Outcome::Absent; return res; }
         if (testForceCreateFailure) { log ("artefact_create_failed"); res.outcome = Outcome::CannotCreate; res.detail = "Permission denied (test)"; return res; }
-        fd = ::open (path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        fd = ::openat (dir.fd, kName, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd >= 0) { log ("artefact_create"); break; }
         const int c = errno;
         if (c == EEXIST) continue;                                            // created meanwhile by another starter: open it
@@ -881,8 +876,8 @@ DataFolderLock::Result DataFolderLock::acquire (const std::string& dataDir, cons
     }
     // the path must still name the file now locked: one that was unlinked or replaced meanwhile is let go (retried)
     struct stat held {}, named {};
-    if (::fstat (fd, &held) == 0 && ::lstat (path.c_str(), &named) == 0 && held.st_dev == named.st_dev && held.st_ino == named.st_ino)
-    { l->native_ = fd; l->path_ = path; break; }
+    if (::fstat (fd, &held) == 0 && ::fstatat (dir.fd, kName, &named, AT_SYMLINK_NOFOLLOW) == 0 && held.st_dev == named.st_dev && held.st_ino == named.st_ino)
+    { l->native_ = fd; l->path_ = path; l->dir_ = dataDir; l->dirFd_ = dir.fd; dir.fd = -1; break; }
     ::close (fd);
     log ("artefact_replaced");
     if (relock >= 3) { res.outcome = Outcome::Indeterminate; res.detail = "the lock file kept changing"; return res; }
@@ -900,8 +895,29 @@ bool DataFolderLock::stillAtPath() const
     return native_ != -1;          // opened without FILE_SHARE_DELETE: it cannot be deleted or renamed while held
 #else
     struct stat held {}, named {};
-    return native_ >= 0 && ::fstat ((int) native_, &held) == 0 && ::lstat (path_.c_str(), &named) == 0 && held.st_dev == named.st_dev && held.st_ino == named.st_ino;
+    return native_ >= 0 && dirFd_ >= 0 && ::fstat ((int) native_, &held) == 0 && ::fstatat (dirFd_, kName, &named, AT_SYMLINK_NOFOLLOW) == 0
+        && held.st_dev == named.st_dev && held.st_ino == named.st_ino;
 #endif
+}
+
+bool DataFolderLock::createEmpty (const std::string& name, std::string& error) const
+{
+#ifdef _WIN32
+    std::string p = dir_;
+    if (! p.empty() && p.back() != '\\' && p.back() != '/') p += '\\';
+    p += name;
+    const int n = MultiByteToWideChar (CP_UTF8, 0, p.c_str(), -1, nullptr, 0);
+    std::wstring w ((size_t) n, L'\0'); MultiByteToWideChar (CP_UTF8, 0, p.c_str(), -1, w.data(), n);
+    HANDLE h = CreateFileW (w.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) { error = GetLastError() == ERROR_FILE_EXISTS ? "store_appeared_during_first_start" : "store_create_failed"; return false; }
+    CloseHandle (h);
+#else
+    if (dirFd_ < 0) { error = "store_create_failed"; return false; }
+    const int fd = ::openat (dirFd_, name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);   // in the verified folder
+    if (fd < 0) { error = errno == EEXIST ? "store_appeared_during_first_start" : "store_create_failed"; return false; }
+    ::close (fd);
+#endif
+    return true;
 }
 
 DataFolderLock::~DataFolderLock()
@@ -910,6 +926,7 @@ DataFolderLock::~DataFolderLock()
     if (native_ != -1) CloseHandle ((HANDLE) native_);   // closing the handle releases the lock
 #else
     if (native_ >= 0) ::close ((int) native_);
+    if (dirFd_ >= 0) ::close (dirFd_);
 #endif
 }
 
