@@ -8,7 +8,10 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -57,18 +60,38 @@ TEST (ReviewB6, B6_01_AnInterruptedRemovalLeavesQuarantineAndDuplicatesOfTheRemo
     app::AppModel::DiscoverFilter dups; dups.duplicatesOnly = true;
     CHECK (m.discoverCount (dups) == 2);                                     // before: p3 in two sources
 
-    // the removal, stopped by a real Cancel between two batches
+    // the removal, stopped by a real Cancel between two batches. WO-L2 B (flaky on loaded runners): the order comes from
+    // synchronisation, not timing. The removal reports each finished batch through the existing test seam
+    // AppModel::testRemovalPhase; at the FIRST "batch" the removal thread waits there until this thread has observed it
+    // and issued Cancel, so Cancel always lands between two batches (the next loop pass sees it), on any runner speed.
     fs::Status st; std::atomic<bool> finished { false };
-    std::thread t ([&] { st = m.removeSource (src); finished.store (true); });
-    for (int i = 0; i < 2000 && ! finished.load(); ++i)
+    std::mutex mu; std::condition_variable cv;
+    bool reached = false, cancelIssued = false; int batches = 0; std::string phases;
+    struct ResetSeam { ~ResetSeam() { app::AppModel::testRemovalPhase = nullptr; } } resetSeam;
+    app::AppModel::testRemovalPhase = [&] (const char* p)
     {
-        bool marked = false; for (auto& r : m.roots()) if (r.id == src && r.state == "removed") marked = true;
-        if (marked) break;
-        std::this_thread::sleep_for (std::chrono::milliseconds (2));
+        std::unique_lock<std::mutex> g (mu);
+        phases += std::string (p) + " ";
+        if (std::strcmp (p, "batch") != 0 || ++batches != 1) return;
+        reached = true; cv.notify_all();
+        cv.wait_for (g, std::chrono::seconds (120), [&] { return cancelIssued; });   // bounded: never hangs the suite
+    };
+    std::thread t ([&] { st = m.removeSource (src); finished.store (true); { std::lock_guard<std::mutex> g (mu); } cv.notify_all(); });
+    {
+        std::unique_lock<std::mutex> g (mu);
+        cv.wait_for (g, std::chrono::seconds (120), [&] { return reached || finished.load(); });
+        // precondition, asserted BEFORE Cancel: the removal is held between its first and second batch, not finished
+        sldt::note ("precondition_before_cancel", std::string (reached ? "removal held after batch 1" : "batch 1 never reported")
+                                                  + (finished.load() ? ", removal already finished" : ", removal not finished") + "; phases: " + phases);
+        CHECK (reached);
+        CHECK (! finished.load());
     }
-    std::this_thread::sleep_for (std::chrono::milliseconds (30));
     m.cancelScan();
+    { std::lock_guard<std::mutex> g (mu); cancelIssued = true; }
+    cv.notify_all();
     t.join();
+    app::AppModel::testRemovalPhase = nullptr;
+    sldt::note ("removal_phases", phases);
     sldt::note ("removal_result", std::string (st.ok ? "ok" : "fail ") + st.error + " | " + st.detail);
     CHECK (st.ok);
     CHECK (st.detail.find ("interrupted") != std::string::npos);             // precondition: the removal was stopped
