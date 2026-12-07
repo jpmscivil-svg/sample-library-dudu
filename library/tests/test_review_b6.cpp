@@ -8,7 +8,11 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <cstring>
 #include <filesystem>
+#include <functional>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -57,18 +61,48 @@ TEST (ReviewB6, B6_01_AnInterruptedRemovalLeavesQuarantineAndDuplicatesOfTheRemo
     app::AppModel::DiscoverFilter dups; dups.duplicatesOnly = true;
     CHECK (m.discoverCount (dups) == 2);                                     // before: p3 in two sources
 
-    // the removal, stopped by a real Cancel between two batches
+    // the removal, stopped by a real Cancel between two batches. WO-L2 B (flaky on loaded runners): the order comes from
+    // synchronisation, not timing. The removal reports each finished batch through the existing test seam
+    // AppModel::testRemovalPhase; at the FIRST "batch" the removal thread waits there until this thread releases it -
+    // no timeout on that wait, so the hold cannot expire: Cancel is issued only while the removal is provably held
+    // between batch 1 and batch 2 (the next loop pass sees it), on any runner speed. If the precondition does not hold
+    // (batch 1 never reported within 120 s, or the removal already finished), Cancel is NOT issued and the test fails.
     fs::Status st; std::atomic<bool> finished { false };
-    std::thread t ([&] { st = m.removeSource (src); finished.store (true); });
-    for (int i = 0; i < 2000 && ! finished.load(); ++i)
+    std::mutex mu; std::condition_variable cv;
+    bool reached = false, holding = false, released = false; int batches = 0; std::string phases;
+    struct ResetSeam { ~ResetSeam() { app::AppModel::testRemovalPhase = nullptr; } } resetSeam;
+    app::AppModel::testRemovalPhase = [&] (const char* p)
     {
-        bool marked = false; for (auto& r : m.roots()) if (r.id == src && r.state == "removed") marked = true;
-        if (marked) break;
-        std::this_thread::sleep_for (std::chrono::milliseconds (2));
+        std::unique_lock<std::mutex> g (mu);
+        phases += std::string (p) + " ";
+        if (std::strcmp (p, "batch") != 0 || ++batches != 1) return;
+        reached = holding = true; cv.notify_all();
+        cv.wait (g, [&] { return released; });                               // held until this test releases it (always)
+        holding = false;
+    };
+    auto release = [&] { { std::lock_guard<std::mutex> g (mu); released = true; } cv.notify_all(); };
+    std::thread t ([&] { st = m.removeSource (src); finished.store (true); { std::lock_guard<std::mutex> g (mu); } cv.notify_all(); });
+    // one guard, declared AFTER the thread so it is destroyed first: on every path (also if a check throws) it releases
+    // the hold, then joins the removal thread, then clears the seam - the thread is never destroyed while joinable
+    struct Joiner { std::function<void()> rel; std::thread& th; ~Joiner() { rel(); if (th.joinable()) th.join(); app::AppModel::testRemovalPhase = nullptr; } } joiner { release, t };
+    bool held = false;
+    {
+        std::unique_lock<std::mutex> g (mu);
+        cv.wait_for (g, std::chrono::seconds (120), [&] { return reached || finished.load(); });
+        held = reached && holding && ! finished.load();
+        // precondition, asserted BEFORE Cancel: the removal is held between its first and second batch, not finished
+        sldt::note ("precondition_before_cancel", std::string (reached ? "removal held after batch 1" : "batch 1 never reported")
+                                                  + (finished.load() ? ", removal already finished" : ", removal not finished")
+                                                  + (held ? "; Cancel issued while held" : "; Cancel NOT issued") + "; phases: " + phases);
+        CHECK (reached);
+        CHECK (! finished.load());
     }
-    std::this_thread::sleep_for (std::chrono::milliseconds (30));
-    m.cancelScan();
-    t.join();
+    if (held) m.cancelScan();                                                 // the removal cannot leave the hold before release()
+    release();
+    t.join();                                                                 // the guard sees it joined and does nothing more
+    if (! held) { app::AppModel::testRemovalPhase = nullptr; sldt::note ("removal_phases", phases); return; }   // already failed above
+    app::AppModel::testRemovalPhase = nullptr;
+    sldt::note ("removal_phases", phases);
     sldt::note ("removal_result", std::string (st.ok ? "ok" : "fail ") + st.error + " | " + st.detail);
     CHECK (st.ok);
     CHECK (st.detail.find ("interrupted") != std::string::npos);             // precondition: the removal was stopped

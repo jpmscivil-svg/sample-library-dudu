@@ -112,9 +112,9 @@ function Neg([string]$name, [string[]]$extra, [string]$pattern, [scriptblock]$pr
 Neg 'N01 exe hash differs from PROVENANCE' @() 'not the approved file' { param($c) (Get-Content "$($c.Pkg)\PROVENANCE.txt") -replace '^exe_sha256: .*', ('exe_sha256: ' + ('0' * 64)) | Set-Content "$($c.Pkg)\PROVENANCE.txt"; $c.After = { param($c, $r) Expect 'N01 nothing copied, no trial folders' (-not (Test-Path $c.Copy) -and -not (Test-Path "$($c.Pkg)\Trial\Data")) 'side effects' } }
 Neg 'N02 sld_bench.exe replaced' @() 'sld_bench.exe SHA-256' { param($c) Copy-Item "$env:WINDIR\System32\where.exe" "$($c.Pkg)\sld_bench.exe" -Force }
 Neg 'N03 benchmark exits non-zero' @('-CiBenchBrokenArgs', '-CiAutoCloseSeconds', '10', '-CiReopenAnswer', 'y') 'sld_bench ended with exit 2' { param($c) $c.Args = @('-CopyFrom', $c.Orig, '-Samples', $c.Copy) }
-Neg 'N04 benchmark budget gate breached (L-P8 900 MiB)' @() 'budget gates failed' { param($c) $j = Get-Content $BenchJson -Raw | ConvertFrom-Json; $j.LP8_ui_peak_rss_mb = 900; $f = "$($c.Pkg)\..\bad.json"; $j | ConvertTo-Json -Depth 8 | Set-Content $f; $c.Args = @('-CopyFrom', $c.Orig, '-Samples', $c.Copy, '-CiBenchJson', $f, '-CiSkipGui') }
-Neg 'N05 benchmark JSON truncated' @() 'bench.json missing, empty or not valid JSON' { param($c) $t = Get-Content $BenchJson -Raw; $f = "$($c.Pkg)\..\trunc.json"; Set-Content $f $t.Substring(0, [int]($t.Length / 2)); $c.Args = @('-CopyFrom', $c.Orig, '-Samples', $c.Copy, '-CiBenchJson', $f, '-CiSkipGui') }
-Neg 'N05b benchmark JSON missing a gated field' @() 'bench.json incomplete' { param($c) $j = Get-Content $BenchJson -Raw | ConvertFrom-Json; $j.PSObject.Properties.Remove('worker_cap'); $f = "$($c.Pkg)\..\nofield.json"; $j | ConvertTo-Json -Depth 8 | Set-Content $f; $c.Args = @('-CopyFrom', $c.Orig, '-Samples', $c.Copy, '-CiBenchJson', $f, '-CiSkipGui') }
+Neg 'N04 benchmark budget gate breached (L-P8 900 MiB)' @() '31 of 31 evaluated, 1 failed: L-P8 UI process \(MiB\)' { param($c) $j = Get-Content $BenchJson -Raw | ConvertFrom-Json; $j.LP8_ui_peak_rss_mb = 900; $f = "$($c.Pkg)\..\bad.json"; $j | ConvertTo-Json -Depth 8 | Set-Content $f; $c.Args = @('-CopyFrom', $c.Orig, '-Samples', $c.Copy, '-CiBenchJson', $f, '-CiSkipGui') }
+Neg 'N05 benchmark JSON truncated' @() 'INPUT REJECTED: invalid JSON.*31 of 31 evaluated, 31 failed' { param($c) $t = Get-Content $BenchJson -Raw; $f = "$($c.Pkg)\..\trunc.json"; Set-Content $f $t.Substring(0, [int]($t.Length / 2)); $c.Args = @('-CopyFrom', $c.Orig, '-Samples', $c.Copy, '-CiBenchJson', $f, '-CiSkipGui') }
+Neg 'N05b benchmark JSON missing a gated field' @() '31 of 31 evaluated, 1 failed: worker cap \(field worker_cap: missing\)' { param($c) $j = Get-Content $BenchJson -Raw | ConvertFrom-Json; $j.PSObject.Properties.Remove('worker_cap'); $f = "$($c.Pkg)\..\nofield.json"; $j | ConvertTo-Json -Depth 8 | Set-Content $f; $c.Args = @('-CopyFrom', $c.Orig, '-Samples', $c.Copy, '-CiBenchJson', $f, '-CiSkipGui') }
 Neg 'N06 diagnose reports the data folder unhealthy' @('-CiAutoCloseSeconds', '10', '-CiReopenAnswer', 'y', '-CiDamageUserData') 'diagnose: the app''s data folder is not healthy'
 Neg 'N07 empty fingerprint: no audio in the original' @() 'no audio file was copied' $null 20 -NoAudio
 Neg 'N08 incomplete fingerprint: a copied file cannot be read' @('-CiLockFile') 'fingerprint before: incomplete'
@@ -187,7 +187,7 @@ Control 'P1 full owner path (app opened and closed twice, benchmark gates on the
     Expect 'P1 verdict CLEAN, exit 0' ((Result $r.Text) -eq 'CLEAN' -and $r.Exit -eq 0) "exit $($r.Exit), result $(Result $r.Text)"
     Expect 'P1 exactly 300 copied, the junction not followed' ($r.Text -match '300 sounds' -and $r.Text -match 'links/junctions not followed: 1' -and @(Get-ChildItem $copy -Recurse -File).Count -eq 300 -and -not (Test-Path (Join-Path $copy 'aaa-junction'))) 'copy count and junction'
     if ($z -and $z['bench-gates.txt']) { ($z['bench-gates.txt'] -split "`r?`n" | Where-Object { $_ -like 'FAIL*' }) | ForEach-Object { Write-Host "  | bench gate: $_" } }
-    Expect 'P1 benchmark ran and passed its gates' ($r.Text -match '\[PASS   \] benchmark: all 31 budget gates passed') 'bench'
+    Expect 'P1 benchmark ran and passed its gates' ($r.Text -match '\[PASS   \] benchmark: 31 of 31 evaluated, 0 failed') 'bench'
     Expect 'P1 resources measured against budgets (both app sessions, quit self-test)' ($r.Text -match '\[PASS   \] resources: app session 1' -and $r.Text -match '\[PASS   \] resources: app session 2' -and $r.Text -match '\[PASS   \] resources: quit self-test') 'resources'
     $res = if ($z) { $z['resources.txt'] } else { '' }
     $wseen = 0; if ($res -match '(?m)^quit self-test\|0\|[\d.]+\|\d+\|[\d.]+\|\d+\|(\d+)\|') { $wseen = [int]$Matches[1] }
@@ -209,7 +209,7 @@ Control 'P4 real 100k benchmark through the owner script, verdict follows its ga
     $gp = ([regex]::Matches($g, '(?m)^PASS')).Count; $gf = ([regex]::Matches($g, '(?m)^FAIL')).Count
     ($g -split "`r?`n" | Where-Object { $_ -like 'FAIL*' }) | ForEach-Object { Write-Host "  | bench gate: $_" }
     $results.Add("INFO         P4 real benchmark on this runner: $gp of 31 gates passed, $gf failed" + $(if ($gf) { ': ' + (($g -split "`r?`n" | Where-Object { $_ -like 'FAIL*' }) -join '; ') } else { '' }))
-    $consistent = ($gp + $gf -eq 31) -and (($gf -eq 0 -and (Result $r.Text) -eq 'INCOMPLETE' -and $r.Text -match '\[PASS   \] benchmark: all 31') -or ($gf -gt 0 -and (Result $r.Text) -eq 'STOP' -and $r.Text -match "STOP - benchmark: $gf of 31 budget gates failed"))
+    $consistent = ($gp + $gf -eq 31) -and (($gf -eq 0 -and (Result $r.Text) -eq 'INCOMPLETE' -and $r.Text -match '\[PASS   \] benchmark: 31 of 31 evaluated, 0 failed') -or ($gf -gt 0 -and (Result $r.Text) -eq 'STOP' -and $r.Text -match "STOP - benchmark: 31 of 31 evaluated, $gf failed"))
     Expect 'P4 the benchmark ran, all 31 gates evaluated, verdict consistent with them' $consistent "gates $gp pass / $gf fail, result $(Result $r.Text)"
     Expect 'P4 originals unchanged' ((TreeSums $orig) -eq $s0) 'originals'
 }

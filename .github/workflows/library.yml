@@ -1,13 +1,17 @@
-# Sample Library Dudu CI (library-* branches only). READ-ONLY: no pushes, no branch publication, no release;
+# Sample Library Dudu CI (main, library-* branches and pull requests to main). READ-ONLY: no pushes, no branch publication, no release;
 # results are uploaded as Actions artifacts (G0-ter correction 1). The sampler workflows do not exist on library refs.
 name: library
 on:
   push:
-    branches: [ "library-*" ]
+    branches: [ "main", "library-*" ]
+  pull_request:
+    branches: [ "main" ]
 permissions:
   contents: read
 concurrency: { group: "library-${{ github.ref }}", cancel-in-progress: true }
 env:
+  # Since 6 Dec 2026 the Library lives in its own repository; the sampler pins are read (never written) from the public sampler repository.
+  SAMPLER_URL: "https://github.com/jpmscivil-svg/SamplerDudu"
   TRIAL_PIN: "b68acfd858e9598f12b2b286601069afef00f53d"
   BINARIES_PIN: "5641d13bc287646a28a7e5fcb9c8110831fb63c1"
   TEST_VST3_DLL_SHA256: "8691cff38985d8995936f36dac1a2abefc462c9a4dbcbb8afc682c5b87692ed4"
@@ -23,11 +27,11 @@ jobs:
       - uses: actions/checkout@v4
         with: { fetch-depth: 1, persist-credentials: false }
       - name: Fetch trial pin (read-only)
-        run: git fetch --no-tags --depth=1 origin "$TRIAL_PIN"
-      - name: Sampler tree unchanged vs trial pin (defence in depth, R-ISO-3)
+        run: git fetch --no-tags --depth=1 "$SAMPLER_URL" "$TRIAL_PIN"
+      - name: Pinned sampler core unchanged vs trial pin (defence in depth, R-ISO-3)
         run: |
           set -e
-          paths="core plugin reaper tests docs m0 tools CMakeLists.txt CHANGELOG.md README.md .gitignore"
+          paths="core"
           if ! git diff --quiet "$TRIAL_PIN" HEAD -- $paths; then
             echo "::error::Sampler files differ from the trial pin"; git diff --stat "$TRIAL_PIN" HEAD -- $paths; exit 1
           fi
@@ -36,14 +40,14 @@ jobs:
         run: |
           set -e
           ls .github/workflows
-          extra=$(ls .github/workflows | grep -v '^library' || true)
+          extra=$(ls .github/workflows | grep -v -E '^(library|eval)' || true)
           if [ -n "$extra" ]; then echo "::error::non-library workflow present: $extra"; exit 1; fi
           echo "workflows: $(ls .github/workflows | tr '\n' ' ')" | tee -a isolation.txt
       - name: Changed paths are library-only
         run: |
           set -e
-          git diff --name-only "$TRIAL_PIN" HEAD | tee changed.txt
-          bad=$(grep -v -E '^(library/|\.github/workflows/library)' changed.txt | grep -v -E '^\.github/workflows/(m0-experiments|m0-probes|m1)\.yml$' || true)
+          git diff --name-only --diff-filter=d "$TRIAL_PIN" HEAD | tee changed.txt
+          bad=$(grep -v -E '^(library/|\.github/workflows/(library|eval)|README\.md$)' changed.txt || true)
           if [ -n "$bad" ]; then echo "::error::changes outside library/: $bad"; exit 1; fi
       - uses: actions/upload-artifact@v4
         with: { name: isolation, path: "isolation.txt\nchanged.txt" }
@@ -78,7 +82,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
-      - name: Build (ASan+UBSan) and test
+      - name: Build (ASan+UBSan)
+        id: build
+        shell: bash
         run: |
           set -e
           cmake -S library -B build -DCMAKE_BUILD_TYPE=Debug -DSLD_SANITIZE="address;undefined;float-cast-overflow" -DSLD_WITH_JUCE=OFF
@@ -87,8 +93,27 @@ jobs:
           # gate probe (N12): a test failure seen through the same pipeline MUST fail; proves pipefail is in effect
           if SLD_CI_GATE_PROBE=1 ./build/sld_tests --filter CIGate | tee /dev/null; then echo "::error::a failing test did not fail the pipeline"; exit 1; fi
           echo "gate probe: a failing test fails the step" | tee out/ci-gate-probe-linux.txt
-          ./build/sld_tests --results out/sld_tests-linux.jsonl | tee out/sld_tests-linux.txt
-          echo "::group::machine-readable results (JSONL)"; cat out/sld_tests-linux.jsonl; echo "::endgroup::"
+      # WO-L2 (VP-1 C6): the test step runs ONLY the suite. Flushed per-test VP1 lines; the whole suite runs; suite-end is
+      # the step's last action; the binary's own exit code (PIPESTATUS[0]), tee's, and missing evidence each fail it.
+      # The checks after the suite are a separate step with its own conclusion, run whenever the build succeeded.
+      - name: Test suite (VP-1 C6)
+        shell: bash
+        run: |
+          set -e
+          echo "VP1|PROV|$(git rev-parse HEAD)|$GITHUB_RUN_ID|$GITHUB_RUN_ATTEMPT"
+          set +e; SLD_VP1_JOB=linux ./build/sld_tests --results out/sld_tests-linux.jsonl | tee out/sld_tests-linux.txt; ps=("${PIPESTATUS[@]}"); rcT=${ps[0]}; teeT=${ps[1]}; set -e
+          echo "::group::machine-readable results (JSONL)"; cat out/sld_tests-linux.jsonl || true; echo "::endgroup::"
+          [ "$rcT" -eq 0 ] || echo "::error::sld_tests failed (exit $rcT)"
+          [ "$teeT" -eq 0 ] || echo "::error::the test transcript was not recorded (tee exit $teeT)"
+          if python3 library/tests/ci/vp1_suite_end.py linux "out/sld_tests-linux.txt:$rcT:$teeT"; then se=0; else se=1; fi
+          if [ "$rcT" -ne 0 ] || [ "$teeT" -ne 0 ] || [ "$se" -ne 0 ]; then exit 1; fi
+      - name: Checks after the suite (BenchGates contract, network imports)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -e
+          # WO-L2 A: the benchmark gate checker's output contract on the pre-registered fixture matrix
+          python3 library/tests/benchgates/test_check_budgets.py | tee out/benchgates-contract-python.txt
           # C-4: no network code linked into the product exe
           if nm -D --undefined-only build/SampleLibraryDudu | grep -E '\b(socket|connect|getaddrinfo|gethostbyname|sendto|recvfrom)\b'; then
             echo "::error::network symbols imported by SampleLibraryDudu"; exit 1; fi
@@ -111,17 +136,38 @@ jobs:
         run: git clone --depth 1 --branch $JUCE_VERSION https://github.com/juce-framework/JUCE.git JUCE
       - run: test "$(git -C JUCE rev-parse HEAD)" = "$JUCE_COMMIT"
       - run: sudo apt-get update -q && sudo apt-get install -yq ninja-build libasound2-dev libfreetype-dev libfontconfig1-dev libx11-dev libxext-dev libxi-dev libxrandr-dev libxinerama-dev libxcursor-dev libxcomposite-dev xvfb strace
-      - name: Build (Release, JUCE + pinned core) and test
+      - name: Build (Release, JUCE + pinned core)
+        id: build
+        shell: bash
         run: |
           set -e
           cmake -G Ninja -S library -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build
           mkdir -p out
-          T=$(find build -name sld_tests -type f | head -1); J=$(find build -name sld_juce_tests -type f | head -1)
+          T=$(find build -name sld_tests -type f | head -1)
           if SLD_CI_GATE_PROBE=1 $T --filter CIGate | tee /dev/null; then echo "::error::a failing test did not fail the pipeline"; exit 1; fi
-          $T --results out/sld_tests-linux-juce.jsonl | tee out/sld_tests-linux-juce.txt
-          $J --results out/sld_juce_tests-linux.jsonl | tee out/sld_juce_tests-linux.txt
-          echo "::group::machine-readable results (JSONL)"; cat out/sld_tests-linux-juce.jsonl out/sld_juce_tests-linux.jsonl; echo "::endgroup::"
+      # WO-L2 (VP-1 C6): the test step runs ONLY the suites; suite-end is its last action (see the linux job)
+      - name: Test suite (VP-1 C6)
+        shell: bash
+        run: |
+          set -e
+          echo "VP1|PROV|$(git rev-parse HEAD)|$GITHUB_RUN_ID|$GITHUB_RUN_ATTEMPT"
+          T=$(find build -name sld_tests -type f | head -1); J=$(find build -name sld_juce_tests -type f | head -1)
+          set +e
+          SLD_VP1_JOB=linux-juce $T --results out/sld_tests-linux-juce.jsonl | tee out/sld_tests-linux-juce.txt; ps=("${PIPESTATUS[@]}"); rcT=${ps[0]}; teeT=${ps[1]}
+          SLD_VP1_JOB=linux-juce $J --results out/sld_juce_tests-linux.jsonl | tee out/sld_juce_tests-linux.txt; ps=("${PIPESTATUS[@]}"); rcJ=${ps[0]}; teeJ=${ps[1]}
+          set -e
+          echo "::group::machine-readable results (JSONL)"; cat out/sld_tests-linux-juce.jsonl out/sld_juce_tests-linux.jsonl || true; echo "::endgroup::"
+          [ "$rcT" -eq 0 ] && [ "$rcJ" -eq 0 ] || echo "::error::tests failed (sld_tests exit $rcT, sld_juce_tests exit $rcJ)"
+          [ "$teeT" -eq 0 ] && [ "$teeJ" -eq 0 ] || echo "::error::a test transcript was not recorded (tee exit $teeT, $teeJ)"
+          if python3 library/tests/ci/vp1_suite_end.py linux-juce "out/sld_tests-linux-juce.txt:$rcT:$teeT" "out/sld_juce_tests-linux.txt:$rcJ:$teeJ"; then se=0; else se=1; fi
+          if [ "$rcT" -ne 0 ] || [ "$rcJ" -ne 0 ] || [ "$teeT" -ne 0 ] || [ "$teeJ" -ne 0 ] || [ "$se" -ne 0 ]; then exit 1; fi
+      - name: Checks after the suite (shell self-test, corpus, benchmark budgets)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash   # explicit: GitHub runs it as bash -eo pipefail (WO-L2 A, the checker call site below)
+        run: |
+          set -e
+          J=$(find build -name sld_juce_tests -type f | head -1)
           P=$(find build -name SampleLibraryDudu -type f | head -1)
           nm -D --undefined-only "$P" > out/undefined-symbols-linux-juce.txt
           if grep -E '\b(socket|connect|getaddrinfo|gethostbyname|sendto|recvfrom|bind|listen|accept)\b' out/undefined-symbols-linux-juce.txt; then
@@ -147,12 +193,17 @@ jobs:
           # L0b WP7 / T-L11: budgets on a 100 000-file synthetic library (product AppModel, real workers)
           B=$(find build -name sld_bench -type f | head -1); mkdir -p "$RUNNER_TEMP/bench"
           $B --exe "$P" --dir "$RUNNER_TEMP/bench" --files 100000 --queries 200 > out/budgets-linux.json 2> out/budgets-linux-log.txt
-          python3 library/tools/check_budgets.py out/budgets-linux.json | tee out/budgets-linux.txt
+          # WO-L2 A: the checker's OWN exit code (PIPESTATUS[0], not tee's or the pipeline's) is printed, then decides the step
+          set +e; python3 library/tools/check_budgets.py out/budgets-linux.json | tee out/budgets-linux.txt; ps=("${PIPESTATUS[@]}"); checker_exit=${ps[0]}; tee_exit=${ps[1]}; set -e
+          echo "CHECKER_EXIT=$checker_exit"
+          if [ "$tee_exit" -ne 0 ]; then echo "::error::could not record the checker output (tee exit $tee_exit)"; exit 1; fi
+          if [ "$checker_exit" -ne 0 ]; then echo "::error::benchmark budgets failed (check_budgets.py exit $checker_exit)"; exit 1; fi
           rm -rf "$RUNNER_TEMP/bench"
           cp "$RUNNER_TEMP/shell/data/selftest/main-view.png" out/shell-main-view-linux.png
           cp "$RUNNER_TEMP/shell/data/selftest/main-view-853x480.png" out/shell-main-view-853x480-linux.png
           cp "$RUNNER_TEMP/shell/data/selftest/main-view-640x360.png" out/shell-main-view-640x360-linux.png
       - name: File-write and socket monitor (product bootstrap + full session, strace -ff) + negative control
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           set -e
           python3 library/tools/test_write_monitor.py | tee out/write-monitor-selftest-linux.txt
@@ -187,31 +238,62 @@ jobs:
         shell: bash
         run: |
           set -e
-          git fetch --no-tags --depth=1 origin "$BINARIES_PIN"
+          git fetch --no-tags --depth=1 "$SAMPLER_URL" "$BINARIES_PIN"
           mkdir -p vst
           git archive FETCH_HEAD "windows/SamplerDuduTest-v0.2.3-VST3-Windows-TESTONLY" "windows/SamplerDudu-v0.2.3-VST3-Windows/Sampler Dudu.vst3" | tar -x -C vst
           B="vst/windows/SamplerDuduTest-v0.2.3-VST3-Windows-TESTONLY/Sampler Dudu Test.vst3"
           echo "$TEST_VST3_DLL_SHA256  $B/Contents/x86_64-win/Sampler Dudu Test.vst3" | sha256sum -c -
           echo "$VST3_DLL_SHA256  vst/windows/SamplerDudu-v0.2.3-VST3-Windows/Sampler Dudu.vst3/Contents/x86_64-win/Sampler Dudu.vst3" | sha256sum -c -
           echo "SLD_TEST_VST3=$(cygpath -w "$PWD/$B")" >> "$GITHUB_ENV"
-      - name: Build (MSVC, JUCE + pinned core) and test
+      - name: Build (MSVC, JUCE + pinned core)
+        id: build
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           cmake -S library -B build -G "Visual Studio 17 2022" -A x64
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure failed (exit $LASTEXITCODE)" }
           cmake --build build --config Release -- /m
+          if ($LASTEXITCODE -ne 0) { throw "cmake build failed (exit $LASTEXITCODE)" }
           New-Item -ItemType Directory -Force out | Out-Null
           # P-1a provenance: the SHA-256 of the product exe right after the build (compared again when it is packaged)
           (Get-FileHash (Get-ChildItem build -Recurse -Filter SampleLibraryDudu.exe | Select-Object -First 1).FullName -Algorithm SHA256).Hash | Out-File -Encoding ascii out\exe-sha256-at-build.txt
           $T = (Get-ChildItem build -Recurse -Filter sld_tests.exe | Select-Object -First 1).FullName
-          $J = (Get-ChildItem build -Recurse -Filter sld_juce_tests.exe | Select-Object -First 1).FullName
           $env:SLD_CI_GATE_PROBE = '1'; & $T --filter CIGate | Out-Null; $probe = $LASTEXITCODE; Remove-Item Env:SLD_CI_GATE_PROBE
           if ($probe -eq 0) { throw "gate probe: a failing test did not fail" }
-          & $T --results out\sld_tests-windows.jsonl | Tee-Object out\sld_tests-windows.txt
-          if ($LASTEXITCODE -ne 0) { throw "sld_tests failed" }
-          & $J --results out\sld_juce_tests-windows.jsonl | Tee-Object out\sld_juce_tests-windows.txt
-          if ($LASTEXITCODE -ne 0) { throw "sld_juce_tests failed" }
-          Write-Output "::group::machine-readable results (JSONL)"; Get-Content out\sld_tests-windows.jsonl, out\sld_juce_tests-windows.jsonl; Write-Output "::endgroup::"
+          "gate probe: a failing test fails the step (exit $probe)"
+          exit 0   # the probe's intended non-zero $LASTEXITCODE must not become this step's exit code (pwsh ends with it)
+      # WO-L2 (VP-1 C6): the test step runs ONLY the suites; suite-end is its last action (see the linux job)
+      - name: Test suite (VP-1 C6)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          "VP1|PROV|$(git rev-parse HEAD)|$env:GITHUB_RUN_ID|$env:GITHUB_RUN_ATTEMPT"
+          $T = (Get-ChildItem build -Recurse -Filter sld_tests.exe | Select-Object -First 1).FullName
+          $J = (Get-ChildItem build -Recurse -Filter sld_juce_tests.exe | Select-Object -First 1).FullName
+          $env:SLD_VP1_JOB = 'windows'
+          & $T --results out\sld_tests-windows.jsonl | Tee-Object out\sld_tests-windows.txt; $rcT = $LASTEXITCODE
+          & $J --results out\sld_juce_tests-windows.jsonl | Tee-Object out\sld_juce_tests-windows.txt; $rcJ = $LASTEXITCODE
+          Remove-Item Env:SLD_VP1_JOB
+          Write-Output "::group::machine-readable results (JSONL)"; Get-Content out\sld_tests-windows.jsonl, out\sld_juce_tests-windows.jsonl -ErrorAction SilentlyContinue; Write-Output "::endgroup::"
+          if ($rcT -ne 0 -or $rcJ -ne 0) { Write-Output "::error::tests failed (sld_tests exit $rcT, sld_juce_tests exit $rcJ)" }
+          python library\tests\ci\vp1_suite_end.py windows "out\sld_tests-windows.txt:$rcT" "out\sld_juce_tests-windows.txt:$rcJ"
+          $se = $LASTEXITCODE
+          if ($rcT -ne 0 -or $rcJ -ne 0 -or $se -ne 0) { exit 1 }
+      - name: Checks after the suite (BenchGates, real volumes, imports, shell, corpus, benchmark budgets)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $T = (Get-ChildItem build -Recurse -Filter sld_tests.exe | Select-Object -First 1).FullName
+          $J = (Get-ChildItem build -Recurse -Filter sld_juce_tests.exe | Select-Object -First 1).FullName
+          # WO-L2 A2: BenchGates (P1a-Check.ps1) on the same fixture matrix, under Windows PowerShell 5.1 as on the owner's PC
+          $fx = Join-Path $env:RUNNER_TEMP "benchgates-fixtures"
+          python library\tests\benchgates\fixtures.py --emit $fx
+          if ($LASTEXITCODE -ne 0) { throw "benchgates fixtures could not be written" }
+          powershell -NoProfile -ExecutionPolicy Bypass -File library\tests\benchgates\Test-BenchGates.ps1 -Fixtures $fx | Tee-Object out\benchgates-contract-ps51.txt
+          if ($LASTEXITCODE -ne 0) { throw "BenchGates contract (Windows PowerShell 5.1) failed" }
+          python library\tests\benchgates\test_check_budgets.py | Tee-Object out\benchgates-contract-python-windows.txt
+          if ($LASTEXITCODE -ne 0) { throw "check_budgets.py contract failed" }
           # N19 §6 D: real FAT32 and exFAT volumes (small VHDs) - writable roots on them are refused, untouched
           $vf = Join-Path $env:RUNNER_TEMP "fat32.vhdx"; $ve = Join-Path $env:RUNNER_TEMP "exfat.vhdx"
           @("create vdisk file=`"$vf`" maximum=128 type=expandable", "select vdisk file=`"$vf`"", "attach vdisk", "create partition primary", "format fs=fat32 quick label=SLDFAT", "assign letter=Q",
@@ -282,13 +364,17 @@ jobs:
           $bd = Join-Path $env:RUNNER_TEMP "bench"; New-Item -ItemType Directory -Force $bd | Out-Null
           & $B --exe $P --dir $bd --files 100000 --queries 200 > out\budgets-windows.json 2> out\budgets-windows-log.txt
           if ($LASTEXITCODE -ne 0) { Get-Content out\budgets-windows-log.txt; throw "sld_bench failed" }
+          # WO-L2 A: the checker's own exit code is printed, then decides the step (a non-zero exit fails it)
           python library\tools\check_budgets.py out\budgets-windows.json | Tee-Object out\budgets-windows.txt
-          if ($LASTEXITCODE -ne 0) { throw "budgets failed" }
+          $checkerExit = $LASTEXITCODE
+          Write-Output "CHECKER_EXIT=$checkerExit"
+          if ($checkerExit -ne 0) { throw "benchmark budgets failed (check_budgets.py exit $checkerExit)" }
           Remove-Item -Recurse -Force $bd
           if (-not (Select-String -Path out\shell-selftest-windows.json -Pattern 'Low integrity' -Quiet)) { throw "shell worker is not Low integrity" }
           Copy-Item "$sd\data\selftest\main-view.png" out\shell-main-view-windows.png
           "runner $env:ImageOS $env:ImageVersion`ncommit $env:GITHUB_SHA`nJUCE $env:JUCE_COMMIT`nVST3 $env:SLD_TEST_VST3" | Out-File out\TOOLCHAIN-windows.txt
       - name: File-write and socket monitor over a full session (Process Monitor) + negative control
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -336,6 +422,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "negative control: unexpected offences" }
           exit 0
       - name: N19 B controlled source-protection run (change journal + digests + Process Monitor)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -385,20 +472,29 @@ jobs:
           if ($ctl -ne 0) { throw "N19 B controls on the real evidence: a control was not caught" }
           if ($bun -ne 0) { throw "N19 B evidence bundle does not reproduce the verdict" }
       - name: P-1a portable package (the exe every test above ran against)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          # product sources are those of the approved candidate 10fea90 (only library/p1a and this step differ)
-          $base = Get-Content library\p1a\BASE-TREE-10fea90.txt | Where-Object { $_ -notmatch "`tlibrary/p1a$" }
-          $now = git ls-tree HEAD library/ | Where-Object { $_ -notmatch "`tlibrary/p1a$" }
-          if (Compare-Object $base $now) { Compare-Object $base $now | Out-Host; throw "product sources differ from 10fea90" }
+          # product sources are those of the approved candidate 10fea90 (only library/p1a and this step differ).
+          # library/eval (the WO-L1 evaluation harness, Python, not built into any binary: library/CMakeLists.txt lists
+          # its sources explicitly) is not a product source either, so it is excluded like library/p1a.
+          $base = Get-Content library\p1a\BASE-TREE-10fea90.txt | Where-Object { $_ -notmatch "`tlibrary/(p1a|eval)$" }
+          $now = git ls-tree HEAD library/ | Where-Object { $_ -notmatch "`tlibrary/(p1a|eval)$" }
+          # S0 (7 Dec, WO-L2 author ruling and engine Codex gate hr03): a package built here is ALWAYS a CI test build, never an
+          # owner package, whether or not the product sources equal 10fea90. No owner package is built in this repository: the
+          # accepted owner package (P-1a wrapper revision 2) was assembled in SamplerDudu and is frozen. Product orders (WO-L2,
+          # WO-L-D15, ...) change product sources by design; that is reported here, not treated as an error.
+          $diff = @(Compare-Object $base $now)
+          $same = $diff.Count -eq 0
+          if (-not $same) { $diff | Out-Host; Write-Host "::warning::product sources DIFFER from 10fea90: CI test build, NOT an owner package" }
           $P = (Get-ChildItem build -Recurse -Filter SampleLibraryDudu.exe | Select-Object -First 1).FullName
           $B = (Get-ChildItem build -Recurse -Filter sld_bench.exe | Select-Object -First 1).FullName
           $h = (Get-FileHash $P -Algorithm SHA256).Hash
           $hb = (Get-Content out\exe-sha256-at-build.txt).Trim()
           if ($h -ne $hb) { throw "the exe changed after it was built ($hb -> $h)" }
           $short = $env:GITHUB_SHA.Substring(0, 7)
-          $name = "SampleLibraryDudu-P1a-$short"
+          $name = "SampleLibraryDudu-P1a-$short-ci-test-build"
           $d = Join-Path $env:RUNNER_TEMP "p1a\$name"; New-Item -ItemType Directory -Force $d | Out-Null
           Copy-Item $P, $B $d
           Copy-Item "library\p1a\P1a-Check.ps1", "library\p1a\P1a-INSTRUCTIONS.txt", "library\p1a\Start Sample Library Dudu.cmd", "library\p1a\Run P-1a check.cmd" $d
@@ -406,36 +502,74 @@ jobs:
             $t = [IO.File]::ReadAllText($f.FullName) -replace "`r?`n", "`r`n"; [IO.File]::WriteAllText($f.FullName, $t, (New-Object Text.ASCIIEncoding)) }
           $cxx = (Get-ChildItem build\CMakeFiles -Recurse -Filter CMakeCXXCompiler.cmake | Select-Object -First 1 | Select-String 'set\(CMAKE_CXX_COMPILER_VERSION "' | Select-Object -First 1).Line
           $prov = @(
-            "product: Sample Library Dudu - portable Windows x64 build for the P-1a owner-PC trial (not an installer; not code-signed)",
+            "product: CI TEST BUILD of Sample Library Dudu - NOT an owner package, never for the owner PC (portable Windows x64; not an installer; not code-signed)",
             "exe_sha256: $h",
             "sld_bench_sha256: $((Get-FileHash $B -Algorithm SHA256).Hash)",
             "source_commit: $env:GITHUB_SHA",
-            "product_sources: identical to the approved candidate 10fea90e4410d4e2e434744db9d3c317c62260b3 (git ls-tree of library/ equal except library/p1a; checked in this step)",
+            $(if ($same) { "product_sources: identical to the approved candidate 10fea90e4410d4e2e434744db9d3c317c62260b3 (git ls-tree of library/ equal except library/p1a and library/eval; checked in this step); still a CI test build, NOT an owner package" } else { "product_sources: DIFFER from the approved candidate 10fea90e4410d4e2e434744db9d3c317c62260b3 (git ls-tree of library/ compared except library/p1a and library/eval; differences printed in the CI log of this step); CI test build, NOT an owner package" }),
             "ci_run: https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID (attempt $env:GITHUB_RUN_ATTEMPT), job windows",
             "built_with: runner $env:ImageOS $env:ImageVersion; $cxx; JUCE $env:JUCE_COMMIT; static MSVC runtime (no VC++ redistributable needed)",
             "tested: this exact file ran every Windows test of the run above (sld_tests, sld_juce_tests, selftest, selftest-quit, write monitors, N19 B session, 100k bench); SHA-256 at build = at packaging",
             "verify: PowerShell> Get-FileHash .\SampleLibraryDudu.exe -Algorithm SHA256   (must equal exe_sha256; the same value is printed in the CI log of the run above)")
           $prov | Out-File -Encoding ascii (Join-Path $d 'PROVENANCE.txt')
           $prov | Out-Host
-          # smoke test of the owner's script exactly as shipped (Windows PowerShell 5.1): verify, PC record, self-tests, evidence zip
-          $sm = Join-Path $env:RUNNER_TEMP "p1a-smoke\samples"; New-Item -ItemType Directory -Force $sm | Out-Null
-          python library/tools/make_selftest_wav.py $sm | Out-Null
-          powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $d 'P1a-Check.ps1') -Samples $sm -SkipBench -SkipGui | Tee-Object out\p1a-smoke.txt
-          if (-not (Select-String -Path out\p1a-smoke.txt -Pattern 'RESULT: CLEAN' -Quiet)) { throw "P-1a script smoke test did not end CLEAN" }
-          $ez = Get-ChildItem (Join-Path $d 'Trial\Evidence') -Filter 'P1a-evidence-*.zip'
-          if (-not $ez) { throw "P-1a script made no evidence zip" }
-          Copy-Item $ez.FullName out\p1a-smoke-evidence.zip
-          Remove-Item -Recurse -Force (Join-Path $d 'Trial')
           $sums = @(Get-ChildItem $d -File | Sort-Object Name | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash)  $($_.Name)" })
           $sums | Out-File -Encoding ascii (Join-Path $d 'SHA256SUMS.txt')
           Get-Content (Join-Path $d 'SHA256SUMS.txt') | Out-Host
-          New-Item -ItemType Directory -Force out\p1a | Out-Null
+          # the zips are staged outside out\ and published to out\p1a only after the smoke below ends CLEAN (hr11)
+          $po = Join-Path $env:RUNNER_TEMP 'p1a-out'; New-Item -ItemType Directory -Force $po | Out-Null
           # two zips with the same top folder (each under the Drive upload limit): the app package, and the benchmark add-on
           $stage = Join-Path $env:RUNNER_TEMP 'p1a-bench'; New-Item -ItemType Directory -Force (Join-Path $stage $name) | Out-Null
           Move-Item (Join-Path $d 'sld_bench.exe') (Join-Path $stage $name)
-          $zip = "out\p1a\$name.zip"; $bzip = "out\p1a\$name-bench-addon.zip"
+          $zip = Join-Path $po "$name.zip"; $bzip = Join-Path $po "$name-bench-addon.zip"
           Compress-Archive -Path $d -DestinationPath $zip -CompressionLevel Optimal
           Compress-Archive -Path (Join-Path $stage $name) -DestinationPath $bzip -CompressionLevel Optimal
+          # smoke test of the owner's script on the package exactly as shipped (Windows PowerShell 5.1): both zips are extracted into a
+          # fresh folder (same top folder, add-on second), and the controls and the smoke run there, after SHA256SUMS and the split
+          $xr = Join-Path $env:RUNNER_TEMP 'p1a-extract'; Expand-Archive $zip $xr; Expand-Archive $bzip $xr -Force
+          $x = Join-Path $xr $name
+          if (-not (Test-Path (Join-Path $x 'sld_bench.exe')) -or -not (Test-Path (Join-Path $x 'SHA256SUMS.txt'))) { throw "the two zips do not extract into one complete folder" }
+          foreach ($l in Get-Content (Join-Path $x 'SHA256SUMS.txt')) { $hh, $fn = $l -split '  ', 2; if ((Get-FileHash (Join-Path $x $fn) -Algorithm SHA256).Hash -ne $hh) { throw "SHA256SUMS mismatch after extraction: $fn" } }
+          $sm = Join-Path $env:RUNNER_TEMP "p1a-smoke\samples"; New-Item -ItemType Directory -Force $sm | Out-Null
+          python library/tools/make_selftest_wav.py $sm | Out-Null
+          # D4 (KR10), a known defect of the shipped wrapper revision 2: P1a-Check.ps1 keys its fingerprint rows by relative
+          # path in a hashtable and iterates $h.Rows.Keys. A top-level folder named "Keys" in the copy shadows the .Keys
+          # property (PowerShell resolves the entry first), so the compare iterates that row's value and reports
+          # "1 added, 1 removed": a false STOP (fail-safe; never a false CLEAN). The frozen script is not changed here.
+          # Control A pins the defect on a copy of the package; the main smoke below uses a layout without "Keys".
+          $dA = Join-Path $env:RUNNER_TEMP "p1a-d4\$name"; New-Item -ItemType Directory -Force $dA | Out-Null
+          Copy-Item (Join-Path $x '*') $dA
+          $cpA = Join-Path $env:RUNNER_TEMP "p1a-d4\copy"
+          powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $dA 'P1a-Check.ps1') -CopyFrom $sm -Samples $cpA -SkipBench -CiAutoCloseSeconds 10 -CiReopenAnswer y | Tee-Object out\p1a-d4-control.txt
+          $rcA = $LASTEXITCODE
+          if ($rcA -ne 1) { throw "D4 control: expected exit 1 (STOP) from the script, got $rcA" }
+          $privA = @(Get-ChildItem (Join-Path $dA 'Trial\Evidence') -Directory -Filter '*-private-not-for-sharing' | ForEach-Object { Get-Content (Join-Path $_.FullName 'copy-changes-with-names.txt') })
+          $privA | Tee-Object -Append out\p1a-d4-control.txt
+          $fA = @(Get-ChildItem $cpA -Recurse -Force | ForEach-Object { "$($_.Attributes)|$($_.CreationTimeUtc.Ticks)|$($_.LastWriteTimeUtc.Ticks)|$($_.FullName.Substring($cpA.Length))" })
+          $fA | Tee-Object -Append out\p1a-d4-control.txt
+          $keysDir = Get-Item (Join-Path $cpA 'Keys')
+          $shadow = "dir|$([int]$keysDir.Attributes)|$($keysDir.CreationTimeUtc.Ticks)"
+          if (-not (Select-String -Path out\p1a-d4-control.txt -Pattern 'RESULT: STOP - fingerprint after: the disposable copy CHANGED: 0 changed, 1 added, 1 removed' -SimpleMatch -Quiet)) {
+            throw "D4 control: expected the known false STOP; if the script now ends CLEAN, D4 is fixed - update this control" }
+          if (($privA -join "`n") -ne "added $shadow`nremoved $shadow") { throw "D4 control: the STOP is not the Keys-shadowing pattern ($shadow); investigate as a real change in the copy" }
+          "D4 control: false STOP reproduced exactly; mechanism confirmed (compared key = the 'Keys' row value $shadow)" | Tee-Object -Append out\p1a-d4-control.txt
+          # main smoke: the same tone, copied from its own folder, so the copy has no top-level "Keys" entry
+          $cp = Join-Path $env:RUNNER_TEMP "p1a-smoke\copy"
+          powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $x 'P1a-Check.ps1') -CopyFrom (Join-Path $sm 'Keys') -Samples $cp -SkipBench -CiAutoCloseSeconds 10 -CiReopenAnswer y | Tee-Object out\p1a-smoke.txt
+          $rcS = $LASTEXITCODE
+          if ($rcS -ne 0 -or -not (Select-String -Path out\p1a-smoke.txt -Pattern 'RESULT: CLEAN' -Quiet)) {
+            "P-1a smoke: script exit code $rcS (CLEAN must exit 0)" | Tee-Object -Append out\p1a-smoke.txt
+            # CI data is synthetic, so the private (unredacted) evidence may be shown to diagnose the STOP
+            Get-ChildItem (Join-Path $x 'Trial\Evidence') -Directory -Filter '*-private-not-for-sharing' | ForEach-Object {
+              Get-ChildItem $_.FullName -Recurse -File | ForEach-Object { "----- $($_.Name)"; Get-Content $_.FullName } } | Tee-Object out\p1a-smoke-private.txt
+            Get-ChildItem $cp -Recurse -Force | ForEach-Object { "$($_.FullName)  $($_.Attributes)  created $($_.CreationTimeUtc.ToString('o'))  written $($_.LastWriteTimeUtc.ToString('o'))" } | Tee-Object -Append out\p1a-smoke-private.txt
+            throw "P-1a script smoke test did not end CLEAN" }
+          $ez = Get-ChildItem (Join-Path $x 'Trial\Evidence') -Filter 'P1a-evidence-*.zip'
+          if (-not $ez) { throw "P-1a script made no evidence zip" }
+          Copy-Item $ez.FullName out\p1a-smoke-evidence.zip
+          # the smoke ended CLEAN: publish the two zips and their hashes
+          New-Item -ItemType Directory -Force out\p1a | Out-Null
+          Copy-Item $zip, $bzip out\p1a; $zip = "out\p1a\$name.zip"; $bzip = "out\p1a\$name-bench-addon.zip"
           foreach ($z in $zip, $bzip) { "package $(Split-Path $z -Leaf) $((Get-Item $z).Length) bytes sha256 $((Get-FileHash $z -Algorithm SHA256).Hash)" | Tee-Object -Append out\p1a\PACKAGE.txt }
           "exe sha256 $h" | Tee-Object -Append out\p1a\PACKAGE.txt
           foreach ($z in $zip, $bzip) {
