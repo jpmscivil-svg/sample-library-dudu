@@ -1,0 +1,87 @@
+# WO-L-D15 (first-start lock) verification plan, spec v1.6 §4. READ-ONLY: no pushes, no branch publication, no release;
+# receipts are uploaded as Actions artifacts. The windows job is the J-W plan; the linux job runs the same items on a
+# GitHub runner as supporting evidence (the J-L plan is the observer's own runner).
+# Trials T1-T4 build a mutant of library/app/AppModel.cpp on a THROWAWAY local branch (mutant-Tn, never pushed) with
+# library/tests/d15/make_mutant.py; each is paired with the unmutated control run of the same check in the same job.
+name: library-d15
+on:
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency: { group: "library-d15-${{ github.ref }}", cancel-in-progress: true }
+
+jobs:
+  plan:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { job: J-W, os: windows-2022 }
+          - { job: J-L-gh, os: ubuntu-24.04 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    defaults: { run: { shell: bash } }
+    env:
+      JOB: ${{ matrix.job }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false, ref: "${{ github.event.pull_request.head.sha || github.sha }}" }   # the exact candidate commit
+      - name: Build the candidate (sld_tests, no JUCE)
+        run: |
+          set -e
+          cmake -S library -B build -DCMAKE_BUILD_TYPE=Release -DSLD_WITH_JUCE=OFF
+          cmake --build build --config Release --target sld_tests -j4
+          mkdir -p out
+          echo "CAND=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          T=$(find build -type f \( -name sld_tests -o -name sld_tests.exe \) | head -1)
+          echo "T=$T" >> "$GITHUB_ENV"
+          { echo "job $JOB"; echo "runner $ImageOS $ImageVersion"; echo "candidate $(git rev-parse HEAD)"; echo "user $(id -un 2>/dev/null || whoami)"; } | tee out/receipt-header.txt
+      - name: Checks on the candidate (C1 x25 under load, C2a/C2b/C2c x10, C5-exec, C6, C7a, C7b, C8)
+        run: |
+          set -uo pipefail
+          R=out/receipt-$JOB.txt; : > "$R"; bad=0
+          one () {  # one numbered run line: <item> <run label> <filter> [env...]
+            local item="$1" label="$2" filter="$3"; shift 3
+            local f="out/$item-$label.jsonl"
+            env "$@" "$T" --filter "$filter" --results "$f" > "out/$item-$label.txt" 2>&1; local rc=$?
+            local n=$(grep -c '"pass":true' "$f" 2>/dev/null || true)
+            if [ $rc -eq 0 ] && [ "${n:-0}" -ge 1 ]; then echo "$JOB $item run $label: PASS" | tee -a "$R"; else echo "$JOB $item run $label: FAIL (exit $rc)" | tee -a "$R"; bad=1; cat "out/$item-$label.txt"; fi
+          }
+          for i in $(seq -w 1 25); do one C1 "$i/25" "D15.C1_" SLD_D15_LOAD=1 SLD_D15_C1_ROUNDS=8; done
+          for item in C2a C2b C2c; do for i in $(seq -w 1 10); do one "$item" "$i/10" "D15.${item}_" SLD_D15_C2_ROUNDS=1; done; done
+          for item in C5exec C6 C7a C7b C8; do one "$item" "1/1" "D15.${item}_" SLD_D15_C2_ROUNDS=1; done
+          echo "candidate checks: $([ $bad -eq 0 ] && echo all PASS || echo FAILURES)" | tee -a "$R"
+          exit $bad
+      - name: Trials T1-T4 (mutants on throwaway local branches; paired controls = the candidate runs above)
+        if: always()
+        run: |
+          set -uo pipefail
+          R=out/receipt-$JOB.txt; bad=0
+          git config user.email "ci@invalid"; git config user.name "ci"
+          trial () {  # <T> <item> <filter> <rounds env>
+            local t="$1" item="$2" filter="$3" envs="$4"
+            local control=$(grep -E "^$JOB $item run [0-9]+/" "$R" | head -1 | grep -c ': PASS' || true)
+            git checkout -q -B "mutant-$t" "$CAND"
+            if ! python3 library/tests/d15/make_mutant.py "$t" library/app/AppModel.cpp; then echo "$JOB $t: not_executed (mutant not applied)" | tee -a "$R"; bad=1; git checkout -q -- .; return; fi
+            if ! cmake --build build --config Release --target sld_tests -j4 > "out/$t-build.txt" 2>&1; then echo "$JOB $t: not_executed (mutant build failed)" | tee -a "$R"; bad=1; git checkout -q -- .; return; fi
+            env $envs "$T" --filter "$filter" --results "out/$t-mutant.jsonl" > "out/$t-mutant.txt" 2>&1; local rc=$?
+            local detected=no
+            if [ $rc -ne 0 ] && grep -q '"pass":false' "out/$t-mutant.jsonl"; then detected=yes; fi
+            echo "$JOB $t: mutant $([ $detected = yes ] && echo 'FAILED as expected' || echo 'NOT detected') on $item; control $item on the candidate: $([ "$control" = 1 ] && echo PASS || echo 'not PASS')" | tee -a "$R"
+            grep -o '"notes":{[^}]*}' "out/$t-mutant.jsonl" | head -3 | cut -c1-600 | sed "s/^/    $t /" | tee -a "$R"
+            if [ $detected != yes ] || [ "$control" != 1 ]; then bad=1; fi
+            git checkout -q -- .
+          }
+          trial T1 C1 "D15.C1_" "SLD_D15_C1_ROUNDS=8"
+          trial T2 C7a "D15.C7a_" "SLD_D15_C2_ROUNDS=1"
+          trial T3 C5exec "D15.C5exec_" "SLD_D15_C2_ROUNDS=1"
+          trial T4 C7b "D15.C7b_" "SLD_D15_C2_ROUNDS=1"
+          git checkout -q --detach "$CAND"
+          echo "trials: $([ $bad -eq 0 ] && echo all detected with passing controls || echo 'NOT all detected / controls')" | tee -a "$R"
+          cat out/receipt-header.txt "$R"
+          exit $bad
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "d15-${{ matrix.job }}", path: out }

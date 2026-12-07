@@ -216,11 +216,50 @@ class StoreLock
 {
 public:
     static std::unique_ptr<StoreLock> acquire (const std::string& dbPath, std::string& error);
+    // WO-L-D15: a first start creates the database file EMPTY (exclusively, never through a link) so the lock can be
+    // taken on it before anything is written into the store; false (with the reason) if it exists or cannot be created
+    static bool createEmpty (const std::string& dbPath, std::string& error);
     ~StoreLock();
     StoreLock (const StoreLock&) = delete;
     StoreLock& operator= (const StoreLock&) = delete;
 private:
     StoreLock() = default;
+    std::intptr_t native_ = -1;
+};
+
+// WO-L-D15: one session per DATA FOLDER, from before the first byte is written into it until the session ends. The lock
+// lives on an empty artefact file directly in the data folder (kName; nothing is ever written into it). It is taken
+// fail-immediately (Windows LockFileEx on a handle that is not inheritable; POSIX flock on a close-on-exec descriptor),
+// so it is released when the process ends, including a crash, and never shared with a child process.
+// acquire() first opens an existing artefact; only if there is none does it create one exclusively (an artefact
+// created meanwhile by another starter is opened instead). It never deletes or writes the artefact.
+class DataFolderLock
+{
+public:
+    static constexpr const char* kName = "library-session.lock";
+    enum class Outcome
+    {
+        Held,           // this process holds the lock
+        InUse,          // the artefact exists and another process holds its lock
+        CannotOpen,     // the artefact exists but cannot be opened (or is not a plain file)
+        CannotCreate,   // there is no artefact and creating one failed clearly (no permission, read-only, disk full)
+        Indeterminate   // any other failure: never treated as "absent"
+    };
+    struct Result
+    {
+        Outcome outcome = Outcome::Indeterminate;
+        std::string detail;
+        std::unique_ptr<DataFolderLock> lock;      // set when Held
+    };
+    // op (optional) is told every operation in order: artefact_open, artefact_create, artefact_create_failed,
+    // data_lock_attempt, data_lock_held, data_lock_refused (WO-L-D15 C1 operation log; tests only)
+    static Result acquire (const std::string& dataDir, const std::function<void (const char*)>& op = {});
+    ~DataFolderLock();
+    DataFolderLock (const DataFolderLock&) = delete;
+    DataFolderLock& operator= (const DataFolderLock&) = delete;
+    static bool testForceCreateFailure;           // tests only (C2c): creating the artefact fails as "no permission"
+private:
+    DataFolderLock() = default;
     std::intptr_t native_ = -1;
 };
 

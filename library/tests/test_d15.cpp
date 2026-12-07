@@ -1,0 +1,483 @@
+// WO-L-D15 (spec v1.6): one session from the very first write - the first-start lock. Two starts on the same data folder
+// are serialised by a data-folder lock taken before anything is written into the folder; a first start creates
+// userdata.sqlite empty and takes StoreLock on it before any store write; the data-folder lock is held for the whole
+// session. Every child below is a separate process ("<selfExe> --child d15-start ..."): the product's test seams
+// (AppModel::testOpLog, AppModel::testStartPause, DataFolderLock::testForceCreateFailure; all inert unless set) record
+// each child's operations in order and pause it at named points. Nobody lists the data folder to judge the order.
+//
+// Environment (the J-W / J-L plans; defaults keep the ordinary suite short):
+//   SLD_D15_C1_ROUNDS  rounds per C1 test run (default 8: rounds 1-4 missing folder, 5-8 existing empty folder)
+//   SLD_D15_C2_ROUNDS  rounds per C2a / C2b / C2c check (default 2; the J-W plan uses 10)
+//   SLD_D15_LOAD=1     CPU load (one busy thread per core) while C1 runs
+#include "ScanFixtures.h"
+#include "AppModel.h"
+#include "Diagnose.h"
+#include "store/Db.h"
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <fstream>
+#include <thread>
+#include <vector>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
+using namespace scanfx;
+namespace
+{
+const std::string kExe = SLD_TEST_WORKER_EXE;
+const char* kInUse = "user data in use by another instance";
+const char* kLockFileMsg = "lock file (library-session.lock) in the data folder cannot be opened";
+const char* kN17Msg = "user data unreadable: database_missing";
+const char* kUnwritableMsg = "user data: sidecar_create_failed-wal";
+
+int envInt (const char* name, int dflt)
+{
+    const char* v = std::getenv (name);
+    if (! v || ! *v) return dflt;
+    const int n = std::atoi (v);
+    return n > 0 ? n : dflt;
+}
+std::string readAll (const fsys::path& p) { std::ifstream f (p, std::ios::binary); return std::string ((std::istreambuf_iterator<char> (f)), {}); }
+std::vector<std::string> lines (const fsys::path& p)
+{
+    std::vector<std::string> v; std::ifstream f (p); std::string l;
+    while (std::getline (f, l)) if (! l.empty()) v.push_back (l);
+    return v;
+}
+bool waitFor (const fsys::path& p, int ms)
+{
+    for (int i = 0; i < ms / 5; ++i) { std::error_code ec; if (fsys::exists (p, ec)) return true; std::this_thread::sleep_for (std::chrono::milliseconds (5)); }
+    std::error_code ec; return fsys::exists (p, ec);
+}
+void touch (const fsys::path& p, const std::string& text = "x")
+{
+    const auto tmp = p.string() + ".tmp";
+    { std::ofstream f (tmp, std::ios::binary); f << text; }
+    std::error_code ec; fsys::rename (tmp, p, ec);              // appears complete
+}
+std::string join (const std::vector<std::string>& v) { std::string s; for (auto& x : v) s += (s.empty() ? "" : ",") + x; return s; }
+
+// ---- child process side
+int d15Child (int argc, char** argv);
+int (*prevD15Child) (int, char**) = nullptr;
+struct InstallD15Child { InstallD15Child() { prevD15Child = sldt::childEntry; sldt::childEntry = &d15Child; } } installD15Child;
+
+// d15-start <data> <ctl> <name> [go] [pause:<point>]... [force-create-fail]
+//   writes <ctl>/<name>.ops (one operation per line, in order) and <ctl>/<name>.result ("opened" or "refused: ...");
+//   at a pause point writes <ctl>/<name>.at-<point> and waits for <ctl>/<name>.go-<point>; an opened session writes
+//   <ctl>/<name>.live and is held until <ctl>/<name>.release (or <ctl>/release) exists (bounded).
+// d15-probe <data> <out>: the lock probe - tries the data-folder lock fail-immediately; writes held / in_use / other
+int d15Child (int argc, char** argv)
+{
+    if (argc >= 5 && std::string (argv[2]) == "d15-probe")
+    {
+        auto r = store::DataFolderLock::acquire (argv[3]);
+        const char* o = r.outcome == store::DataFolderLock::Outcome::Held ? "held" : r.outcome == store::DataFolderLock::Outcome::InUse ? "in_use" : "other";
+        touch (argv[4], std::string (o) + " " + r.detail);
+        return 0;
+    }
+    if (argc >= 6 && std::string (argv[2]) == "d15-start")
+    {
+        const std::string data = argv[3]; const fsys::path ctl (argv[4]); const std::string name = argv[5];
+        bool waitGo = false; std::vector<std::string> pauses;
+        for (int i = 6; i < argc; ++i)
+        {
+            const std::string a = argv[i];
+            if (a == "go") waitGo = true;
+            else if (a.rfind ("pause:", 0) == 0) pauses.push_back (a.substr (6));
+            else if (a == "force-create-fail") store::DataFolderLock::testForceCreateFailure = true;
+        }
+        auto ops = std::make_shared<std::ofstream> (ctl / (name + ".ops"), std::ios::binary | std::ios::app);
+        app::AppModel::testOpLog = [ops] (const char* what) { *ops << what << "\n"; ops->flush(); };
+        app::AppModel::testStartPause = [&] (const char* point)
+        {
+            if (std::find (pauses.begin(), pauses.end(), std::string (point)) == pauses.end()) return;
+            touch (ctl / (name + ".at-" + point));
+            waitFor (ctl / (name + ".go-" + point), 120000);
+        };
+        if (waitGo) waitFor (ctl / "go", 30000);
+        app::AppModel m; std::string err;
+        if (! m.open (data, kExe, err)) { touch (ctl / (name + ".result"), "refused: " + err); return 10; }
+        touch (ctl / (name + ".result"), "opened");
+        touch (ctl / (name + ".live"));
+        for (int i = 0; i < 24000; ++i)
+        {
+            std::error_code ec;
+            if (fsys::exists (ctl / (name + ".release"), ec) || fsys::exists (ctl / "release", ec)) break;
+            std::this_thread::sleep_for (std::chrono::milliseconds (5));
+        }
+        const bool closed = m.close();
+        touch (ctl / (name + ".closed"), closed ? "closed" : "close incomplete");
+        return closed ? 0 : 11;
+    }
+    return prevD15Child ? prevD15Child (argc, argv) : 64;
+}
+
+// ---- parent side
+std::string childCmd (const std::vector<std::string>& args)
+{
+    std::string cmd = "\"" + sldt::selfExe + "\" --child";
+    for (auto& a : args) cmd += " \"" + a + "\"";
+#ifdef _WIN32
+    cmd = "\"" + cmd + "\"";
+#else
+    cmd += " 2>/dev/null";
+#endif
+    return cmd;
+}
+struct Child
+{
+    std::thread t; int rc = -1;
+    void start (const std::vector<std::string>& args) { const auto cmd = childCmd (args); t = std::thread ([this, cmd] { rc = std::system (cmd.c_str()); }); }
+    void join() { if (t.joinable()) t.join(); }
+    ~Child() { join(); }
+};
+std::string probe (const fsys::path& data, const fsys::path& out)
+{
+    const int rc = std::system (childCmd ({ "d15-probe", s8 (data), s8 (out) }).c_str());
+    (void) rc;
+    const auto s = readAll (out);
+    return s.substr (0, s.find (' '));
+}
+// a short in-process session on the folder afterwards: the library is healthy and opens (and closes) normally
+bool healthyAfter (const fsys::path& data)
+{
+    const auto d = app::diagnose (s8 (data));
+    if (! d.healthy) { sldt::note ("unhealthy", d.json.substr (0, 300)); return false; }
+    app::AppModel m; std::string err;
+    if (! m.open (s8 (data), kExe, err)) { sldt::note ("reopen_refused", err); return false; }
+    return m.close();
+}
+size_t indexOf (const std::vector<std::string>& ops, const std::string& op)
+{
+    for (size_t i = 0; i < ops.size(); ++i) if (ops[i] == op) return i;
+    return std::string::npos;
+}
+// C1 prefix rule: up to and including the first data-folder lock RESULT only folder creation, the artefact and the lock attempt
+bool prefixOk (const std::vector<std::string>& ops)
+{
+    for (auto& o : ops)
+    {
+        if (o == "data_lock_held" || o == "data_lock_refused") return true;
+        if (o != "create_folder" && o != "artefact_open" && o != "artefact_create" && o != "data_lock_attempt") return false;
+    }
+    return false;                                        // no lock result at all
+}
+// C1-order: every store write comes after this child holds BOTH the data-folder lock and StoreLock (whatever the outcome);
+// creating the empty database file (to take StoreLock on it) comes after the data-folder lock
+bool writeOrderOk (const std::vector<std::string>& ops)
+{
+    bool folder = false, store = false;
+    for (auto& o : ops)
+    {
+        if (o == "data_lock_held") folder = true;
+        else if (o == "store_lock_held") store = true;
+        else if (o == "store_write" && ! (folder && store)) return false;
+        else if (o == "store_file_create" && ! folder) return false;
+    }
+    return true;
+}
+bool loserTraceOk (const std::vector<std::string>& ops) { return ! ops.empty() && ops.back() == "data_lock_refused" && indexOf (ops, "data_lock_refused") == ops.size() - 1; }
+
+struct Load
+{
+    std::atomic<bool> stop { false }; std::vector<std::thread> t;
+    explicit Load (bool on) { if (on) for (unsigned i = 0; i < std::max (1u, std::thread::hardware_concurrency()); ++i) t.emplace_back ([this] { volatile unsigned long x = 0; while (! stop.load()) ++x; }); }
+    ~Load() { stop = true; for (auto& x : t) x.join(); }
+};
+
+// can this process actually be kept from creating files by permissions? (not as root on POSIX)
+bool permissionsEnforced (const fsys::path& dir);
+void makeReadOnly (const fsys::path& dir, bool ro)
+{
+#ifdef _WIN32
+    const std::string cmd = ro ? "icacls \"" + s8 (dir) + "\" /deny *S-1-1-0:(WD,AD) >NUL 2>&1" : "icacls \"" + s8 (dir) + "\" /remove:d *S-1-1-0 >NUL 2>&1";
+    const int rc = std::system (("\"" + cmd + "\"").c_str()); (void) rc;
+#else
+    std::error_code ec;
+    fsys::permissions (dir, ro ? (fsys::perms::owner_read | fsys::perms::owner_exec | fsys::perms::group_read | fsys::perms::group_exec | fsys::perms::others_read | fsys::perms::others_exec)
+                               : fsys::perms::owner_all | fsys::perms::group_read | fsys::perms::group_exec | fsys::perms::others_read | fsys::perms::others_exec, ec);
+#endif
+}
+bool permissionsEnforced (const fsys::path& dir)
+{
+    const auto t = dir / "probe-ro-check";
+    fsys::create_directories (t);
+    makeReadOnly (t, true);
+    bool created = false;
+    { std::ofstream f (t / "x", std::ios::binary); created = (bool) f; }
+    makeReadOnly (t, false);
+    std::error_code ec; fsys::remove_all (t, ec);
+    return ! created;
+}
+std::vector<std::string> listing (const fsys::path& p)
+{
+    std::vector<std::string> v; std::error_code ec;
+    for (auto it = fsys::recursive_directory_iterator (p, ec); ! ec && it != fsys::recursive_directory_iterator(); it.increment (ec)) v.push_back (s8 (fsys::relative (it->path(), p)));
+    std::sort (v.begin(), v.end());
+    return v;
+}
+} // namespace
+
+// C1: two first starts per round; exactly one opens and holds the session until the other has tried; the other is refused
+// with "in use by another instance". Both traces: lock-only prefix, C1-order; the loser's trace ends at its refused lock.
+TEST (D15, C1_TwoFirstStartsExactlyOneOpens)
+{
+    const int rounds = envInt ("SLD_D15_C1_ROUNDS", 8);
+    Load load (std::getenv ("SLD_D15_LOAD") && std::string (std::getenv ("SLD_D15_LOAD")) == "1");
+    int pass = 0;
+    for (int round = 0; round < rounds; ++round)
+    {
+        const bool missing = (round % 8) < 4;           // rounds 1-4 missing folder, 5-8 existing empty folder
+        const auto base = fsys::path (sldt::tempDir ("d15-c1")), data = base / "Data", ctl = base / "ctl";
+        fsys::create_directories (ctl);
+        if (! missing) fsys::create_directories (data);
+        {
+            Child a, b;
+            a.start ({ "d15-start", s8 (data), s8 (ctl), "a", "go" });
+            b.start ({ "d15-start", s8 (data), s8 (ctl), "b", "go" });
+            std::this_thread::sleep_for (std::chrono::milliseconds (300));
+            touch (ctl / "go");
+            const bool ra = waitFor (ctl / "a.result", 60000), rb = waitFor (ctl / "b.result", 60000);
+            touch (ctl / "release");                     // the contender has tried: the winner may end its session
+            a.join(); b.join();
+            CHECK (ra && rb);
+        }
+        const std::string resA = readAll (ctl / "a.result"), resB = readAll (ctl / "b.result");
+        const auto opsA = lines (ctl / "a.ops"), opsB = lines (ctl / "b.ops");
+        const std::string tag = "round " + std::to_string (round + 1) + (missing ? " (missing folder)" : " (empty folder)");
+        // C1-order and the prefix rule: evaluated from BOTH traces, whatever the outcome
+        const bool orderA = writeOrderOk (opsA), orderB = writeOrderOk (opsB);
+        if (! orderA || ! orderB) sldt::note ("c1_order_failed", tag + " a=[" + join (opsA) + "] b=[" + join (opsB) + "]");
+        CHECK (orderA); CHECK (orderB);
+        const bool prefA = prefixOk (opsA), prefB = prefixOk (opsB);
+        if (! prefA || ! prefB) sldt::note ("c1_prefix_failed", tag + " a=[" + join (opsA) + "] b=[" + join (opsB) + "]");
+        CHECK (prefA); CHECK (prefB);
+        // outcomes: exactly one opened, the other refused with the contention message
+        const bool aWon = resA == "opened", bWon = resB == "opened";
+        const std::string& loserRes = aWon ? resB : resA;
+        const auto& loserOps = aWon ? opsB : opsA;
+        const bool one = aWon != bWon;
+        const bool loserMsg = loserRes.find (kInUse) != std::string::npos;
+        if (! one || ! loserMsg) sldt::note ("c1_outcome", tag + " a='" + resA.substr (0, 160) + "' b='" + resB.substr (0, 160) + "'");
+        CHECK (one); CHECK (loserMsg);
+        const bool loserEnd = loserTraceOk (loserOps);
+        if (! loserEnd) sldt::note ("c1_loser_trace", tag + " [" + join (loserOps) + "]");
+        CHECK (loserEnd);
+        const bool healthy = healthyAfter (data);
+        CHECK (healthy);
+        if (orderA && orderB && prefA && prefB && one && loserMsg && loserEnd && healthy) ++pass;
+    }
+    sldt::note ("rounds", std::to_string (pass) + " of " + std::to_string (rounds) + " passed");
+}
+
+namespace
+{
+// C2a / C2b: a first starter paused at `point`; a fresh launcher started then is refused with "in use by another instance";
+// the paused starter then completes and its session is healthy
+void handoff (const char* point, const char* tag)
+{
+    const int rounds = envInt ("SLD_D15_C2_ROUNDS", 2);
+    int pass = 0;
+    for (int round = 0; round < rounds; ++round)
+    {
+        const auto base = fsys::path (sldt::tempDir (tag)), data = base / "Data", ctl = base / "ctl";
+        fsys::create_directories (ctl);
+        Child a;
+        a.start ({ "d15-start", s8 (data), s8 (ctl), "a", std::string ("pause:") + point });
+        const bool paused = waitFor (ctl / (std::string ("a.at-") + point), 60000);
+        CHECK (paused);
+        {
+            Child b;
+            b.start ({ "d15-start", s8 (data), s8 (ctl), "b" });
+            b.join();
+        }
+        const std::string resB = readAll (ctl / "b.result");
+        const auto opsB = lines (ctl / "b.ops");
+        const bool refused = resB.find (kInUse) != std::string::npos;
+        if (! refused) sldt::note ("fresh_launcher", "round " + std::to_string (round + 1) + ": " + resB.substr (0, 200));
+        CHECK (refused);
+        CHECK (loserTraceOk (opsB));
+        touch (ctl / (std::string ("a.go-") + point));
+        const bool live = waitFor (ctl / "a.result", 60000) && readAll (ctl / "a.result") == "opened";
+        if (! live) sldt::note ("paused_starter", readAll (ctl / "a.result").substr (0, 200));
+        CHECK (live);
+        const auto opsA = lines (ctl / "a.ops");
+        CHECK (writeOrderOk (opsA)); CHECK (prefixOk (opsA));
+        touch (ctl / "release");
+        a.join();
+        CHECK (readAll (ctl / "a.closed") == "closed");
+        const bool healthy = healthyAfter (data);
+        CHECK (healthy);
+        if (paused && refused && live && healthy) ++pass;
+    }
+    sldt::note ("rounds", std::to_string (pass) + " of " + std::to_string (rounds) + " passed");
+}
+} // namespace
+
+TEST (D15, C2a_LauncherRefusedWhileStoreCreatedBeforeStoreLock) { handoff ("after_store_created", "d15-c2a"); }
+TEST (D15, C2b_LauncherRefusedAfterStoreLockBeforeBootstrapCompletes) { handoff ("after_store_lock", "d15-c2b"); }
+
+// C2c: a fallback contender whose artefact creation is forced to fail is paused right after that failed creation; a normal
+// first starter runs to the C2a pause (database created, before StoreLock); the contender resumes and must re-observe:
+// refused with "in use by another instance", never StoreLock. The paused starter then completes, healthy.
+TEST (D15, C2c_StaleAbsenceNeverLeadsToTheFallback)
+{
+    const int rounds = envInt ("SLD_D15_C2_ROUNDS", 2);
+    int pass = 0;
+    for (int round = 0; round < rounds; ++round)
+    {
+        const auto base = fsys::path (sldt::tempDir ("d15-c2c")), data = base / "Data", ctl = base / "ctl";
+        fsys::create_directories (ctl); fsys::create_directories (data);
+        Child x, a;
+        x.start ({ "d15-start", s8 (data), s8 (ctl), "x", "force-create-fail", "pause:after_failed_create" });
+        const bool xPaused = waitFor (ctl / "x.at-after_failed_create", 60000);
+        CHECK (xPaused);
+        a.start ({ "d15-start", s8 (data), s8 (ctl), "a", "pause:after_store_created" });
+        const bool aPaused = waitFor (ctl / "a.at-after_store_created", 60000);
+        CHECK (aPaused);
+        touch (ctl / "x.go-after_failed_create");
+        x.join();
+        const std::string resX = readAll (ctl / "x.result");
+        const auto opsX = lines (ctl / "x.ops");
+        const bool refused = resX.find (kInUse) != std::string::npos;
+        const bool noStoreLock = indexOf (opsX, "store_lock_attempt") == std::string::npos && indexOf (opsX, "store_write") == std::string::npos;
+        if (! refused || ! noStoreLock) sldt::note ("contender", "round " + std::to_string (round + 1) + ": '" + resX.substr (0, 200) + "' [" + join (opsX) + "]");
+        CHECK (refused); CHECK (noStoreLock);
+        touch (ctl / "a.go-after_store_created");
+        const bool live = waitFor (ctl / "a.result", 60000) && readAll (ctl / "a.result") == "opened";
+        CHECK (live);
+        touch (ctl / "release");
+        a.join();
+        const bool healthy = healthyAfter (data);
+        CHECK (healthy);
+        if (xPaused && aPaused && refused && noStoreLock && live && healthy) ++pass;
+    }
+    sldt::note ("rounds", std::to_string (pass) + " of " + std::to_string (rounds) + " passed");
+}
+
+// C5-exec: a first start on a folder holding only a stale lock artefact opens normally (N17 ignores the artefact)
+TEST (D15, C5exec_StaleArtefactAloneIsAFirstStart)
+{
+    const auto base = fsys::path (sldt::tempDir ("d15-c5")), data = base / "Data";
+    writeFile (data / store::DataFolderLock::kName, "");
+    app::AppModel m; std::string err;
+    const bool ok = m.open (s8 (data), kExe, err);
+    if (! ok) sldt::note ("refused", err);
+    CHECK (ok);
+    CHECK (m.close());
+    std::error_code ec;
+    CHECK (fsys::exists (data / "userdata.sqlite", ec));
+}
+
+namespace
+{
+// C7: the lock probe (a separate process) tries the data-folder lock fail-immediately at the "session live" point
+void probeWhileLive (bool existingStore)
+{
+    const auto base = fsys::path (sldt::tempDir (existingStore ? "d15-c7b" : "d15-c7a")), data = base / "Data", ctl = base / "ctl";
+    fsys::create_directories (ctl);
+    if (existingStore)
+    {
+        app::AppModel m; std::string err;
+        CHECK (m.open (s8 (data), kExe, err));
+        CHECK (m.close());
+    }
+    Child a;
+    a.start ({ "d15-start", s8 (data), s8 (ctl), "a" });
+    const bool live = waitFor (ctl / "a.live", 60000);
+    CHECK (live);
+    const auto during = probe (data, ctl / "probe-during");
+    sldt::note ("probe_during_session", during);
+    CHECK_EQ (during, std::string ("in_use"));
+    touch (ctl / "release");
+    a.join();
+    const auto after = probe (data, ctl / "probe-after");          // control: the probe can take the lock once the session ended
+    sldt::note ("probe_after_session", after);
+    CHECK_EQ (after, std::string ("held"));
+}
+} // namespace
+
+TEST (D15, C7a_DataFolderLockHeldForAFirstStartSession) { probeWhileLive (false); }
+TEST (D15, C7b_DataFolderLockHeldForAnExistingStoreSession) { probeWhileLive (true); }
+
+// C6: an existing store, no lock artefact, a folder nothing can be created in: the start creates nothing and holds
+// StoreLock; a second start is refused with "in use by another instance"
+TEST (D15, C6_ReadOnlyFolderExistingStoreHoldsStoreLock)
+{
+    const auto base = fsys::path (sldt::tempDir ("d15-c6")), data = base / "Data", ctl = base / "ctl";
+    fsys::create_directories (ctl);
+    { app::AppModel m; std::string err; CHECK (m.open (s8 (data), kExe, err)); CHECK (m.close()); }
+    std::error_code ec; fsys::remove (data / store::DataFolderLock::kName, ec);
+    CHECK (! fsys::exists (data / store::DataFolderLock::kName, ec));
+    const bool real = permissionsEnforced (base);
+    sldt::note ("read_only_folder", real ? "real (permissions)" : "simulated (permissions not enforced for this user: artefact creation forced to fail by the test seam)");
+    const auto before = listing (data);
+    if (real) makeReadOnly (data, true);
+    Child a;
+    if (real) a.start ({ "d15-start", s8 (data), s8 (ctl), "a" }); else a.start ({ "d15-start", s8 (data), s8 (ctl), "a", "force-create-fail" });
+    const bool live = waitFor (ctl / "a.live", 60000);
+    if (! live) sldt::note ("first_start", readAll (ctl / "a.result").substr (0, 300));
+    CHECK (live);
+    const auto opsA = lines (ctl / "a.ops");
+    CHECK (indexOf (opsA, "store_lock_held") != std::string::npos);
+    CHECK (indexOf (opsA, "data_lock_held") == std::string::npos);
+    {
+        Child b;
+        if (real) b.start ({ "d15-start", s8 (data), s8 (ctl), "b" }); else b.start ({ "d15-start", s8 (data), s8 (ctl), "b", "force-create-fail" });
+        b.join();
+    }
+    const std::string resB = readAll (ctl / "b.result");
+    sldt::note ("second_start", resB.substr (0, 200));
+    CHECK (resB.find (kInUse) != std::string::npos);
+    touch (ctl / "release");
+    a.join();
+    if (real) makeReadOnly (data, false);
+    const auto after = listing (data);
+    if (before != after) sldt::note ("listing", "before [" + join (before) + "] after [" + join (after) + "]");
+    CHECK (before == after);                                        // created nothing
+}
+
+// C8: refusal messages without a store. A folder with neither userdata.sqlite nor the artefact, where nothing can be
+// created: non-empty -> the N17 message; empty -> the unwritable-folder first-start message; never the contention
+// message. An existing artefact that cannot be opened -> the lock-file message, no fallback.
+TEST (D15, C8_RefusalMessagesWithoutAStore)
+{
+    const auto base = fsys::path (sldt::tempDir ("d15-c8"));
+    const bool real = permissionsEnforced (base);
+    sldt::note ("read_only_folder", real ? "real (permissions)" : "simulated (artefact creation forced to fail by the test seam)");
+    auto start = [&] (const fsys::path& data) -> std::string
+    {
+        if (real) makeReadOnly (data, true); else store::DataFolderLock::testForceCreateFailure = true;
+        app::AppModel m; std::string err;
+        const bool ok = m.open (s8 (data), kExe, err);
+        if (real) makeReadOnly (data, false); else store::DataFolderLock::testForceCreateFailure = false;
+        return ok ? std::string ("opened") : err;
+    };
+    {
+        const auto data = base / "NonEmpty"; writeFile (data / "leftover.txt", "x");
+        const auto e = start (data);
+        sldt::note ("non_empty", e);
+        CHECK (e.rfind (kN17Msg, 0) == 0); CHECK (e.find (kInUse) == std::string::npos);
+    }
+    {
+        const auto data = base / "Empty"; fsys::create_directories (data);
+        const auto e = start (data);
+        sldt::note ("empty", e);
+        CHECK (e.rfind (kUnwritableMsg, 0) == 0); CHECK (e.find (kInUse) == std::string::npos);
+        CHECK (listing (data).empty());
+    }
+    {   // an artefact that exists but cannot be opened (a folder of that name): refused, never a fallback
+        const auto data = base / "Unopenable";
+        app::AppModel m0; std::string err0; CHECK (m0.open (s8 (data), kExe, err0)); CHECK (m0.close());   // an existing store too
+        std::error_code ec; fsys::remove (data / store::DataFolderLock::kName, ec);
+        fsys::create_directories (data / store::DataFolderLock::kName);
+        app::AppModel m; std::string err;
+        CHECK (! m.open (s8 (data), kExe, err));
+        sldt::note ("unopenable", err);
+        CHECK (err.find (kLockFileMsg) != std::string::npos); CHECK (err.find (kInUse) == std::string::npos);
+    }
+}

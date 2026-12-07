@@ -757,7 +757,130 @@ std::unique_ptr<StoreLock> StoreLock::acquire (const std::string& dbPath, std::s
     return l;
 }
 
+bool StoreLock::createEmpty (const std::string& dbPath, std::string& error)
+{
+#ifdef _WIN32
+    const int n = MultiByteToWideChar (CP_UTF8, 0, dbPath.c_str(), -1, nullptr, 0);
+    std::wstring w ((size_t) n, L'\0'); MultiByteToWideChar (CP_UTF8, 0, dbPath.c_str(), -1, w.data(), n);
+    HANDLE h = CreateFileW (w.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) { error = GetLastError() == ERROR_FILE_EXISTS ? "store_appeared_during_first_start" : "store_create_failed"; return false; }
+    CloseHandle (h);
+#else
+    const int fd = ::open (dbPath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) { error = errno == EEXIST ? "store_appeared_during_first_start" : "store_create_failed"; return false; }
+    ::close (fd);
+#endif
+    return true;
+}
+
 StoreLock::~StoreLock()
+{
+#ifdef _WIN32
+    if (native_ != -1) CloseHandle ((HANDLE) native_);   // closing the handle releases the lock
+#else
+    if (native_ >= 0) ::close ((int) native_);
+#endif
+}
+
+// ---- DataFolderLock (WO-L-D15)
+bool DataFolderLock::testForceCreateFailure = false;
+
+DataFolderLock::Result DataFolderLock::acquire (const std::string& dataDir, const std::function<void (const char*)>& op)
+{
+    auto log = [&] (const char* what) { if (op) op (what); };
+    Result res;
+    std::unique_ptr<DataFolderLock> l (new DataFolderLock());
+#ifdef _WIN32
+    std::string path = dataDir;
+    if (! path.empty() && path.back() != '\\' && path.back() != '/') path += '\\';
+    path += kName;
+    const int n = MultiByteToWideChar (CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+    std::wstring w ((size_t) n, L'\0'); MultiByteToWideChar (CP_UTF8, 0, path.c_str(), -1, w.data(), n);
+    HANDLE h = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 3 && h == INVALID_HANDLE_VALUE; ++attempt)
+    {
+        // an existing artefact (never through a link: the reparse point itself is opened and then refused)
+        h = CreateFileW (w.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (h != INVALID_HANDLE_VALUE)
+        {
+            BY_HANDLE_FILE_INFORMATION bi {};
+            if (! GetFileInformationByHandle (h, &bi) || (bi.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)))
+            { CloseHandle (h); res.outcome = Outcome::CannotOpen; res.detail = "the lock file is not a plain file"; return res; }
+            log ("artefact_open");
+            break;
+        }
+        const DWORD e = GetLastError();
+        if (e != ERROR_FILE_NOT_FOUND) { res.outcome = Outcome::CannotOpen; res.detail = "open error " + std::to_string (e); return res; }
+        if (testForceCreateFailure) { log ("artefact_create_failed"); res.outcome = Outcome::CannotCreate; res.detail = "create error (test)"; return res; }
+        h = CreateFileW (w.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_NEW,
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (h != INVALID_HANDLE_VALUE) { log ("artefact_create"); break; }
+        const DWORD c = GetLastError();
+        if (c == ERROR_FILE_EXISTS || c == ERROR_ALREADY_EXISTS) continue;      // created meanwhile by another starter: open it
+        log ("artefact_create_failed");
+        const bool clear = c == ERROR_ACCESS_DENIED || c == ERROR_WRITE_PROTECT || c == ERROR_DISK_FULL || c == ERROR_HANDLE_DISK_FULL;
+        res.outcome = clear ? Outcome::CannotCreate : Outcome::Indeterminate; res.detail = "create error " + std::to_string (c);
+        return res;
+    }
+    if (h == INVALID_HANDLE_VALUE) { res.outcome = Outcome::Indeterminate; res.detail = "the lock file kept changing"; return res; }
+    log ("data_lock_attempt");
+    OVERLAPPED ov {};
+    if (! LockFileEx (h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov))
+    {
+        const DWORD e = GetLastError();
+        CloseHandle (h);
+        log ("data_lock_refused");
+        res.outcome = e == ERROR_LOCK_VIOLATION || e == ERROR_IO_PENDING ? Outcome::InUse : Outcome::Indeterminate;
+        res.detail = e == ERROR_LOCK_VIOLATION || e == ERROR_IO_PENDING ? "data_folder_in_use" : "lock error " + std::to_string (e);
+        return res;
+    }
+    l->native_ = (std::intptr_t) h;
+#else
+    const std::string path = dataDir + (! dataDir.empty() && dataDir.back() == '/' ? "" : "/") + kName;
+    int fd = -1;
+    for (int attempt = 0; attempt < 3 && fd < 0; ++attempt)
+    {
+        // an existing artefact: never through a link, never blocking on a FIFO, a plain file only
+        fd = ::open (path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (fd >= 0)
+        {
+            struct stat st {};
+            if (::fstat (fd, &st) != 0 || ! S_ISREG (st.st_mode))
+            { ::close (fd); res.outcome = Outcome::CannotOpen; res.detail = "the lock file is not a plain file"; return res; }
+            log ("artefact_open");
+            break;
+        }
+        if (errno != ENOENT) { res.outcome = Outcome::CannotOpen; res.detail = std::strerror (errno); return res; }
+        if (testForceCreateFailure) { log ("artefact_create_failed"); res.outcome = Outcome::CannotCreate; res.detail = "Permission denied (test)"; return res; }
+        fd = ::open (path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0) { log ("artefact_create"); break; }
+        const int c = errno;
+        if (c == EEXIST) continue;                                            // created meanwhile by another starter: open it
+        log ("artefact_create_failed");
+        const bool clear = c == EACCES || c == EPERM || c == EROFS || c == ENOSPC || c == EDQUOT;
+        res.outcome = clear ? Outcome::CannotCreate : Outcome::Indeterminate; res.detail = std::strerror (c);
+        return res;
+    }
+    if (fd < 0) { res.outcome = Outcome::Indeterminate; res.detail = "the lock file kept changing"; return res; }
+    log ("data_lock_attempt");
+    if (::flock (fd, LOCK_EX | LOCK_NB) != 0)
+    {
+        const int e = errno;
+        ::close (fd);
+        log ("data_lock_refused");
+        res.outcome = e == EWOULDBLOCK ? Outcome::InUse : Outcome::Indeterminate;
+        res.detail = e == EWOULDBLOCK ? "data_folder_in_use" : std::strerror (e);
+        return res;
+    }
+    l->native_ = fd;
+#endif
+    log ("data_lock_held");
+    res.outcome = Outcome::Held;
+    res.lock = std::move (l);
+    return res;
+}
+
+DataFolderLock::~DataFolderLock()
 {
 #ifdef _WIN32
     if (native_ != -1) CloseHandle ((HANDLE) native_);   // closing the handle releases the lock
