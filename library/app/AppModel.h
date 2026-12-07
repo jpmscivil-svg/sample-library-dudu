@@ -243,6 +243,16 @@ public:
     // Test hook: runs after a new root's row is committed and before anything else (crash-consistency tests).
     std::function<void()> testAfterRootCommit;
     std::function<void()> testAfterSnapshot;      // test hook: after the bootstrap snapshot, before the writable open
+    // WO-L-D15 test seams (inert unless a test sets them; product code never does):
+    // testOpLog is told, in order, every operation open() performs in the data folder up to the first store writes:
+    // create_folder, artefact_open / artefact_create / artefact_create_failed, data_lock_attempt, data_lock_held /
+    // data_lock_refused, store_file_create, store_lock_attempt, store_lock_held / store_lock_refused, store_write
+    // (userdata.sqlite, then index.sqlite)
+    static std::function<void (const char*)> testOpLog;
+    // testStartPause is called at named points of a start and may block there: "after_failed_create" (the artefact could
+    // not be created, before the fallback re-observation), "after_store_created" (first start: userdata.sqlite exists,
+    // StoreLock not yet taken), "after_store_lock" (first start: StoreLock held, nothing written into the store yet)
+    static std::function<void (const char*)> testStartPause;
     std::uint64_t snapshotBudget = store::Db::kBootstrapBudget;
     const store::Db::Checkpoint& lastCheckpoint() const { return lastCheckpoint_; }
     const std::string& bootstrapWal() const { return bootWal_; }     // what the bootstrap snapshot recovered from the WAL
@@ -252,6 +262,7 @@ private:
     std::string dataDir_, appDir_, exe_;
     fs::RootRegistry reg_;
     std::unique_ptr<fs::SafeWriter> writer_;
+    std::unique_ptr<store::DataFolderLock> folderLock_;  // WO-L-D15: declared first: released last, when the session ends
     std::unique_ptr<store::StoreLock> storeLock_;  // declared first: released only after every store has closed
     store::UserData ud_;
     store::Index idx_;

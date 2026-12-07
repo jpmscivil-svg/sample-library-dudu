@@ -1,13 +1,17 @@
-# Sample Library Dudu CI (library-* branches only). READ-ONLY: no pushes, no branch publication, no release;
+# Sample Library Dudu CI (main, library-* branches and pull requests to main). READ-ONLY: no pushes, no branch publication, no release;
 # results are uploaded as Actions artifacts (G0-ter correction 1). The sampler workflows do not exist on library refs.
 name: library
 on:
   push:
-    branches: [ "library-*" ]
+    branches: [ "main", "library-*" ]
+  pull_request:
+    branches: [ "main" ]
 permissions:
   contents: read
 concurrency: { group: "library-${{ github.ref }}", cancel-in-progress: true }
 env:
+  # Since 6 Dec 2026 the Library lives in its own repository; the sampler pins are read (never written) from the public sampler repository.
+  SAMPLER_URL: "https://github.com/jpmscivil-svg/SamplerDudu"
   TRIAL_PIN: "b68acfd858e9598f12b2b286601069afef00f53d"
   BINARIES_PIN: "5641d13bc287646a28a7e5fcb9c8110831fb63c1"
   TEST_VST3_DLL_SHA256: "8691cff38985d8995936f36dac1a2abefc462c9a4dbcbb8afc682c5b87692ed4"
@@ -23,11 +27,11 @@ jobs:
       - uses: actions/checkout@v4
         with: { fetch-depth: 1, persist-credentials: false }
       - name: Fetch trial pin (read-only)
-        run: git fetch --no-tags --depth=1 origin "$TRIAL_PIN"
-      - name: Sampler tree unchanged vs trial pin (defence in depth, R-ISO-3)
+        run: git fetch --no-tags --depth=1 "$SAMPLER_URL" "$TRIAL_PIN"
+      - name: Pinned sampler core unchanged vs trial pin (defence in depth, R-ISO-3)
         run: |
           set -e
-          paths="core plugin reaper tests docs m0 tools CMakeLists.txt CHANGELOG.md README.md .gitignore"
+          paths="core"
           if ! git diff --quiet "$TRIAL_PIN" HEAD -- $paths; then
             echo "::error::Sampler files differ from the trial pin"; git diff --stat "$TRIAL_PIN" HEAD -- $paths; exit 1
           fi
@@ -36,14 +40,14 @@ jobs:
         run: |
           set -e
           ls .github/workflows
-          extra=$(ls .github/workflows | grep -v '^library' || true)
+          extra=$(ls .github/workflows | grep -v -E '^(library|eval)' || true)
           if [ -n "$extra" ]; then echo "::error::non-library workflow present: $extra"; exit 1; fi
           echo "workflows: $(ls .github/workflows | tr '\n' ' ')" | tee -a isolation.txt
       - name: Changed paths are library-only
         run: |
           set -e
-          git diff --name-only "$TRIAL_PIN" HEAD | tee changed.txt
-          bad=$(grep -v -E '^(library/|\.github/workflows/library)' changed.txt | grep -v -E '^\.github/workflows/(m0-experiments|m0-probes|m1)\.yml$' || true)
+          git diff --name-only --diff-filter=d "$TRIAL_PIN" HEAD | tee changed.txt
+          bad=$(grep -v -E '^(library/|\.github/workflows/(library|eval)|README\.md$)' changed.txt || true)
           if [ -n "$bad" ]; then echo "::error::changes outside library/: $bad"; exit 1; fi
       - uses: actions/upload-artifact@v4
         with: { name: isolation, path: "isolation.txt\nchanged.txt" }
@@ -187,7 +191,7 @@ jobs:
         shell: bash
         run: |
           set -e
-          git fetch --no-tags --depth=1 origin "$BINARIES_PIN"
+          git fetch --no-tags --depth=1 "$SAMPLER_URL" "$BINARIES_PIN"
           mkdir -p vst
           git archive FETCH_HEAD "windows/SamplerDuduTest-v0.2.3-VST3-Windows-TESTONLY" "windows/SamplerDudu-v0.2.3-VST3-Windows/Sampler Dudu.vst3" | tar -x -C vst
           B="vst/windows/SamplerDuduTest-v0.2.3-VST3-Windows-TESTONLY/Sampler Dudu Test.vst3"
@@ -388,17 +392,25 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          # product sources are those of the approved candidate 10fea90 (only library/p1a and this step differ)
-          $base = Get-Content library\p1a\BASE-TREE-10fea90.txt | Where-Object { $_ -notmatch "`tlibrary/p1a$" }
-          $now = git ls-tree HEAD library/ | Where-Object { $_ -notmatch "`tlibrary/p1a$" }
-          if (Compare-Object $base $now) { Compare-Object $base $now | Out-Host; throw "product sources differ from 10fea90" }
+          # product sources are those of the approved candidate 10fea90 (only library/p1a and this step differ).
+          # library/eval (the WO-L1 evaluation harness, Python, not built into any binary: library/CMakeLists.txt lists
+          # its sources explicitly) is not a product source either, so it is excluded like library/p1a.
+          $base = Get-Content library\p1a\BASE-TREE-10fea90.txt | Where-Object { $_ -notmatch "`tlibrary/(p1a|eval)$" }
+          $now = git ls-tree HEAD library/ | Where-Object { $_ -notmatch "`tlibrary/(p1a|eval)$" }
+          # S0 (7 Dec, WO-L2 author ruling and engine Codex gate hr03): a package built here is ALWAYS a CI test build, never an
+          # owner package, whether or not the product sources equal 10fea90. No owner package is built in this repository: the
+          # accepted owner package (P-1a wrapper revision 2) was assembled in SamplerDudu and is frozen. Product orders (WO-L2,
+          # WO-L-D15, ...) change product sources by design; that is reported here, not treated as an error.
+          $diff = @(Compare-Object $base $now)
+          $same = $diff.Count -eq 0
+          if (-not $same) { $diff | Out-Host; Write-Host "::warning::product sources DIFFER from 10fea90: CI test build, NOT an owner package" }
           $P = (Get-ChildItem build -Recurse -Filter SampleLibraryDudu.exe | Select-Object -First 1).FullName
           $B = (Get-ChildItem build -Recurse -Filter sld_bench.exe | Select-Object -First 1).FullName
           $h = (Get-FileHash $P -Algorithm SHA256).Hash
           $hb = (Get-Content out\exe-sha256-at-build.txt).Trim()
           if ($h -ne $hb) { throw "the exe changed after it was built ($hb -> $h)" }
           $short = $env:GITHUB_SHA.Substring(0, 7)
-          $name = "SampleLibraryDudu-P1a-$short"
+          $name = "SampleLibraryDudu-P1a-$short-ci-test-build"
           $d = Join-Path $env:RUNNER_TEMP "p1a\$name"; New-Item -ItemType Directory -Force $d | Out-Null
           Copy-Item $P, $B $d
           Copy-Item "library\p1a\P1a-Check.ps1", "library\p1a\P1a-INSTRUCTIONS.txt", "library\p1a\Start Sample Library Dudu.cmd", "library\p1a\Run P-1a check.cmd" $d
@@ -406,11 +418,11 @@ jobs:
             $t = [IO.File]::ReadAllText($f.FullName) -replace "`r?`n", "`r`n"; [IO.File]::WriteAllText($f.FullName, $t, (New-Object Text.ASCIIEncoding)) }
           $cxx = (Get-ChildItem build\CMakeFiles -Recurse -Filter CMakeCXXCompiler.cmake | Select-Object -First 1 | Select-String 'set\(CMAKE_CXX_COMPILER_VERSION "' | Select-Object -First 1).Line
           $prov = @(
-            "product: Sample Library Dudu - portable Windows x64 build for the P-1a owner-PC trial (not an installer; not code-signed)",
+            "product: CI TEST BUILD of Sample Library Dudu - NOT an owner package, never for the owner PC (portable Windows x64; not an installer; not code-signed)",
             "exe_sha256: $h",
             "sld_bench_sha256: $((Get-FileHash $B -Algorithm SHA256).Hash)",
             "source_commit: $env:GITHUB_SHA",
-            "product_sources: identical to the approved candidate 10fea90e4410d4e2e434744db9d3c317c62260b3 (git ls-tree of library/ equal except library/p1a; checked in this step)",
+            $(if ($same) { "product_sources: identical to the approved candidate 10fea90e4410d4e2e434744db9d3c317c62260b3 (git ls-tree of library/ equal except library/p1a and library/eval; checked in this step); still a CI test build, NOT an owner package" } else { "product_sources: DIFFER from the approved candidate 10fea90e4410d4e2e434744db9d3c317c62260b3 (git ls-tree of library/ compared except library/p1a and library/eval; differences printed in the CI log of this step); CI test build, NOT an owner package" }),
             "ci_run: https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID (attempt $env:GITHUB_RUN_ATTEMPT), job windows",
             "built_with: runner $env:ImageOS $env:ImageVersion; $cxx; JUCE $env:JUCE_COMMIT; static MSVC runtime (no VC++ redistributable needed)",
             "tested: this exact file ran every Windows test of the run above (sld_tests, sld_juce_tests, selftest, selftest-quit, write monitors, N19 B session, 100k bench); SHA-256 at build = at packaging",
@@ -420,8 +432,38 @@ jobs:
           # smoke test of the owner's script exactly as shipped (Windows PowerShell 5.1): verify, PC record, self-tests, evidence zip
           $sm = Join-Path $env:RUNNER_TEMP "p1a-smoke\samples"; New-Item -ItemType Directory -Force $sm | Out-Null
           python library/tools/make_selftest_wav.py $sm | Out-Null
-          powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $d 'P1a-Check.ps1') -Samples $sm -SkipBench -SkipGui | Tee-Object out\p1a-smoke.txt
-          if (-not (Select-String -Path out\p1a-smoke.txt -Pattern 'RESULT: CLEAN' -Quiet)) { throw "P-1a script smoke test did not end CLEAN" }
+          # D4 (KR10), a known defect of the shipped wrapper revision 2: P1a-Check.ps1 keys its fingerprint rows by relative
+          # path in a hashtable and iterates $h.Rows.Keys. A top-level folder named "Keys" in the copy shadows the .Keys
+          # property (PowerShell resolves the entry first), so the compare iterates that row's value and reports
+          # "1 added, 1 removed": a false STOP (fail-safe; never a false CLEAN). The frozen script is not changed here.
+          # Control A pins the defect on a copy of the package; the main smoke below uses a layout without "Keys".
+          $dA = Join-Path $env:RUNNER_TEMP "p1a-d4\$name"; New-Item -ItemType Directory -Force $dA | Out-Null
+          Copy-Item (Join-Path $d '*') $dA
+          $cpA = Join-Path $env:RUNNER_TEMP "p1a-d4\copy"
+          powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $dA 'P1a-Check.ps1') -CopyFrom $sm -Samples $cpA -SkipBench -CiAutoCloseSeconds 10 -CiReopenAnswer y | Tee-Object out\p1a-d4-control.txt
+          $rcA = $LASTEXITCODE
+          if ($rcA -ne 1) { throw "D4 control: expected exit 1 (STOP) from the script, got $rcA" }
+          $privA = @(Get-ChildItem (Join-Path $dA 'Trial\Evidence') -Directory -Filter '*-private-not-for-sharing' | ForEach-Object { Get-Content (Join-Path $_.FullName 'copy-changes-with-names.txt') })
+          $privA | Tee-Object -Append out\p1a-d4-control.txt
+          $fA = @(Get-ChildItem $cpA -Recurse -Force | ForEach-Object { "$($_.Attributes)|$($_.CreationTimeUtc.Ticks)|$($_.LastWriteTimeUtc.Ticks)|$($_.FullName.Substring($cpA.Length))" })
+          $fA | Tee-Object -Append out\p1a-d4-control.txt
+          $keysDir = Get-Item (Join-Path $cpA 'Keys')
+          $shadow = "dir|$([int]$keysDir.Attributes)|$($keysDir.CreationTimeUtc.Ticks)"
+          if (-not (Select-String -Path out\p1a-d4-control.txt -Pattern 'RESULT: STOP - fingerprint after: the disposable copy CHANGED: 0 changed, 1 added, 1 removed' -SimpleMatch -Quiet)) {
+            throw "D4 control: expected the known false STOP; if the script now ends CLEAN, D4 is fixed - update this control" }
+          if (($privA -join "`n") -ne "added $shadow`nremoved $shadow") { throw "D4 control: the STOP is not the Keys-shadowing pattern ($shadow); investigate as a real change in the copy" }
+          "D4 control: false STOP reproduced exactly; mechanism confirmed (compared key = the 'Keys' row value $shadow)" | Tee-Object -Append out\p1a-d4-control.txt
+          # main smoke: the same tone, copied from its own folder, so the copy has no top-level "Keys" entry
+          $cp = Join-Path $env:RUNNER_TEMP "p1a-smoke\copy"
+          powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $d 'P1a-Check.ps1') -CopyFrom (Join-Path $sm 'Keys') -Samples $cp -SkipBench -CiAutoCloseSeconds 10 -CiReopenAnswer y | Tee-Object out\p1a-smoke.txt
+          $rcS = $LASTEXITCODE
+          if ($rcS -ne 0 -or -not (Select-String -Path out\p1a-smoke.txt -Pattern 'RESULT: CLEAN' -Quiet)) {
+            "P-1a smoke: script exit code $rcS (CLEAN must exit 0)" | Tee-Object -Append out\p1a-smoke.txt
+            # CI data is synthetic, so the private (unredacted) evidence may be shown to diagnose the STOP
+            Get-ChildItem (Join-Path $d 'Trial\Evidence') -Directory -Filter '*-private-not-for-sharing' | ForEach-Object {
+              Get-ChildItem $_.FullName -Recurse -File | ForEach-Object { "----- $($_.Name)"; Get-Content $_.FullName } } | Tee-Object out\p1a-smoke-private.txt
+            Get-ChildItem $cp -Recurse -Force | ForEach-Object { "$($_.FullName)  $($_.Attributes)  created $($_.CreationTimeUtc.ToString('o'))  written $($_.LastWriteTimeUtc.ToString('o'))" } | Tee-Object -Append out\p1a-smoke-private.txt
+            throw "P-1a script smoke test did not end CLEAN" }
           $ez = Get-ChildItem (Join-Path $d 'Trial\Evidence') -Filter 'P1a-evidence-*.zip'
           if (-not $ez) { throw "P-1a script made no evidence zip" }
           Copy-Item $ez.FullName out\p1a-smoke-evidence.zip

@@ -1,0 +1,134 @@
+# WO-L-D15 (first-start lock) verification plan, spec v1.6 §4. READ-ONLY: no pushes, no branch publication, no release;
+# receipts are uploaded as Actions artifacts. The windows job is the J-W plan; the linux job runs the same items on a
+# GitHub runner as supporting evidence (the J-L plan is the observer's own runner).
+# Trials T1-T4 build a mutant of library/app/AppModel.cpp on a THROWAWAY local branch (mutant-Tn, never pushed) with
+# library/tests/d15/make_mutant.py; each is paired with the unmutated control run of the same check in the same job.
+name: library-d15
+on:
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency: { group: "library-d15-${{ github.ref }}", cancel-in-progress: true }
+
+jobs:
+  plan:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { job: J-W, os: windows-2022 }
+          - { job: J-L-gh, os: ubuntu-24.04 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    defaults: { run: { shell: bash } }
+    env:
+      JOB: ${{ matrix.job }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false, ref: "${{ github.event.pull_request.head.sha || github.sha }}" }   # the exact candidate commit
+      - name: Build the candidate (sld_tests, no JUCE)
+        run: |
+          set -e
+          cmake -S library -B build -DCMAKE_BUILD_TYPE=Release -DSLD_WITH_JUCE=OFF
+          cmake --build build --config Release --target sld_tests -j4
+          mkdir -p out
+          echo "CAND=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          T=$(find build -type f \( -name sld_tests -o -name sld_tests.exe \) | head -1)
+          echo "T=$T" >> "$GITHUB_ENV"
+          { echo "job $JOB"; echo "runner $ImageOS $ImageVersion"; echo "candidate $(git rev-parse HEAD)"; echo "user $(id -un 2>/dev/null || whoami)"; } | tee out/receipt-header.txt
+      - name: Checks on the candidate (C1 x25 under load, C2a/C2b/C2c x10, C5-exec, C6, C7a, C7b, C8, supporting X-items)
+        run: |
+          set +e -uo pipefail   # every run is recorded at once; the step fails at the end if any run failed
+          R=out/receipt-$JOB.txt; : > "$R"; bad=0
+          EXE_SHA=$(sha256sum "$T" | cut -d' ' -f1)
+          rec () { echo "VP1|$JOB|$*|utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)" | tee -a "$R"; }   # flushed to the job log at once (VP-1 §3)
+          rec "PROV|candidate=$CAND|exe_sha256=$EXE_SHA|run=$GITHUB_RUN_ID|attempt=$GITHUB_RUN_ATTEMPT"
+          one () {  # <item> <run n> <of N> <test filter> [env...]: one run line per run (VP-1 §9)
+            local item="$1" n="$2" of="$3" filter="$4"; shift 4
+            local key="$item-$n-of-$of"; local f="out/$key.jsonl"
+            env "$@" "$T" --filter "$filter" --results "$f" > "out/$key.txt" 2>&1; local rc=$?
+            local npass=$(grep -c '"pass":true' "$f" 2>/dev/null); local nskip=$(grep -c '"skipped":"[^"]' "$f" 2>/dev/null)
+            local ev=$(sha256sum "$f" 2>/dev/null | cut -d' ' -f1)
+            local st=failed; if [ $rc -eq 0 ] && [ "${npass:-0}" -ge 1 ]; then st=passed; elif [ $rc -eq 0 ] && [ "${nskip:-0}" -ge 1 ]; then st=not_run; fi
+            local lbl="$item"; [ "$of" != 1 ] && lbl="$item#$n"
+            rec "$lbl|$st|exe_sha256=$EXE_SHA|assertion=$filter|evidence_sha256=${ev:-none}"
+            [ $st = passed ] || { bad=1; cat "out/$key.txt" | tail -40; }
+            echo "$st" >> "out/status-$item.txt"
+          }
+          # the assignment receipt of a multi-run item (VP-1 §§3, 9): its status from the run lines (any failed run -> failed;
+          # fewer passed runs than registered -> not_run), the executable, and the digest of all run evidence (the run files
+          # concatenated in sorted file-name order)
+          summary () {
+            local item="$1" of="$2" filter="$3"
+            local p=$(grep -c '^passed$' "out/status-$item.txt" 2>/dev/null); local f=$(grep -c '^failed$' "out/status-$item.txt" 2>/dev/null)
+            local st=passed; if [ "${f:-0}" -gt 0 ]; then st=failed; elif [ "${p:-0}" -ne "$of" ]; then st=not_run; fi
+            local ev=$(ls out/"$item"-*-of-"$of".jsonl 2>/dev/null | LC_ALL=C sort | xargs cat 2>/dev/null | sha256sum | cut -d' ' -f1)
+            rec "$item|$st|runs=$of|passed_runs=${p:-0}|failed_runs=${f:-0}|exe_sha256=$EXE_SHA|assertion=$filter|evidence_sha256=$ev"
+          }
+          for i in $(seq 1 25); do one C1 $i 25 "D15.C1_" SLD_D15_LOAD=1 SLD_D15_C1_ROUNDS=8; done; summary C1 25 "D15.C1_"
+          for item in C2a C2b C2c; do for i in $(seq 1 10); do one "$item" $i 10 "D15.${item}_" SLD_D15_C2_ROUNDS=1; done; summary "$item" 10 "D15.${item}_"; done
+          one C5-exec 1 1 "D15.C5exec_"
+          one C6 1 1 "D15.C6_"
+          one C7a 1 1 "D15.C7a_"
+          one C7b 1 1 "D15.C7b_"
+          one C8 1 1 "D15.C8_"
+          one X-crash 1 1 "D15.CrashDuringFirstStart"
+          one X-legacy 1 1 "D15.LegacyStoreWithoutArtefact"
+          one X-gsrc 1 1 "D15.LegacyStoreInsideASavedSource"
+          one X-zero 1 1 "D15.ZeroByteStoreWithoutTheMark"
+          one X-case 1 1 "D15.DifferentlyCasedArtefactName"
+          one X-unlink 1 1 "D15.ArtefactRemovedDuringASession"
+          rec "checks|$([ $bad -eq 0 ] && echo all_passed || echo failures)"
+          exit $bad
+      - name: Trials T1-T4 (mutants on throwaway local branches; paired controls = the candidate runs above)
+        if: always()
+        run: |
+          set +e -uo pipefail
+          R=out/receipt-$JOB.txt; bad=0
+          rec () { echo "VP1|$JOB|$*|utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)" | tee -a "$R"; }
+          git config user.email "ci@invalid"; git config user.name "ci"
+          # the registered assertion's own record in a run's results: the note <key> = pass | fail (absent = not reached)
+          noteval () { python3 -c 'import json,sys
+          v=""
+          try:
+              for l in open(sys.argv[1], encoding="utf-8"):
+                  n=json.loads(l).get("notes") or {}
+                  if sys.argv[2] in n: v=n[sys.argv[2]]
+          except Exception: pass
+          print(v)' "$1" "$2"; }
+          trial () {  # <T> <check> <test filter> <registered assertion note key> <env>
+            local t="$1" item="$2" filter="$3" key="$4" envs="$5"
+            # the paired control: the candidate's first run of the same check in this job (built from the same tree)
+            local cf=$(ls out/"$item"-1-of-*.jsonl 2>/dev/null | head -1)
+            local cv=""; [ -n "$cf" ] && cv=$(noteval "$cf" "$key")
+            git checkout -q -B "mutant-$t" "$CAND"
+            if ! python3 library/tests/d15/make_mutant.py "$t" library/app/AppModel.cpp; then rec "$t|not_executed|reason=mutant_not_applied|control_assertion=${cv:-not_reached}"; bad=1; git checkout -q -- .; return; fi
+            if ! cmake --build build --config Release --target sld_tests -j4 > "out/$t-build.txt" 2>&1; then rec "$t|not_executed|reason=mutant_build_failed|control_assertion=${cv:-not_reached}"; bad=1; git checkout -q -- .; return; fi
+            local msha=$(sha256sum "$T" | cut -d' ' -f1)
+            env $envs "$T" --filter "$filter" --results "out/$t-mutant.jsonl" > "out/$t-mutant.txt" 2>&1
+            local ev=$(sha256sum "out/$t-mutant.jsonl" 2>/dev/null | cut -d' ' -f1)
+            local mv=$(noteval "out/$t-mutant.jsonl" "$key")
+            # VP-1 §1: either side not reaching the registered assertion = not_executed; killed = it failed on the mutant and
+            # passed on the control; survived = it passed on both; wrong_cause = any other executed pair
+            local disp
+            if [ -z "$cv" ] || [ -z "$mv" ]; then disp=not_executed
+            elif [ "$cv" = pass ] && [ "$mv" = fail ]; then disp=killed
+            elif [ "$cv" = pass ] && [ "$mv" = pass ]; then disp=survived
+            else disp=wrong_cause; fi
+            rec "$t|$disp|check=$item|assertion=$key|control_assertion=${cv:-not_reached}|control_evidence=$(basename "${cf:-none}")|mutant_assertion=${mv:-not_reached}|mutant_exe_sha256=$msha|evidence_sha256=${ev:-none}"
+            [ $disp = killed ] || { bad=1; tail -40 "out/$t-mutant.txt"; }
+            git checkout -q -- .
+          }
+          trial T1 C1 "D15.C1_" assert_C1_order "SLD_D15_C1_ROUNDS=8"
+          trial T2 C7a "D15.C7a_" assert_C7a_probe "SLD_D15_C2_ROUNDS=1"
+          trial T3 C5-exec "D15.C5exec_" assert_C5_exec "SLD_D15_C2_ROUNDS=1"
+          trial T4 C7b "D15.C7b_" assert_C7b_probe "SLD_D15_C2_ROUNDS=1"
+          git checkout -q --detach "$CAND"
+          rec "trials|$([ $bad -eq 0 ] && echo all_killed || echo not_all_killed)"
+          cat out/receipt-header.txt
+          exit $bad
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "d15-${{ matrix.job }}", path: out }
