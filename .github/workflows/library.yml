@@ -429,7 +429,23 @@ jobs:
             "verify: PowerShell> Get-FileHash .\SampleLibraryDudu.exe -Algorithm SHA256   (must equal exe_sha256; the same value is printed in the CI log of the run above)")
           $prov | Out-File -Encoding ascii (Join-Path $d 'PROVENANCE.txt')
           $prov | Out-Host
-          # smoke test of the owner's script exactly as shipped (Windows PowerShell 5.1): verify, PC record, self-tests, evidence zip
+          $sums = @(Get-ChildItem $d -File | Sort-Object Name | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash)  $($_.Name)" })
+          $sums | Out-File -Encoding ascii (Join-Path $d 'SHA256SUMS.txt')
+          Get-Content (Join-Path $d 'SHA256SUMS.txt') | Out-Host
+          New-Item -ItemType Directory -Force out\p1a | Out-Null
+          # two zips with the same top folder (each under the Drive upload limit): the app package, and the benchmark add-on
+          $stage = Join-Path $env:RUNNER_TEMP 'p1a-bench'; New-Item -ItemType Directory -Force (Join-Path $stage $name) | Out-Null
+          Move-Item (Join-Path $d 'sld_bench.exe') (Join-Path $stage $name)
+          $zip = "out\p1a\$name.zip"; $bzip = "out\p1a\$name-bench-addon.zip"
+          Compress-Archive -Path $d -DestinationPath $zip -CompressionLevel Optimal
+          Compress-Archive -Path (Join-Path $stage $name) -DestinationPath $bzip -CompressionLevel Optimal
+          foreach ($z in $zip, $bzip) { "package $(Split-Path $z -Leaf) $((Get-Item $z).Length) bytes sha256 $((Get-FileHash $z -Algorithm SHA256).Hash)" | Tee-Object -Append out\p1a\PACKAGE.txt }
+          # smoke test of the owner's script on the package exactly as shipped (Windows PowerShell 5.1): both zips are extracted into a
+          # fresh folder (same top folder, add-on second), and the controls and the smoke run there, after SHA256SUMS and the split
+          $xr = Join-Path $env:RUNNER_TEMP 'p1a-extract'; Expand-Archive $zip $xr; Expand-Archive $bzip $xr -Force
+          $x = Join-Path $xr $name
+          if (-not (Test-Path (Join-Path $x 'sld_bench.exe')) -or -not (Test-Path (Join-Path $x 'SHA256SUMS.txt'))) { throw "the two zips do not extract into one complete folder" }
+          foreach ($l in Get-Content (Join-Path $x 'SHA256SUMS.txt')) { $hh, $fn = $l -split '  ', 2; if ((Get-FileHash (Join-Path $x $fn) -Algorithm SHA256).Hash -ne $hh) { throw "SHA256SUMS mismatch after extraction: $fn" } }
           $sm = Join-Path $env:RUNNER_TEMP "p1a-smoke\samples"; New-Item -ItemType Directory -Force $sm | Out-Null
           python library/tools/make_selftest_wav.py $sm | Out-Null
           # D4 (KR10), a known defect of the shipped wrapper revision 2: P1a-Check.ps1 keys its fingerprint rows by relative
@@ -438,7 +454,7 @@ jobs:
           # "1 added, 1 removed": a false STOP (fail-safe; never a false CLEAN). The frozen script is not changed here.
           # Control A pins the defect on a copy of the package; the main smoke below uses a layout without "Keys".
           $dA = Join-Path $env:RUNNER_TEMP "p1a-d4\$name"; New-Item -ItemType Directory -Force $dA | Out-Null
-          Copy-Item (Join-Path $d '*') $dA
+          Copy-Item (Join-Path $x '*') $dA
           $cpA = Join-Path $env:RUNNER_TEMP "p1a-d4\copy"
           powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $dA 'P1a-Check.ps1') -CopyFrom $sm -Samples $cpA -SkipBench -CiAutoCloseSeconds 10 -CiReopenAnswer y | Tee-Object out\p1a-d4-control.txt
           $rcA = $LASTEXITCODE
@@ -455,30 +471,18 @@ jobs:
           "D4 control: false STOP reproduced exactly; mechanism confirmed (compared key = the 'Keys' row value $shadow)" | Tee-Object -Append out\p1a-d4-control.txt
           # main smoke: the same tone, copied from its own folder, so the copy has no top-level "Keys" entry
           $cp = Join-Path $env:RUNNER_TEMP "p1a-smoke\copy"
-          powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $d 'P1a-Check.ps1') -CopyFrom (Join-Path $sm 'Keys') -Samples $cp -SkipBench -CiAutoCloseSeconds 10 -CiReopenAnswer y | Tee-Object out\p1a-smoke.txt
+          powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $x 'P1a-Check.ps1') -CopyFrom (Join-Path $sm 'Keys') -Samples $cp -SkipBench -CiAutoCloseSeconds 10 -CiReopenAnswer y | Tee-Object out\p1a-smoke.txt
           $rcS = $LASTEXITCODE
           if ($rcS -ne 0 -or -not (Select-String -Path out\p1a-smoke.txt -Pattern 'RESULT: CLEAN' -Quiet)) {
             "P-1a smoke: script exit code $rcS (CLEAN must exit 0)" | Tee-Object -Append out\p1a-smoke.txt
             # CI data is synthetic, so the private (unredacted) evidence may be shown to diagnose the STOP
-            Get-ChildItem (Join-Path $d 'Trial\Evidence') -Directory -Filter '*-private-not-for-sharing' | ForEach-Object {
+            Get-ChildItem (Join-Path $x 'Trial\Evidence') -Directory -Filter '*-private-not-for-sharing' | ForEach-Object {
               Get-ChildItem $_.FullName -Recurse -File | ForEach-Object { "----- $($_.Name)"; Get-Content $_.FullName } } | Tee-Object out\p1a-smoke-private.txt
             Get-ChildItem $cp -Recurse -Force | ForEach-Object { "$($_.FullName)  $($_.Attributes)  created $($_.CreationTimeUtc.ToString('o'))  written $($_.LastWriteTimeUtc.ToString('o'))" } | Tee-Object -Append out\p1a-smoke-private.txt
             throw "P-1a script smoke test did not end CLEAN" }
-          $ez = Get-ChildItem (Join-Path $d 'Trial\Evidence') -Filter 'P1a-evidence-*.zip'
+          $ez = Get-ChildItem (Join-Path $x 'Trial\Evidence') -Filter 'P1a-evidence-*.zip'
           if (-not $ez) { throw "P-1a script made no evidence zip" }
           Copy-Item $ez.FullName out\p1a-smoke-evidence.zip
-          Remove-Item -Recurse -Force (Join-Path $d 'Trial')
-          $sums = @(Get-ChildItem $d -File | Sort-Object Name | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash)  $($_.Name)" })
-          $sums | Out-File -Encoding ascii (Join-Path $d 'SHA256SUMS.txt')
-          Get-Content (Join-Path $d 'SHA256SUMS.txt') | Out-Host
-          New-Item -ItemType Directory -Force out\p1a | Out-Null
-          # two zips with the same top folder (each under the Drive upload limit): the app package, and the benchmark add-on
-          $stage = Join-Path $env:RUNNER_TEMP 'p1a-bench'; New-Item -ItemType Directory -Force (Join-Path $stage $name) | Out-Null
-          Move-Item (Join-Path $d 'sld_bench.exe') (Join-Path $stage $name)
-          $zip = "out\p1a\$name.zip"; $bzip = "out\p1a\$name-bench-addon.zip"
-          Compress-Archive -Path $d -DestinationPath $zip -CompressionLevel Optimal
-          Compress-Archive -Path (Join-Path $stage $name) -DestinationPath $bzip -CompressionLevel Optimal
-          foreach ($z in $zip, $bzip) { "package $(Split-Path $z -Leaf) $((Get-Item $z).Length) bytes sha256 $((Get-FileHash $z -Algorithm SHA256).Hash)" | Tee-Object -Append out\p1a\PACKAGE.txt }
           "exe sha256 $h" | Tee-Object -Append out\p1a\PACKAGE.txt
           foreach ($z in $zip, $bzip) {
             python -c "import base64,hashlib,sys; d=open(sys.argv[1],'rb').read(); print('----- BEGIN P1A PACKAGE %s sha256=%s bytes=%d -----' % (sys.argv[1], hashlib.sha256(d).hexdigest(), len(d))); b=base64.b64encode(d).decode(); [print(b[i:i+120]) for i in range(0, len(b), 120)]; print('----- END P1A PACKAGE -----')" $z
