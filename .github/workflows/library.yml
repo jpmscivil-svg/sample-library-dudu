@@ -83,16 +83,23 @@ jobs:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
       - name: Build (ASan+UBSan) and test
+        shell: bash
         run: |
           set -e
+          echo "VP1|PROV|$(git rev-parse HEAD)|$GITHUB_RUN_ID|$GITHUB_RUN_ATTEMPT"
           cmake -S library -B build -DCMAKE_BUILD_TYPE=Debug -DSLD_SANITIZE="address;undefined;float-cast-overflow" -DSLD_WITH_JUCE=OFF
           cmake --build build -j4
           mkdir -p out
           # gate probe (N12): a test failure seen through the same pipeline MUST fail; proves pipefail is in effect
           if SLD_CI_GATE_PROBE=1 ./build/sld_tests --filter CIGate | tee /dev/null; then echo "::error::a failing test did not fail the pipeline"; exit 1; fi
           echo "gate probe: a failing test fails the step" | tee out/ci-gate-probe-linux.txt
-          ./build/sld_tests --results out/sld_tests-linux.jsonl | tee out/sld_tests-linux.txt
+          # WO-L2 (VP-1 C6): flushed per-test VP1 lines; the whole suite runs, then suite-end, then a failure fails the step
+          if SLD_VP1_JOB=linux ./build/sld_tests --results out/sld_tests-linux.jsonl | tee out/sld_tests-linux.txt; then rcT=0; else rcT=$?; fi
+          python3 library/tests/ci/vp1_suite_end.py linux "out/sld_tests-linux.txt:$rcT"
           echo "::group::machine-readable results (JSONL)"; cat out/sld_tests-linux.jsonl; echo "::endgroup::"
+          if [ "$rcT" -ne 0 ]; then echo "::error::sld_tests failed (exit $rcT)"; exit 1; fi
+          # WO-L2 A: the benchmark gate checker's output contract on the pre-registered fixture matrix
+          python3 library/tests/benchgates/test_check_budgets.py | tee out/benchgates-contract-python.txt
           # C-4: no network code linked into the product exe
           if nm -D --undefined-only build/SampleLibraryDudu | grep -E '\b(socket|connect|getaddrinfo|gethostbyname|sendto|recvfrom)\b'; then
             echo "::error::network symbols imported by SampleLibraryDudu"; exit 1; fi
@@ -116,16 +123,21 @@ jobs:
       - run: test "$(git -C JUCE rev-parse HEAD)" = "$JUCE_COMMIT"
       - run: sudo apt-get update -q && sudo apt-get install -yq ninja-build libasound2-dev libfreetype-dev libfontconfig1-dev libx11-dev libxext-dev libxi-dev libxrandr-dev libxinerama-dev libxcursor-dev libxcomposite-dev xvfb strace
       - name: Build (Release, JUCE + pinned core) and test
+        shell: bash   # explicit: GitHub runs it as bash -eo pipefail (WO-L2 A, the checker call site below)
         run: |
           set -e
+          echo "VP1|PROV|$(git rev-parse HEAD)|$GITHUB_RUN_ID|$GITHUB_RUN_ATTEMPT"
           cmake -G Ninja -S library -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build
           mkdir -p out
           T=$(find build -name sld_tests -type f | head -1); J=$(find build -name sld_juce_tests -type f | head -1)
           if SLD_CI_GATE_PROBE=1 $T --filter CIGate | tee /dev/null; then echo "::error::a failing test did not fail the pipeline"; exit 1; fi
-          $T --results out/sld_tests-linux-juce.jsonl | tee out/sld_tests-linux-juce.txt
-          $J --results out/sld_juce_tests-linux.jsonl | tee out/sld_juce_tests-linux.txt
+          # WO-L2 (VP-1 C6): flushed per-test VP1 lines; the whole suite runs, then suite-end, then a failure fails the step
+          if SLD_VP1_JOB=linux-juce $T --results out/sld_tests-linux-juce.jsonl | tee out/sld_tests-linux-juce.txt; then rcT=0; else rcT=$?; fi
+          if SLD_VP1_JOB=linux-juce $J --results out/sld_juce_tests-linux.jsonl | tee out/sld_juce_tests-linux.txt; then rcJ=0; else rcJ=$?; fi
+          python3 library/tests/ci/vp1_suite_end.py linux-juce "out/sld_tests-linux-juce.txt:$rcT" "out/sld_juce_tests-linux.txt:$rcJ"
           echo "::group::machine-readable results (JSONL)"; cat out/sld_tests-linux-juce.jsonl out/sld_juce_tests-linux.jsonl; echo "::endgroup::"
+          if [ "$rcT" -ne 0 ] || [ "$rcJ" -ne 0 ]; then echo "::error::tests failed (sld_tests exit $rcT, sld_juce_tests exit $rcJ)"; exit 1; fi
           P=$(find build -name SampleLibraryDudu -type f | head -1)
           nm -D --undefined-only "$P" > out/undefined-symbols-linux-juce.txt
           if grep -E '\b(socket|connect|getaddrinfo|gethostbyname|sendto|recvfrom|bind|listen|accept)\b' out/undefined-symbols-linux-juce.txt; then
@@ -151,7 +163,10 @@ jobs:
           # L0b WP7 / T-L11: budgets on a 100 000-file synthetic library (product AppModel, real workers)
           B=$(find build -name sld_bench -type f | head -1); mkdir -p "$RUNNER_TEMP/bench"
           $B --exe "$P" --dir "$RUNNER_TEMP/bench" --files 100000 --queries 200 > out/budgets-linux.json 2> out/budgets-linux-log.txt
-          python3 library/tools/check_budgets.py out/budgets-linux.json | tee out/budgets-linux.txt
+          # WO-L2 A: the checker's own exit code is printed, then decides the step (a non-zero exit fails it)
+          if python3 library/tools/check_budgets.py out/budgets-linux.json | tee out/budgets-linux.txt; then checker_exit=0; else checker_exit=$?; fi
+          echo "CHECKER_EXIT=$checker_exit"
+          if [ "$checker_exit" -ne 0 ]; then echo "::error::benchmark budgets failed (check_budgets.py exit $checker_exit)"; exit 1; fi
           rm -rf "$RUNNER_TEMP/bench"
           cp "$RUNNER_TEMP/shell/data/selftest/main-view.png" out/shell-main-view-linux.png
           cp "$RUNNER_TEMP/shell/data/selftest/main-view-853x480.png" out/shell-main-view-853x480-linux.png
@@ -202,6 +217,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          "VP1|PROV|$(git rev-parse HEAD)|$env:GITHUB_RUN_ID|$env:GITHUB_RUN_ATTEMPT"
           cmake -S library -B build -G "Visual Studio 17 2022" -A x64
           cmake --build build --config Release -- /m
           New-Item -ItemType Directory -Force out | Out-Null
@@ -211,11 +227,23 @@ jobs:
           $J = (Get-ChildItem build -Recurse -Filter sld_juce_tests.exe | Select-Object -First 1).FullName
           $env:SLD_CI_GATE_PROBE = '1'; & $T --filter CIGate | Out-Null; $probe = $LASTEXITCODE; Remove-Item Env:SLD_CI_GATE_PROBE
           if ($probe -eq 0) { throw "gate probe: a failing test did not fail" }
-          & $T --results out\sld_tests-windows.jsonl | Tee-Object out\sld_tests-windows.txt
-          if ($LASTEXITCODE -ne 0) { throw "sld_tests failed" }
-          & $J --results out\sld_juce_tests-windows.jsonl | Tee-Object out\sld_juce_tests-windows.txt
-          if ($LASTEXITCODE -ne 0) { throw "sld_juce_tests failed" }
+          # WO-L2 (VP-1 C6): flushed per-test VP1 lines; the whole suite runs, then suite-end, then a failure fails the step
+          $env:SLD_VP1_JOB = 'windows'
+          & $T --results out\sld_tests-windows.jsonl | Tee-Object out\sld_tests-windows.txt; $rcT = $LASTEXITCODE
+          & $J --results out\sld_juce_tests-windows.jsonl | Tee-Object out\sld_juce_tests-windows.txt; $rcJ = $LASTEXITCODE
+          Remove-Item Env:SLD_VP1_JOB
+          python library\tests\ci\vp1_suite_end.py windows "out\sld_tests-windows.txt:$rcT" "out\sld_juce_tests-windows.txt:$rcJ"
           Write-Output "::group::machine-readable results (JSONL)"; Get-Content out\sld_tests-windows.jsonl, out\sld_juce_tests-windows.jsonl; Write-Output "::endgroup::"
+          if ($rcT -ne 0) { throw "sld_tests failed" }
+          if ($rcJ -ne 0) { throw "sld_juce_tests failed" }
+          # WO-L2 A2: BenchGates (P1a-Check.ps1) on the same fixture matrix, under Windows PowerShell 5.1 as on the owner's PC
+          $fx = Join-Path $env:RUNNER_TEMP "benchgates-fixtures"
+          python library\tests\benchgates\fixtures.py --emit $fx
+          if ($LASTEXITCODE -ne 0) { throw "benchgates fixtures could not be written" }
+          powershell -NoProfile -ExecutionPolicy Bypass -File library\tests\benchgates\Test-BenchGates.ps1 -Fixtures $fx | Tee-Object out\benchgates-contract-ps51.txt
+          if ($LASTEXITCODE -ne 0) { throw "BenchGates contract (Windows PowerShell 5.1) failed" }
+          python library\tests\benchgates\test_check_budgets.py | Tee-Object out\benchgates-contract-python-windows.txt
+          if ($LASTEXITCODE -ne 0) { throw "check_budgets.py contract failed" }
           # N19 §6 D: real FAT32 and exFAT volumes (small VHDs) - writable roots on them are refused, untouched
           $vf = Join-Path $env:RUNNER_TEMP "fat32.vhdx"; $ve = Join-Path $env:RUNNER_TEMP "exfat.vhdx"
           @("create vdisk file=`"$vf`" maximum=128 type=expandable", "select vdisk file=`"$vf`"", "attach vdisk", "create partition primary", "format fs=fat32 quick label=SLDFAT", "assign letter=Q",
@@ -286,8 +314,11 @@ jobs:
           $bd = Join-Path $env:RUNNER_TEMP "bench"; New-Item -ItemType Directory -Force $bd | Out-Null
           & $B --exe $P --dir $bd --files 100000 --queries 200 > out\budgets-windows.json 2> out\budgets-windows-log.txt
           if ($LASTEXITCODE -ne 0) { Get-Content out\budgets-windows-log.txt; throw "sld_bench failed" }
+          # WO-L2 A: the checker's own exit code is printed, then decides the step (a non-zero exit fails it)
           python library\tools\check_budgets.py out\budgets-windows.json | Tee-Object out\budgets-windows.txt
-          if ($LASTEXITCODE -ne 0) { throw "budgets failed" }
+          $checkerExit = $LASTEXITCODE
+          Write-Output "CHECKER_EXIT=$checkerExit"
+          if ($checkerExit -ne 0) { throw "benchmark budgets failed (check_budgets.py exit $checkerExit)" }
           Remove-Item -Recurse -Force $bd
           if (-not (Select-String -Path out\shell-selftest-windows.json -Pattern 'Low integrity' -Quiet)) { throw "shell worker is not Low integrity" }
           Copy-Item "$sd\data\selftest\main-view.png" out\shell-main-view-windows.png
