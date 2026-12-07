@@ -13,6 +13,7 @@
 #include <set>
 #include <filesystem>
 #include <fstream>
+#include <thread>
 
 namespace sld::app
 {
@@ -31,6 +32,12 @@ const char* kindName (fs::RootKind k)
 fs::RootKind kindFrom (const std::string& s)
 {
     return s == "assets" ? fs::RootKind::Assets : s == "export" ? fs::RootKind::Export : s == "protected" ? fs::RootKind::Protected : fs::RootKind::Source;
+}
+// WO-L-D15: "in use by another instance" only when a lock is actually held by another process
+std::string storeLockError (const std::string& le)
+{
+    if (le == "store_in_use") return "user data in use by another instance: " + le;
+    return "user data unreadable: " + le + " (the library's userdata.sqlite cannot be opened to lock it; nothing was changed)";
 }
 std::string rootRecord (const store::Row& r)
 {
@@ -113,71 +120,119 @@ bool AppModel::openImpl (const std::string& dataDir, const std::string& exePath,
         return false;
     }
     writer_ = std::make_unique<fs::SafeWriter> (reg_);
-    // WO-L-D15: one session per data folder from the very first write. Before this lock is held, a start has only created
-    // the folder itself (above, if it was missing) and creates or opens the empty lock artefact; nothing in the folder is
-    // read or written first. Every start then holds the lock, fail-immediately, for the whole session. Whether this is a
-    // first start is decided only AFTER it is held (step 1 below).
+    // WO-L-D15: one session per data folder from the very first write, held fail-immediately for the whole session.
+    // Before the data-folder lock a start has only created the folder itself (above, if it was missing), opened an
+    // existing lock artefact, observed whether userdata.sqlite exists (metadata only) and, where there is no store,
+    // created the artefact; nothing else in the folder is read or written first. A store WITHOUT an artefact (a library
+    // from before this lock, or a copy) is not written to either: its artefact is created only after StoreLock, the
+    // read-only snapshot and the re-proof of every saved root (so it is never created inside a saved source, G-SRC;
+    // observer ruling 13:05Z 7 Dec, spec defect D26). Whether this is a first start is decided only AFTER the lock.
+    const auto op = [] (const char* what) { if (testOpLog) testOpLog (what); };
+    const auto isArtefact = [] (const std::string& name)   // case-insensitive where the file system is (Windows, macOS)
+    {
+#if defined (_WIN32) || defined (__APPLE__)
+        const std::string k = store::DataFolderLock::kName;
+        return name.size() == k.size() && std::equal (name.begin(), name.end(), k.begin(), [] (char a, char b) { return std::tolower ((unsigned char) a) == std::tolower ((unsigned char) b); });
+#else
+        return name == store::DataFolderLock::kName;
+#endif
+    };
     const auto noFiles = [&] (std::string& first) -> bool   // N17 emptiness: the lock artefact never counts
     {
         std::error_code ie;
+        op ("list_folder");
         for (fsys::directory_iterator it (p8 (dataDir_), ie); ! ie && it != fsys::directory_iterator(); it.increment (ie))
-            if (s8 (it->path().filename()) != store::DataFolderLock::kName) { first = s8 (it->path().filename()); return false; }
+            if (! isArtefact (s8 (it->path().filename()))) { first = s8 (it->path().filename()); return false; }
         if (ie) { first.clear(); return false; }
         return true;
     };
+    const auto observeStore = [&] (bool& seen) -> bool      // false: the folder cannot be read (never taken as "absent")
     {
-        const auto op = [] (const char* what) { if (testOpLog) testOpLog (what); };
-        // the artefact is created in the registered data folder (the path still leads to it before and after)
-        const auto pin = writer_->lockDirectory ("data", "");
-        if (! pin->status.ok) { error = "data folder refused: " + pin->status.error + " " + pin->status.detail; return false; }
-        auto lk = store::DataFolderLock::acquire (dataDir_, op);
-        bool fallback = false;
-        if (lk.outcome == store::DataFolderLock::Outcome::CannotCreate)
-        {   // fallback eligibility (spec v1.6 §2): userdata.sqlite is observed as existing FIRST, and only THEN the artefact is
-            // established as absent by a fresh attempt to create it, which fails. An absence seen before that never counts.
-            if (testStartPause) testStartPause ("after_failed_create");
-            std::error_code se;
-            const bool dbSeen = fsys::exists (p8 (dataDir_) / "userdata.sqlite", se) && ! se;
-            lk = store::DataFolderLock::acquire (dataDir_, op);
-            if (lk.outcome == store::DataFolderLock::Outcome::CannotCreate)
+        std::error_code se;
+        seen = fsys::exists (p8 (dataDir_) / "userdata.sqlite", se);
+        op (se ? "db_unknown" : seen ? "db_observed" : "db_absent");
+        return ! se;
+    };
+    const auto lockFileError = [] (const std::string& detail)
+    {
+        return std::string ("data folder refused: the library's lock file (") + store::DataFolderLock::kName + ") in the data folder cannot be opened ("
+               + detail + "). Nothing was changed. Check that the file is an ordinary file you are allowed to open, then start the app again.";
+    };
+    const auto pin = writer_->lockDirectory ("data", "");   // the registered data folder: the path still leads to it after
+    if (! pin->status.ok) { error = "data folder refused: " + pin->status.error + " " + pin->status.detail; return false; }
+    bool deferred = false;                                  // a store without an artefact: the artefact comes after the roots
+    {
+        auto lk = store::DataFolderLock::acquire (dataDir_, op, false);
+        for (int round = 0; lk.outcome == store::DataFolderLock::Outcome::Absent || lk.outcome == store::DataFolderLock::Outcome::CannotCreate; ++round)
+        {
+            if (round >= 4) { error = lockFileError ("the lock file kept appearing and disappearing"); return false; }
+            const bool failedCreate = lk.outcome == store::DataFolderLock::Outcome::CannotCreate;
+            if (failedCreate && testStartPause) testStartPause ("after_failed_create");
+            // the database is observed FIRST; only then is the artefact's absence established afresh (an absence seen
+            // before the database was seen never counts)
+            bool dbSeen = false;
+            if (! observeStore (dbSeen)) { error = "user data unreadable: data folder cannot be read"; return false; }
+            if (dbSeen)
             {
-                if (dbSeen) fallback = true;   // an existing store in a folder where nothing can be created: StoreLock alone
-                else
-                {   // no store and no artefact, and none can be created: never the contention message
-                    std::string first;
-                    if (! noFiles (first))
-                    {
-                        if (first.empty()) { error = "user data unreadable: data folder cannot be listed"; return false; }
-                        error = "user data unreadable: database_missing (userdata.sqlite is missing but the data folder is not empty, e.g. "
-                                + first + "; refusing to start without the saved roots)";
-                        return false;
-                    }
-                    error = "user data: sidecar_create_failed-wal";   // the existing first-start message for a folder nothing can be created in
-                    return false;
-                }
+                lk = store::DataFolderLock::acquire (dataDir_, op, false);
+                if (lk.outcome == store::DataFolderLock::Outcome::Absent) { deferred = true; break; }
+                continue;                                   // created meanwhile by another starter: the normal path
             }
+            if (failedCreate)
+            {   // no store and no artefact, and none can be created: never the contention message. Classified from a
+                // listing taken BEFORE the artefact is looked for again: a starter that wrote anything listed here had
+                // created its artefact first, so it is found below and this start takes the normal path instead.
+                std::string pending;
+                std::error_code we;
+                if (fsys::file_size (p8 (dataDir_) / "userdata.sqlite-wal", we) > 0 && ! we)
+                    pending = "user data unreadable: wal_without_database (refusing to start without the saved roots)";
+                else if (std::string first; ! noFiles (first))
+                    pending = first.empty() ? "user data unreadable: data folder cannot be listed"
+                                            : "user data unreadable: database_missing (userdata.sqlite is missing but the data folder is not empty, e.g. "
+                                              + first + "; refusing to start without the saved roots)";
+                else
+                    pending = "user data: sidecar_create_failed-wal";   // the existing first-start message for a folder nothing can be created in
+                lk = store::DataFolderLock::acquire (dataDir_, op, false);
+                if (lk.outcome == store::DataFolderLock::Outcome::Absent) { error = pending; return false; }
+                continue;
+            }
+            lk = store::DataFolderLock::acquire (dataDir_, op, true);   // no store: a first start creates the artefact
         }
-        if (! fallback)
+        if (! deferred)
         {
             if (lk.outcome == store::DataFolderLock::Outcome::InUse) { error = "user data in use by another instance: " + lk.detail; return false; }
-            if (lk.outcome != store::DataFolderLock::Outcome::Held)
-            {
-                error = std::string ("data folder refused: the library's lock file (") + store::DataFolderLock::kName + ") in the data folder cannot be opened ("
-                        + lk.detail + "). Nothing was changed. Check that the file is an ordinary file you are allowed to open, then start the app again.";
-                return false;
-            }
+            if (lk.outcome != store::DataFolderLock::Outcome::Held) { error = lockFileError (lk.detail); return false; }
             if (! pin->stillValid()) { error = "data folder refused: the data folder changed while it was being opened. Nothing was written. Start the app again."; return false; }
             folderLock_ = std::move (lk.lock);
         }
     }
     // 1. bootstrap protection from the saved roots (read-only)
-    const bool haveStore = fsys::exists (p8 (dataDir_) / "userdata.sqlite", ec);
-    if (! haveStore && fsys::file_size (p8 (dataDir_) / "userdata.sqlite-wal", ec) > 0 && ! ec)
+    bool haveStore = fsys::exists (p8 (dataDir_) / "userdata.sqlite", ec);
+    if (deferred && ! haveStore) { error = "user data unreadable: userdata.sqlite disappeared while the library was being opened; start the app again"; return false; }
+    bool resumeFirstStart = false;
+    if (haveStore && folderLock_)
+    {   // WO-L-D15: a first start that ended (crash) after creating the empty userdata.sqlite and before its first committed
+        // write left an EMPTY store and at most its empty sidecars: under the lock, that is still a first start
+        std::error_code ze, we;
+        const auto mainSize = fsys::file_size (p8 (dataDir_) / "userdata.sqlite", ze);
+        const auto walSize = fsys::file_size (p8 (dataDir_) / "userdata.sqlite-wal", we);
+        if (! ze && mainSize == 0 && (we ? ! fsys::exists (p8 (dataDir_) / "userdata.sqlite-wal", we) : walSize == 0))
+        {
+            bool onlyStoreFiles = true; std::error_code ie;
+            for (fsys::directory_iterator it (p8 (dataDir_), ie); ! ie && it != fsys::directory_iterator(); it.increment (ie))
+            {
+                const auto n = s8 (it->path().filename());
+                if (! isArtefact (n) && n != "userdata.sqlite" && n != "userdata.sqlite-wal" && n != "userdata.sqlite-shm") { onlyStoreFiles = false; break; }
+            }
+            if (! ie && onlyStoreFiles) { haveStore = false; resumeFirstStart = true; op ("resume_first_start"); }
+        }
+    }
+    if (! haveStore && ! resumeFirstStart && fsys::file_size (p8 (dataDir_) / "userdata.sqlite-wal", ec) > 0 && ! ec)
     { error = "user data unreadable: wal_without_database (refusing to start without the saved roots)"; return false; }
     // N17 (ADV-3): a missing userdata.sqlite is a FIRST start only if the data folder is empty. Anything else in it
     // (sidecars of a lost store, the index, backups, scratch) means saved roots may have existed: refuse rather than
     // start without their protection.
-    if (! haveStore)
+    if (! haveStore && ! resumeFirstStart)
     {
         std::error_code ie; fsys::directory_iterator it (p8 (dataDir_), ie);
         if (ie) { error = "user data unreadable: data folder cannot be listed (" + ie.message() + ")"; return false; }
@@ -194,7 +249,7 @@ bool AppModel::openImpl (const std::string& dataDir, const std::string& exePath,
         if (testOpLog) testOpLog ("store_lock_attempt");
         storeLock_ = store::StoreLock::acquire (s8 (p8 (dataDir_) / "userdata.sqlite"), le);
         if (testOpLog) testOpLog (storeLock_ ? "store_lock_held" : "store_lock_refused");
-        if (! storeLock_) { error = "user data in use by another instance: " + le; return false; }
+        if (! storeLock_) { error = storeLockError (le); return false; }
         store::Db ro;
         if (auto r = ro.openSnapshot (reg_, "data", "userdata.sqlite", &bootWal_, snapshotBudget, &bootFp); ! r.ok) { error = "user data unreadable: " + r.message; return false; }
         std::vector<store::Row> cols;
@@ -240,28 +295,66 @@ bool AppModel::openImpl (const std::string& dataDir, const std::string& exePath,
         if (auto r = store::Db::fingerprint (reg_, "data", "userdata.sqlite", now); ! r.ok || ! (now == bootFp))
         { error = "protection unresolved: user data changed after the bootstrap snapshot (" + bootFp.text() + " -> " + now.text() + ")"; return false; }
     }
+    if (deferred)
+    {   // WO-L-D15 (D26): a store without an artefact. StoreLock is held and every saved root is re-proved (nothing has been
+        // written): only now is the artefact created and the data-folder lock taken. A starter that opened an artefact
+        // created meanwhile is refused at StoreLock and lets it go at once, so a held lock is retried briefly.
+        auto lk = store::DataFolderLock::acquire (dataDir_, op, true);
+        for (int i = 0; i < 50 && lk.outcome == store::DataFolderLock::Outcome::InUse; ++i)
+        {
+            std::this_thread::sleep_for (std::chrono::milliseconds (20));
+            lk = store::DataFolderLock::acquire (dataDir_, op, true);
+        }
+        if (lk.outcome == store::DataFolderLock::Outcome::Held)
+        {
+            if (! pin->stillValid()) { error = "data folder refused: the data folder changed while it was being opened. Nothing was written. Start the app again."; return false; }
+            folderLock_ = std::move (lk.lock);
+        }
+        else if (lk.outcome == store::DataFolderLock::Outcome::CannotCreate) op ("fallback");   // database observed first: StoreLock alone
+        else if (lk.outcome == store::DataFolderLock::Outcome::InUse) { error = "user data in use by another instance: " + lk.detail; return false; }
+        else { error = lockFileError (lk.detail); return false; }
+    }
     // 2. writable stores, only now
     if (! storeLock_)
     {   // WO-L-D15: a first start (this process holds the data-folder lock): userdata.sqlite is created EMPTY and the
-        // session lock is taken on it BEFORE anything is written into the store (the sidecars, the pragmas, the migrations)
+        // session lock is taken on it BEFORE anything is written into the store (the sidecars, the pragmas, the migrations).
+        // A first start that crashed after creating the empty file resumes here with that file.
         std::string le;
         if (! folderLock_) { error = "user data: first start without the data-folder lock"; return false; }   // cannot happen (fallback needs a store)
-        if (! store::StoreLock::createEmpty (s8 (p8 (dataDir_) / "userdata.sqlite"), le)) { error = "user data: " + le; return false; }
-        if (testOpLog) testOpLog ("store_file_create");
+        if (! resumeFirstStart)
+        {
+            if (! store::StoreLock::createEmpty (s8 (p8 (dataDir_) / "userdata.sqlite"), le)) { error = "user data: " + le; return false; }
+            if (testOpLog) testOpLog ("store_file_create");
+        }
         if (testStartPause) testStartPause ("after_store_created");
         if (testOpLog) testOpLog ("store_lock_attempt");
         storeLock_ = store::StoreLock::acquire (s8 (p8 (dataDir_) / "userdata.sqlite"), le);
         if (testOpLog) testOpLog (storeLock_ ? "store_lock_held" : "store_lock_refused");
-        if (! storeLock_) { error = "user data in use by another instance: " + le; return false; }
+        if (! storeLock_) { error = storeLockError (le); return false; }
         if (testStartPause) testStartPause ("after_store_lock");
     }
-    if (testOpLog) testOpLog ("store_write");
+    if (! folderLock_)
+    {   // the fallback (StoreLock alone): the artefact is tried once more right before the first write - a folder that has
+        // become writable meanwhile gets the full lock; otherwise nothing can be created in it and StoreLock keeps the
+        // session exclusive (every start takes StoreLock before any access to the store)
+        auto lk = store::DataFolderLock::acquire (dataDir_, op, true);
+        if (lk.outcome == store::DataFolderLock::Outcome::Held && pin->stillValid()) folderLock_ = std::move (lk.lock);
+        else if (lk.outcome == store::DataFolderLock::Outcome::InUse) { error = "user data in use by another instance: " + lk.detail; return false; }
+    }
+    // the artefact still names the locked file (POSIX: not unlinked or replaced since) - checked right before the first write
+    if (folderLock_ && ! folderLock_->stillAtPath())
+    { error = std::string ("data folder refused: the library's lock file (") + store::DataFolderLock::kName + ") was removed or replaced while the library was being opened. Nothing was written. Start the app again."; return false; }
     if (auto r = ud_.open (reg_, "data"); ! r.ok) { error = "user data: " + r.message; return false; }
     const std::string readOnly = ud_.db().writesDisabled();     // N20 R21-05: disk full at open - the library opens read only
     // N11 SLD-G1a-018: this session owns the user-data store exclusively (one writer, no foreign snapshot that could
     // hold a checkpoint back); a store already in use by another instance or reader makes the session fail closed
     if (auto r = ud_.db().exec ("PRAGMA locking_mode=EXCLUSIVE; BEGIN IMMEDIATE; COMMIT;"); ! r.ok)
-    { ud_.db().close(); error = "user data in use by another instance: " + r.message; return false; }
+    {   // WO-L-D15: the contention message only for a lock another holder has (SQLITE_BUSY 5 / SQLITE_LOCKED 6)
+        const int primary = r.code & 0xff;
+        ud_.db().close();
+        error = (primary == 5 || primary == 6 ? "user data in use by another instance: " : "user data unreadable: ") + r.message;
+        return false;
+    }
     {   // N13 SLD-G1a-020: the live store (SQLite's own recovery) must hold exactly the root RECORDS the bootstrap
         // snapshot protected (id, path, kind and saved identity) - otherwise the session fails closed
         std::vector<store::Row> cols, live;
@@ -274,7 +367,6 @@ bool AppModel::openImpl (const std::string& dataDir, const std::string& exePath,
         if (liveRec != bootRoots_)
         { ud_.db().close(); error = "protection unresolved: saved roots differ from the bootstrap snapshot"; return false; }
     }
-    if (testOpLog) testOpLog ("store_write");
     if (auto r = idx_.open (reg_, "data"); ! r.ok) { error = "index: " + r.message; return false; }
     // record identities of roots saved before identities were stored
     for (auto& root : reg_.roots())

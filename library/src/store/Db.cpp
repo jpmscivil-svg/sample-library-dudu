@@ -175,6 +175,7 @@ DbResult Db::open (const fs::RootRegistry& reg, const std::string& rootId, const
     if (! lock_->status.ok) { const auto e = lock_->status; lock_.reset(); return { false, 0, "db_directory: " + e.error + " " + e.detail }; }
     std::string p;
     if (auto r = validatedDbPath (reg, rootId, relPath, p); ! r.ok) { lock_.reset(); return r; }
+    if (testWriteLog) testWriteLog ("store_write");                   // WO-L-D15: the first write of this open follows
     for (const char* sfx : { "-wal", "-shm" })
         if (! precreate (p + sfx)) { lock_.reset(); return { false, 0, std::string ("sidecar_create_failed") + sfx }; }
     if (auto r = validatedDbPath (reg, rootId, relPath, p); ! r.ok) { lock_.reset(); return r; }   // nothing swapped meanwhile
@@ -204,6 +205,7 @@ DbResult Db::open (const fs::RootRegistry& reg, const std::string& rootId, const
 }
 
 std::function<void()> Db::testBetweenSnapshotReads;
+std::function<void (const char*)> Db::testWriteLog;
 std::function<bool (std::uint64_t)> Db::testAllocationGate;
 bool Db::testForceStreamedSnapshot = false;
 std::uint64_t Db::testDiagnoseBudget = 0;
@@ -785,7 +787,7 @@ StoreLock::~StoreLock()
 // ---- DataFolderLock (WO-L-D15)
 bool DataFolderLock::testForceCreateFailure = false;
 
-DataFolderLock::Result DataFolderLock::acquire (const std::string& dataDir, const std::function<void (const char*)>& op)
+DataFolderLock::Result DataFolderLock::acquire (const std::string& dataDir, const std::function<void (const char*)>& op, bool create)
 {
     auto log = [&] (const char* what) { if (op) op (what); };
     Result res;
@@ -811,6 +813,7 @@ DataFolderLock::Result DataFolderLock::acquire (const std::string& dataDir, cons
         }
         const DWORD e = GetLastError();
         if (e != ERROR_FILE_NOT_FOUND) { res.outcome = Outcome::CannotOpen; res.detail = "open error " + std::to_string (e); return res; }
+        if (! create) { log ("artefact_absent"); res.outcome = Outcome::Absent; return res; }
         if (testForceCreateFailure) { log ("artefact_create_failed"); res.outcome = Outcome::CannotCreate; res.detail = "create error (test)"; return res; }
         h = CreateFileW (w.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_NEW,
                          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
@@ -835,8 +838,11 @@ DataFolderLock::Result DataFolderLock::acquire (const std::string& dataDir, cons
         return res;
     }
     l->native_ = (std::intptr_t) h;
+    l->path_ = path;
 #else
     const std::string path = dataDir + (! dataDir.empty() && dataDir.back() == '/' ? "" : "/") + kName;
+    for (int relock = 0; ; ++relock)
+    {
     int fd = -1;
     for (int attempt = 0; attempt < 3 && fd < 0; ++attempt)
     {
@@ -851,6 +857,7 @@ DataFolderLock::Result DataFolderLock::acquire (const std::string& dataDir, cons
             break;
         }
         if (errno != ENOENT) { res.outcome = Outcome::CannotOpen; res.detail = std::strerror (errno); return res; }
+        if (! create) { log ("artefact_absent"); res.outcome = Outcome::Absent; return res; }
         if (testForceCreateFailure) { log ("artefact_create_failed"); res.outcome = Outcome::CannotCreate; res.detail = "Permission denied (test)"; return res; }
         fd = ::open (path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd >= 0) { log ("artefact_create"); break; }
@@ -872,12 +879,29 @@ DataFolderLock::Result DataFolderLock::acquire (const std::string& dataDir, cons
         res.detail = e == EWOULDBLOCK ? "data_folder_in_use" : std::strerror (e);
         return res;
     }
-    l->native_ = fd;
+    // the path must still name the file now locked: one that was unlinked or replaced meanwhile is let go (retried)
+    struct stat held {}, named {};
+    if (::fstat (fd, &held) == 0 && ::lstat (path.c_str(), &named) == 0 && held.st_dev == named.st_dev && held.st_ino == named.st_ino)
+    { l->native_ = fd; l->path_ = path; break; }
+    ::close (fd);
+    log ("artefact_replaced");
+    if (relock >= 3) { res.outcome = Outcome::Indeterminate; res.detail = "the lock file kept changing"; return res; }
+    }
 #endif
     log ("data_lock_held");
     res.outcome = Outcome::Held;
     res.lock = std::move (l);
     return res;
+}
+
+bool DataFolderLock::stillAtPath() const
+{
+#ifdef _WIN32
+    return native_ != -1;          // opened without FILE_SHARE_DELETE: it cannot be deleted or renamed while held
+#else
+    struct stat held {}, named {};
+    return native_ >= 0 && ::fstat ((int) native_, &held) == 0 && ::lstat (path_.c_str(), &named) == 0 && held.st_dev == named.st_dev && held.st_ino == named.st_ino;
+#endif
 }
 
 DataFolderLock::~DataFolderLock()

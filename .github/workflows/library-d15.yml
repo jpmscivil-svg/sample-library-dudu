@@ -38,49 +38,71 @@ jobs:
           T=$(find build -type f \( -name sld_tests -o -name sld_tests.exe \) | head -1)
           echo "T=$T" >> "$GITHUB_ENV"
           { echo "job $JOB"; echo "runner $ImageOS $ImageVersion"; echo "candidate $(git rev-parse HEAD)"; echo "user $(id -un 2>/dev/null || whoami)"; } | tee out/receipt-header.txt
-      - name: Checks on the candidate (C1 x25 under load, C2a/C2b/C2c x10, C5-exec, C6, C7a, C7b, C8)
+      - name: Checks on the candidate (C1 x25 under load, C2a/C2b/C2c x10, C5-exec, C6, C7a, C7b, C8, crash, legacy, G-SRC)
         run: |
-          set +e -uo pipefail   # every run is recorded; the step fails at the end if any run failed
+          set +e -uo pipefail   # every run is recorded at once; the step fails at the end if any run failed
           R=out/receipt-$JOB.txt; : > "$R"; bad=0
-          one () {  # one numbered run line: <item> <run label> <filter> [env...]
-            local item="$1" label="$2" filter="$3"; shift 3
-            local key="$item-${label//\//-of-}"; local f="out/$key.jsonl"
+          EXE_SHA=$(sha256sum "$T" | cut -d' ' -f1)
+          rec () { echo "VP1|$JOB|$*|utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)" | tee -a "$R"; }   # flushed to the job log at once (VP-1 §3)
+          rec "PROV|candidate=$CAND|exe_sha256=$EXE_SHA|run=$GITHUB_RUN_ID|attempt=$GITHUB_RUN_ATTEMPT"
+          one () {  # <item> <run n> <of N> <test filter> [env...]: one run line per run (VP-1 §9)
+            local item="$1" n="$2" of="$3" filter="$4"; shift 4
+            local key="$item-$n-of-$of"; local f="out/$key.jsonl"
             env "$@" "$T" --filter "$filter" --results "$f" > "out/$key.txt" 2>&1; local rc=$?
-            local n=$(grep -c '"pass":true' "$f" 2>/dev/null || true)
-            if [ $rc -eq 0 ] && [ "${n:-0}" -ge 1 ]; then echo "$JOB $item run $label: PASS" | tee -a "$R"; else echo "$JOB $item run $label: FAIL (exit $rc)" | tee -a "$R"; bad=1; cat "out/$key.txt"; fi
+            local npass=$(grep -c '"pass":true' "$f" 2>/dev/null); local nskip=$(grep -c '"skipped":"[^"]' "$f" 2>/dev/null)
+            local ev=$(sha256sum "$f" 2>/dev/null | cut -d' ' -f1)
+            local st=failed; if [ $rc -eq 0 ] && [ "${npass:-0}" -ge 1 ]; then st=passed; elif [ $rc -eq 0 ] && [ "${nskip:-0}" -ge 1 ]; then st=not_run; fi
+            local lbl="$item"; [ "$of" != 1 ] && lbl="$item#$n"
+            rec "$lbl|$st|exe_sha256=$EXE_SHA|assertion=$filter|evidence_sha256=${ev:-none}"
+            [ $st = passed ] || { bad=1; cat "out/$key.txt" | tail -40; }
+            echo "$st" >> "out/status-$item.txt"
           }
-          for i in $(seq -w 1 25); do one C1 "$i/25" "D15.C1_" SLD_D15_LOAD=1 SLD_D15_C1_ROUNDS=8; done
-          for item in C2a C2b C2c; do for i in $(seq -w 1 10); do one "$item" "$i/10" "D15.${item}_" SLD_D15_C2_ROUNDS=1; done; done
-          for item in C5exec C6 C7a C7b C8; do one "$item" "1/1" "D15.${item}_" SLD_D15_C2_ROUNDS=1; done
-          echo "candidate checks: $([ $bad -eq 0 ] && echo all PASS || echo FAILURES)" | tee -a "$R"
+          summary () { local item="$1" of="$2"; local p=$(grep -c '^passed$' "out/status-$item.txt" 2>/dev/null); rec "$item|summary|passed=${p:-0}|runs=$of"; }
+          for i in $(seq 1 25); do one C1 $i 25 "D15.C1_" SLD_D15_LOAD=1 SLD_D15_C1_ROUNDS=8; done; summary C1 25
+          for item in C2a C2b C2c; do for i in $(seq 1 10); do one "$item" $i 10 "D15.${item}_" SLD_D15_C2_ROUNDS=1; done; summary "$item" 10; done
+          one C5-exec 1 1 "D15.C5exec_"
+          one C6 1 1 "D15.C6_"
+          one C7a 1 1 "D15.C7a_"
+          one C7b 1 1 "D15.C7b_"
+          one C8 1 1 "D15.C8_"
+          one X-crash 1 1 "D15.CrashDuringFirstStart"
+          one X-legacy 1 1 "D15.LegacyStoreWithoutArtefact"
+          one X-gsrc 1 1 "D15.LegacyStoreInsideASavedSource"
+          rec "checks|$([ $bad -eq 0 ] && echo all_passed || echo failures)"
           exit $bad
       - name: Trials T1-T4 (mutants on throwaway local branches; paired controls = the candidate runs above)
         if: always()
         run: |
           set +e -uo pipefail
           R=out/receipt-$JOB.txt; bad=0
+          rec () { echo "VP1|$JOB|$*|utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)" | tee -a "$R"; }
           git config user.email "ci@invalid"; git config user.name "ci"
-          trial () {  # <T> <item> <filter> <rounds env>
-            local t="$1" item="$2" filter="$3" envs="$4"
-            local control=$(grep -E "^$JOB $item run [0-9]+/" "$R" | head -1 | grep -c ': PASS' || true)
+          trial () {  # <T> <check> <test filter> <registered assertion marker in the result notes> <env>
+            local t="$1" item="$2" filter="$3" marker="$4" envs="$5"
+            local control=$(grep -E "^VP1\|$JOB\|$item(#1)?\|" "$R" | head -1 | cut -d'|' -f4)
             git checkout -q -B "mutant-$t" "$CAND"
-            if ! python3 library/tests/d15/make_mutant.py "$t" library/app/AppModel.cpp; then echo "$JOB $t: not_executed (mutant not applied)" | tee -a "$R"; bad=1; git checkout -q -- .; return; fi
-            if ! cmake --build build --config Release --target sld_tests -j4 > "out/$t-build.txt" 2>&1; then echo "$JOB $t: not_executed (mutant build failed)" | tee -a "$R"; bad=1; git checkout -q -- .; return; fi
+            if ! python3 library/tests/d15/make_mutant.py "$t" library/app/AppModel.cpp; then rec "$t|not_executed|reason=mutant_not_applied"; bad=1; git checkout -q -- .; return; fi
+            if ! cmake --build build --config Release --target sld_tests -j4 > "out/$t-build.txt" 2>&1; then rec "$t|not_executed|reason=mutant_build_failed"; bad=1; git checkout -q -- .; return; fi
+            local msha=$(sha256sum "$T" | cut -d' ' -f1)
             env $envs "$T" --filter "$filter" --results "out/$t-mutant.jsonl" > "out/$t-mutant.txt" 2>&1; local rc=$?
-            local detected=no
-            if [ $rc -ne 0 ] && grep -q '"pass":false' "out/$t-mutant.jsonl"; then detected=yes; fi
-            echo "$JOB $t: mutant $([ $detected = yes ] && echo 'FAILED as expected' || echo 'NOT detected') on $item; control $item on the candidate: $([ "$control" = 1 ] && echo PASS || echo 'not PASS')" | tee -a "$R"
-            grep -o '"notes":{[^}]*}' "out/$t-mutant.jsonl" | head -3 | cut -c1-600 | sed "s/^/    $t /" | tee -a "$R"
-            if [ $detected != yes ] || [ "$control" != 1 ]; then bad=1; fi
+            local ev=$(sha256sum "out/$t-mutant.jsonl" 2>/dev/null | cut -d' ' -f1)
+            # killed = the REGISTERED assertion failed on the mutant (its marker is in the failing result) and the control passed
+            local disp
+            if [ "$control" != passed ]; then disp=not_executed
+            elif [ $rc -ne 0 ] && grep -q '"pass":false' "out/$t-mutant.jsonl" && grep -qF "$marker" "out/$t-mutant.jsonl"; then disp=killed
+            elif [ $rc -eq 0 ]; then disp=survived
+            else disp=wrong_cause; fi
+            rec "$t|$disp|check=$item|control=$control|mutant_exe_sha256=$msha|assertion_marker=$marker|evidence_sha256=${ev:-none}"
+            [ $disp = killed ] || { bad=1; tail -40 "out/$t-mutant.txt"; }
             git checkout -q -- .
           }
-          trial T1 C1 "D15.C1_" "SLD_D15_C1_ROUNDS=8"
-          trial T2 C7a "D15.C7a_" "SLD_D15_C2_ROUNDS=1"
-          trial T3 C5exec "D15.C5exec_" "SLD_D15_C2_ROUNDS=1"
-          trial T4 C7b "D15.C7b_" "SLD_D15_C2_ROUNDS=1"
+          trial T1 C1 "D15.C1_" 'c1_order_failed' "SLD_D15_C1_ROUNDS=8"
+          trial T2 C7a "D15.C7a_" '"probe_during_session":"held' "SLD_D15_C2_ROUNDS=1"
+          trial T3 C5-exec "D15.C5exec_" 'not empty, e.g. library-session.lock' "SLD_D15_C2_ROUNDS=1"
+          trial T4 C7b "D15.C7b_" '"probe_during_session":"held' "SLD_D15_C2_ROUNDS=1"
           git checkout -q --detach "$CAND"
-          echo "trials: $([ $bad -eq 0 ] && echo all detected with passing controls || echo 'NOT all detected / controls')" | tee -a "$R"
-          cat out/receipt-header.txt "$R"
+          rec "trials|$([ $bad -eq 0 ] && echo all_killed || echo not_all_killed)"
+          cat out/receipt-header.txt
           exit $bad
       - uses: actions/upload-artifact@v4
         if: always()

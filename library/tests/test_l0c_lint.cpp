@@ -22,7 +22,7 @@ TEST (L0cLint, SourceFilesAreOpenedOnlyThroughTheReviewedPrimitives)
     // every file under app/ and src/ is scanned; every site below was reviewed.
     // "name only" entries are member functions / declarations / text that share a C function's name (no file call).
     const std::map<std::string, std::pair<int, const char*>> allowed {
-        { "app/AppModel.cpp",       { 29, "the DATA root only (existence/emptiness checks at open, WO-L-D15: the emptiness rule skips the lock artefact and the fallback observes userdata.sqlite; backups/ listing, dates and reading; the index file's size for the removal WAL bound, SLD-G2a-001); path helpers; the fsys alias; 'link (' in a message (name only); <fstream> include" } },
+        { "app/AppModel.cpp",       { 35, "the DATA root only (existence/emptiness checks at open, WO-L-D15: the emptiness rule skips the lock artefact, the existence of userdata.sqlite is observed before an artefact is created, a no-store folder that cannot be written is classified (wal size, listing), and an empty store left by a crashed first start is recognised (sizes, listing); backups/ listing, dates and reading; the index file's size for the removal WAL bound, SLD-G2a-001); path helpers; the fsys alias; 'link (' in a message (name only); <fstream> include" } },
         { "app/AppModel.h",         {  1, "AppModel::open declaration (name only)" } },
         { "app/Diagnose.cpp",       { 31, "the DATA root and an owner-chosen restore TARGET (never a source); data-file headers; path helpers; the fsys alias; 'link (' in messages (name only)" } },
         { "app/Main.cpp",           {  9, "console handles (freopen_s of stdout/stderr for --diagnose/--selftest on Windows); TextEditor::setReadOnly and KitView::open (UI, name only)" } },

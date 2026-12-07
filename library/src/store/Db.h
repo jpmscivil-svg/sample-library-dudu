@@ -67,6 +67,9 @@ public:
     static DbResult fingerprint (const fs::RootRegistry& reg, const std::string& rootId, const std::string& relPath, Fingerprint& out);
     // Test hooks: called between reading the main file and the -wal; allocation gate (return false = allocation fails)
     static std::function<void()> testBetweenSnapshotReads;
+    // WO-L-D15 operation log (tests only, inert unless set): told "store_write" at the first write of every writable open
+    // (before the -wal/-shm sidecars are created), so a store write is logged where it happens, whoever calls open()
+    static std::function<void (const char*)> testWriteLog;
     static std::function<bool (std::uint64_t)> testAllocationGate;
     static bool testForceStreamedSnapshot;     // N20 R25-05 tests: the streamed snapshot even when the image would fit
     static std::uint64_t testDiagnoseBudget;
@@ -243,7 +246,8 @@ public:
         InUse,          // the artefact exists and another process holds its lock
         CannotOpen,     // the artefact exists but cannot be opened (or is not a plain file)
         CannotCreate,   // there is no artefact and creating one failed clearly (no permission, read-only, disk full)
-        Indeterminate   // any other failure: never treated as "absent"
+        Indeterminate,  // any other failure: never treated as "absent"
+        Absent          // open-only attempt (create = false): there is no artefact; nothing was created
     };
     struct Result
     {
@@ -251,9 +255,15 @@ public:
         std::string detail;
         std::unique_ptr<DataFolderLock> lock;      // set when Held
     };
-    // op (optional) is told every operation in order: artefact_open, artefact_create, artefact_create_failed,
-    // data_lock_attempt, data_lock_held, data_lock_refused (WO-L-D15 C1 operation log; tests only)
-    static Result acquire (const std::string& dataDir, const std::function<void (const char*)>& op = {});
+    // op (optional) is told every operation in order: artefact_open, artefact_absent, artefact_create,
+    // artefact_create_failed, data_lock_attempt, data_lock_held, data_lock_refused (WO-L-D15 operation log; tests only).
+    // create = false: an existing artefact is opened and locked, a missing one is reported Absent (nothing is created).
+    // POSIX: after the lock is taken the path must still name the locked file (an artefact unlinked or replaced
+    // meanwhile is let go and the open is retried), so two starters never hold locks on two different files.
+    static Result acquire (const std::string& dataDir, const std::function<void (const char*)>& op = {}, bool create = true);
+    // true while the artefact's path still names the locked file (POSIX: same device and inode; Windows: the held
+    // handle denies delete and rename sharing, so the file cannot be removed or replaced while the lock is held)
+    bool stillAtPath() const;
     ~DataFolderLock();
     DataFolderLock (const DataFolderLock&) = delete;
     DataFolderLock& operator= (const DataFolderLock&) = delete;
@@ -261,6 +271,7 @@ public:
 private:
     DataFolderLock() = default;
     std::intptr_t native_ = -1;
+    std::string path_;
 };
 
 } // namespace sld::store
