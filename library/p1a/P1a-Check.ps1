@@ -219,46 +219,256 @@ function ResourceCheck($r) {
     if ($bad.Count) { Check "resources: $($r.Label)" 'FAIL' ("budget exceeded (" + ($bad -join ', ') + "): $d") } else { Check "resources: $($r.Label)" 'PASS' $d }
 }
 
-# bench gates: the gates of library/tools/check_budgets.py (owner PCs have no Python); a missing field throws (strict mode)
+# bench gates: the gates of library/tools/check_budgets.py (owner PCs have no Python). WO-L2 (PC05 v3 section 9.2): ALL 31 gates
+# on every input. A field a gate reads that is missing, null, of the wrong JSON type, or a non-finite token (NaN,
+# Infinity, -Infinity) is that gate's FAIL with the field and the reason - never a skip and never a throw. The JSON is
+# read by the small parser below (not ConvertFrom-Json), so Windows PowerShell 5.1 and PowerShell 7 read the same
+# types and a non-finite token is attributed to its field. Input: the bench JSON text ($null = no file; an object
+# already parsed by ConvertFrom-Json is accepted too). Returns Lines (["INPUT REJECTED: <reason>"], 31 gate lines,
+# "N of 31 evaluated, F failed"), Bad, Evaluated, Summary, Verdict, Exit (0 only at 31 of 31 evaluated and passed).
 function BenchGates($b) {
-    $script:gl = New-Object System.Collections.Generic.List[string]; $script:gbad = 0
-    function G([string]$n, $v, [string]$lim, [bool]$ok) { $script:gl.Add(("{0}  {1}: {2} (limit {3})" -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $n, $v, $lim)); if (-not $ok) { $script:gbad++ } }
-    $idx = [double]$b.LP7_index_bytes_per_file * [double]$b.indexed_files
-    G 'corpus indexed' $b.scan_identified "== $($b.corpus_files)" ($b.scan_completed -eq $true -and [double]$b.scan_identified -eq [double]$b.corpus_files)
-    G 'sources registered' "$($b.add_Src),$($b.add_Src2),$($b.add_Src3)" 'all ok' ($b.add_Src -eq 'ok' -and $b.add_Src2 -eq 'ok' -and $b.add_Src3 -eq 'ok')
-    G 'L-P1 start, warm (ms)' $b.LP1_start_warm_ms '<= 2000' ([double]$b.LP1_start_warm_ms -le 2000)
-    G 'L-P2 filter p95 idle (ms)' $b.LP2_filter_idle_ms.p95 '<= 100' ([double]$b.LP2_filter_idle_ms.p95 -le 100 -and [double]$b.LP2_filter_idle_ms.n -ge 100)
-    G 'L-P2 filter p95 while indexing (ms)' $b.LP2_filter_while_indexing_ms.p95 '<= 200' ([double]$b.LP2_filter_while_indexing_ms.p95 -le 200 -and [double]$b.LP2_filter_while_indexing_ms.n -ge 100)
-    G 'L-P4 audition prefetched p95 (ms)' $b.LP4_audition_prefetched_ms.p95 '<= 30' ([double]$b.LP4_audition_prefetched_ms.p95 -le 30)
-    G 'L-P4 audition not-yet-decoded p95 (ms)' $b.LP4_audition_cold_ms.p95 '<= 80 over >= 20' ([double]$b.LP4_audition_cold_ms.p95 -le 80 -and [double]$b.LP4_audition_cold_ms.n -ge 20)
-    G 'L-P7 index bytes per file' $b.LP7_index_bytes_per_file '<= 1536' ([double]$b.LP7_index_bytes_per_file -le 1536)
-    G 'L-P7 WAL+SHM after indexing (bytes)' $b.LP7_wal_shm_bytes '<= 25% of index' ([double]$b.LP7_wal_shm_bytes -le $idx * 0.25)
-    G 'L-P7 WAL+SHM peak while indexing (bytes)' $b.LP7_wal_shm_peak_while_indexing_bytes '<= 25% of index' ([double]$b.LP7_wal_shm_peak_while_indexing_bytes -le $idx * 0.25)
-    G 'L-P8 UI process (MiB)' $b.LP8_ui_peak_rss_mb "<= $(MiBs $Budget.ui)" ([double]$b.LP8_ui_peak_rss_mb * $MiB -le $Budget.ui)
-    G 'audition cache budget (bytes)' $b.audition_cache_budget '== 256 MiB' ([double]$b.audition_cache_budget -eq 268435456 -and [double]$b.audition_cache_bytes -le [double]$b.audition_cache_budget)
-    G 'worker peak (MiB)' $b.worker_peak_mb "<= $(MiBs $Budget.worker)" ([double]$b.worker_peak_mb -gt 0 -and [double]$b.worker_peak_mb * $MiB -le $Budget.worker)
-    G 'worker cap' $b.worker_cap '== 2' ([double]$b.worker_cap -eq 2)
-    G 'L-P12 cancel takes effect' $b.LP12_cancel_was_running 'true' ($b.LP12_cancel_was_running -eq $true)
-    G 'L-P12 shutdown (ms)' $b.LP12_shutdown_ms '< 2000' ([double]$b.LP12_shutdown_ms -lt 2000)
-    G 'L-P13 idle CPU (%)' $b.LP13_idle_cpu_percent '< 1' ([double]$b.LP13_idle_cpu_percent -lt 1)
-    if ($b.PSObject.Properties.Name -contains 'LP3_similar_ms') {
-        G 'L-P3 similarity p95 (ms)' $b.LP3_similar_ms.p95 '<= 150 over >= 100' ([double]$b.LP3_similar_ms.p95 -le 150 -and [double]$b.LP3_similar_ms.n -ge 100)
-        G 'L-P7 vector bytes per audio' $b.LP7_vector_bytes_per_audio '<= 256' ([double]$b.LP7_vector_bytes_per_audio -le 256)
-        G 'similarity analysis complete' "$($b.describe_analysed)/$($b.descriptors_stored)/$($b.describe_failed)/$($b.describe_remaining)/$($b.describe_errors)" 'analysed == stored > 0, 0 failed, 0 remaining, no error' `
-          ([double]$b.describe_analysed -gt 0 -and [double]$b.describe_analysed -eq [double]$b.descriptors_stored -and [double]$b.describe_failed -eq 0 -and [double]$b.describe_remaining -eq 0 -and $b.describe_errors -eq 'none')
-        G 'similarity queries answered' "$($b.similar_errors)/$($b.similar_short_results)" '0 errors, 0 short' ([double]$b.similar_errors -eq 0 -and [double]$b.similar_short_results -eq 0)
-        G 'L-P3 cold similarity incl. index rebuild (ms)' $b.LP3_similar_cold_ms '<= 2000' ([double]$b.LP3_similar_cold_ms -le 2000)
-        G '50k items tagged' $b.organise_tagged '>= 50000' ([double]$b.organise_tagged -ge 50000)
-        G 'L-P2 rule query p95, 50k tagged (ms)' $b.LP2_rule_query_50k_tagged_ms.p95 '<= 100' ([double]$b.LP2_rule_query_50k_tagged_ms.p95 -le 100 -and [double]$b.LP2_rule_query_50k_tagged_ms.n -ge 100)
-        G 'L-P2 first page cold, background count p95 (ms)' $b.LP2_async_first_page_cold_ms.p95 '<= 100' ([double]$b.LP2_async_first_page_cold_ms.p95 -le 100 -and [double]$b.LP2_async_first_page_cold_ms.n -ge 8)
-        G 'background counts exact and correct' "$($b.LP2_async_count_exact)/$($b.LP2_async_count_wrong)" '8 exact, 0 wrong' ([double]$b.LP2_async_count_exact -eq 8 -and [double]$b.LP2_async_count_wrong -eq 0)
-        G 'rapid view changes: newest count, in order' "$($b.LP2_async_rapid_newest_delivered)/$($b.LP2_async_rapid_in_order)" 'true, true' ($b.LP2_async_rapid_newest_delivered -eq $true -and $b.LP2_async_rapid_in_order -eq $true)
-        G 'L-P2 page p95 during rapid view changes (ms)' $b.LP2_async_rapid_page_ms.p95 '<= 100' ([double]$b.LP2_async_rapid_page_ms.p95 -le 100)
-        G 'L-P2 page p95 while editing + indexing (ms)' $b.LP2_async_busy_page_ms.p95 '<= 200' ([double]$b.LP2_async_busy_page_ms.p95 -le 200 -and [double]$b.LP2_async_busy_page_ms.n -ge 10)
-        G 'count exact once the data is still' $b.LP2_async_after_busy_exact_correct 'true' ($b.LP2_async_after_busy_exact_correct -eq $true)
-        G 'L-P8 UI peak incl. background count (MiB)' $b.LP8_ui_peak_rss_after_async_mb "<= $(MiBs $Budget.ui)" ([double]$b.LP8_ui_peak_rss_after_async_mb * $MiB -le $Budget.ui)
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $mib = 1048576; $uiB = [int64](800 * $mib); $wkB = [int64](512 * $mib)
+    $bv = Get-Variable -Name Budget -ValueOnly -ErrorAction SilentlyContinue
+    if ($bv -is [hashtable] -and $bv.ContainsKey('ui') -and $bv.ContainsKey('worker')) { $uiB = [int64]$bv.ui; $wkB = [int64]$bv.worker }
+    $script:bgTxt = ''; $script:bgPos = 0
+    function BgFail([string]$m) { throw (New-Object System.FormatException $m) }
+    function BgWs { while ($script:bgPos -lt $script:bgTxt.Length -and " `t`r`n".IndexOf($script:bgTxt[$script:bgPos]) -ge 0) { $script:bgPos++ } }
+    function BgVal([int]$depth) {
+        if ($depth -gt 200) { BgFail 'nested too deeply' }
+        BgWs
+        $t = $script:bgTxt; $i = $script:bgPos
+        if ($i -ge $t.Length) { BgFail "unexpected end at character $i" }
+        $c = $t[$i]
+        if ($c -eq '{') {
+            $o = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
+            $script:bgPos++; BgWs
+            if ($script:bgPos -lt $t.Length -and $t[$script:bgPos] -eq '}') { $script:bgPos++; return ,$o }
+            while ($true) {
+                BgWs
+                if ($script:bgPos -ge $t.Length -or $t[$script:bgPos] -ne '"') { BgFail "expected a key at character $($script:bgPos)" }
+                $k = BgStr; BgWs
+                if ($script:bgPos -ge $t.Length -or $t[$script:bgPos] -ne ':') { BgFail "expected ':' at character $($script:bgPos)" }
+                $script:bgPos++
+                $o[$k] = BgVal ($depth + 1); BgWs                                  # a repeated key: the last one counts (as Python)
+                if ($script:bgPos -lt $t.Length -and $t[$script:bgPos] -eq ',') { $script:bgPos++; continue }
+                if ($script:bgPos -lt $t.Length -and $t[$script:bgPos] -eq '}') { $script:bgPos++; return ,$o }
+                BgFail "expected ',' or '}' at character $($script:bgPos)"
+            }
+        }
+        if ($c -eq '[') {
+            $a = New-Object System.Collections.Generic.List[object]
+            $script:bgPos++; BgWs
+            if ($script:bgPos -lt $t.Length -and $t[$script:bgPos] -eq ']') { $script:bgPos++; return ,($a.ToArray()) }
+            while ($true) {
+                $a.Add((BgVal ($depth + 1))); BgWs
+                if ($script:bgPos -lt $t.Length -and $t[$script:bgPos] -eq ',') { $script:bgPos++; continue }
+                if ($script:bgPos -lt $t.Length -and $t[$script:bgPos] -eq ']') { $script:bgPos++; return ,($a.ToArray()) }
+                BgFail "expected ',' or ']' at character $($script:bgPos)"
+            }
+        }
+        if ($c -eq '"') { return (BgStr) }
+        foreach ($lit in @(@('true', $true), @('false', $false), @('null', $null), @('NaN', 'NaN'), @('Infinity', 'Infinity'), @('-Infinity', '-Infinity'))) {
+            if ([string]::CompareOrdinal($t, $i, $lit[0], 0, $lit[0].Length) -eq 0) {
+                $script:bgPos = $i + $lit[0].Length
+                if ($lit[0] -in @('NaN', 'Infinity', '-Infinity')) { return [Tuple]::Create('nonfinite', [string]$lit[1]) }
+                return $lit[1]
+            }
+        }
+        $m = ([regex]'\G-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?').Match($t, $i)
+        if (-not $m.Success -or $m.Length -eq 0) { BgFail "unexpected character at $i" }
+        $script:bgPos = $i + $m.Length
+        $s = $m.Value
+        if (-not $m.Groups[2].Success -and -not $m.Groups[3].Success) {       # an integer literal (Appendix G type I)
+            $l = [long]0; if ([long]::TryParse($s, [Globalization.NumberStyles]::AllowLeadingSign, $inv, [ref]$l)) { return $l }
+            $d = [decimal]0; if ([decimal]::TryParse($s, [Globalization.NumberStyles]::AllowLeadingSign, $inv, [ref]$d)) { return $d }
+            return [double]::Parse($s, [Globalization.NumberStyles]::Float, $inv)   # beyond decimal: read as a number
+        }
+        try { return [double]::Parse($s, [Globalization.NumberStyles]::Float, $inv) }
+        catch { if ($s.StartsWith('-')) { return [Tuple]::Create('nonfinite', '-Infinity') } else { return [Tuple]::Create('nonfinite', 'Infinity') } }   # .NET Framework: overflow throws
     }
-    return @{ Lines = $script:gl; Bad = $script:gbad }
+    function BgStr {
+        $t = $script:bgTxt; $i = $script:bgPos + 1; $sb = New-Object System.Text.StringBuilder
+        while ($true) {
+            if ($i -ge $t.Length) { BgFail 'unterminated string' }
+            $c = $t[$i]
+            if ($c -eq '"') { $script:bgPos = $i + 1; return $sb.ToString() }
+            if ([int]$c -lt 0x20) { BgFail "control character in a string at character $i" }
+            if ($c -eq '\') {
+                if ($i + 1 -ge $t.Length) { BgFail 'unterminated string' }
+                $e = $t[$i + 1]
+                switch -CaseSensitive ([string]$e) {
+                    '"' { [void]$sb.Append('"') } '\' { [void]$sb.Append('\') } '/' { [void]$sb.Append('/') }
+                    'b' { [void]$sb.Append([char]8) } 'f' { [void]$sb.Append([char]12) } 'n' { [void]$sb.Append([char]10) }
+                    'r' { [void]$sb.Append([char]13) } 't' { [void]$sb.Append([char]9) }
+                    'u' { if ($i + 6 -gt $t.Length -or $t.Substring($i + 2, 4) -notmatch '^[0-9a-fA-F]{4}$') { BgFail "bad \u escape at character $i" }
+                          [void]$sb.Append([char][Convert]::ToInt32($t.Substring($i + 2, 4), 16)); $i += 4 }
+                    default { BgFail "bad escape at character $i" }
+                }
+                $i += 2; continue
+            }
+            [void]$sb.Append($c); $i++
+        }
+    }
+    function BgFromObject($v) {                                                  # an object from ConvertFrom-Json
+        if ($null -eq $v) { return $null }
+        if ($v -is [string] -or $v -is [bool]) { return $v }
+        if ($v -is [int] -or $v -is [long] -or $v -is [int16] -or $v -is [byte]) { return [long]$v }
+        if ($v -is [double] -or $v -is [single] -or $v -is [decimal]) {
+            $d = [double]$v
+            if ([double]::IsNaN($d)) { return [Tuple]::Create('nonfinite', 'NaN') }
+            if ([double]::IsInfinity($d)) { if ($d -lt 0) { return [Tuple]::Create('nonfinite', '-Infinity') } else { return [Tuple]::Create('nonfinite', 'Infinity') } }
+            return $d
+        }
+        if ($v -is [System.Collections.IDictionary]) {
+            $o = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
+            foreach ($k in @($v.Keys)) { $o[[string]$k] = BgFromObject $v[$k] }
+            return ,$o
+        }
+        if ($v -is [System.Management.Automation.PSCustomObject]) {
+            $o = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
+            foreach ($p in $v.PSObject.Properties) { $o[$p.Name] = BgFromObject $p.Value }
+            return ,$o
+        }
+        if ($v -is [System.Collections.IEnumerable]) { $a = @(); foreach ($x in $v) { $a += ,(BgFromObject $x) }; return ,$a }
+        return [string]$v
+    }
+    function BgKind($v) {
+        if ($null -eq $v) { return 'null' }
+        if ($v -is [Tuple[string, string]]) { return "non-finite $($v.Item2)" }
+        if ($v -is [bool]) { return 'boolean' }
+        if ($v -is [long] -or $v -is [decimal]) { return 'integer' }
+        if ($v -is [double]) { return 'number' }
+        if ($v -is [string]) { return 'string' }
+        if ($v -is [System.Collections.IDictionary]) { return 'object' }
+        if ($v -is [array]) { return 'array' }
+        return $v.GetType().Name
+    }
+    function BgIsNum($v) { return ($v -is [double] -or $v -is [long] -or $v -is [decimal]) }
+    # Appendix G v1.4 types: N number (finite, not a boolean), I integer literal, B boolean, S string; '' = valid
+    function BgWhy([bool]$has, $v, [string]$ty) {
+        if (-not $has) { return 'missing' }
+        if ($null -eq $v) { return 'null' }
+        if ($v -is [Tuple[string, string]]) { return "non-finite value $($v.Item2)" }
+        switch ($ty) {
+            'N' { if (BgIsNum $v) { return '' } else { return "wrong type: $(BgKind $v) (expected a number)" } }
+            'I' { if ($v -is [long] -or $v -is [decimal]) { return '' } else { return "wrong type: $(BgKind $v) (expected an integer)" } }
+            'B' { if ($v -is [bool]) { return '' } else { return "wrong type: $(BgKind $v) (expected true or false)" } }
+            'S' { if ($v -is [string]) { return '' } else { return "wrong type: $(BgKind $v) (expected a string)" } }
+        }
+        return "unknown type $ty"
+    }
+    function BgFmt($v) {
+        if ($null -eq $v) { return 'null' }
+        if ($v -is [double]) { return $v.ToString('R', $inv) }
+        if ($v -is [bool]) { if ($v) { return 'True' } else { return 'False' } }
+        if ($v -is [long] -or $v -is [decimal]) { return $v.ToString($inv) }
+        return [string]$v
+    }
+    $script:bgJ = $null; $script:bgP = $null
+    function F([string]$k, [string]$ty) {                                       # a field; problems are collected, $null if invalid
+        $has = $script:bgJ.ContainsKey($k); $v = $null; if ($has) { $v = $script:bgJ[$k] }
+        $w = BgWhy $has $v $ty
+        if ($w) { $script:bgP.Add("field ${k}: $w"); return $null }
+        return $v
+    }
+    function D([string]$k) {                                                    # a p95/n object: p95 (N) and n (I) both required
+        $has = $script:bgJ.ContainsKey($k); $v = $null; if ($has) { $v = $script:bgJ[$k] }
+        if (-not ($v -is [System.Collections.IDictionary])) {
+            $w = BgWhy $has $v 'N'; if ($has -and $null -ne $v -and -not ($v -is [Tuple[string, string]])) { $w = "wrong type: $(BgKind $v) (expected an object with p95 and n)" }
+            $script:bgP.Add("field ${k}: $w"); return @($null, $null)
+        }
+        $hp = $v.ContainsKey('p95'); $p = $null; if ($hp) { $p = $v['p95'] }
+        $hn = $v.ContainsKey('n'); $n = $null; if ($hn) { $n = $v['n'] }
+        $wp = BgWhy $hp $p 'N'; $wn = BgWhy $hn $n 'I'
+        if ($wp) { $script:bgP.Add("field $k.p95: $wp"); $p = $null }
+        if ($wn) { $script:bgP.Add("field $k.n: $wn"); $n = $null }
+        return @($p, $n)
+    }
+    function L([string]$k, [bool]$ok, [string]$why) { if (-not $ok) { $script:bgP.Add("field ${k}: $why") } }
+    function Ok { return ($script:bgP.Count -eq 0) }
+    function Dbl($v) { return [double]$v }
+    $gates = @(
+        @('corpus indexed', { if ($null -ne $script:bgJ -and $script:bgJ.ContainsKey('corpus_files') -and -not (BgWhy $true $script:bgJ['corpus_files'] 'I')) { "== $(BgFmt $script:bgJ['corpus_files'])" } else { '== corpus_files' } },
+          { $i = F 'scan_identified' 'I'; $f = F 'corpus_files' 'I'; $c = F 'scan_completed' 'B'
+            if (Ok) { L 'scan_completed' ($c -eq $true) 'not true'; L 'scan_identified' ((Dbl $i) -eq (Dbl $f)) "$(BgFmt $i) != corpus_files $(BgFmt $f)" }; BgFmt $i }),
+        @('sources registered', { 'all ok' },
+          { $v = @(F 'add_Src' 'S'; F 'add_Src2' 'S'; F 'add_Src3' 'S')
+            if (Ok) { $n = 0; foreach ($k in 'add_Src', 'add_Src2', 'add_Src3') { L $k ($v[$n] -ceq 'ok') "'$($v[$n])' is not 'ok'"; $n++ } }; ($v | ForEach-Object { BgFmt $_ }) -join ',' }),
+        @('L-P1 start, warm (ms)', { '<= 2000' }, { $v = F 'LP1_start_warm_ms' 'N'; if (Ok) { L 'LP1_start_warm_ms' ((Dbl $v) -le 2000) "$(BgFmt $v) breaks the limit" }; BgFmt $v }),
+        @('L-P2 filter p95 idle (ms)', { '<= 100' }, { $d = D 'LP2_filter_idle_ms'; if (Ok) { L 'LP2_filter_idle_ms.p95' ((Dbl $d[0]) -le 100) "$(BgFmt $d[0]) > 100"; L 'LP2_filter_idle_ms.n' ((Dbl $d[1]) -ge 100) "$(BgFmt $d[1]) < 100" }; BgFmt $d[0] }),
+        @('L-P2 filter p95 while indexing (ms)', { '<= 200' }, { $d = D 'LP2_filter_while_indexing_ms'; if (Ok) { L 'LP2_filter_while_indexing_ms.p95' ((Dbl $d[0]) -le 200) "$(BgFmt $d[0]) > 200"; L 'LP2_filter_while_indexing_ms.n' ((Dbl $d[1]) -ge 100) "$(BgFmt $d[1]) < 100" }; BgFmt $d[0] }),
+        @('L-P4 audition prefetched p95 (ms)', { '<= 30' }, { $d = D 'LP4_audition_prefetched_ms'; if (Ok) { L 'LP4_audition_prefetched_ms.p95' ((Dbl $d[0]) -le 30) "$(BgFmt $d[0]) > 30" }; BgFmt $d[0] }),
+        @('L-P4 audition not-yet-decoded p95 (ms)', { '<= 80 over >= 20' }, { $d = D 'LP4_audition_cold_ms'; if (Ok) { L 'LP4_audition_cold_ms.p95' ((Dbl $d[0]) -le 80) "$(BgFmt $d[0]) > 80"; L 'LP4_audition_cold_ms.n' ((Dbl $d[1]) -ge 20) "$(BgFmt $d[1]) < 20" }; BgFmt $d[0] }),
+        @('L-P7 index bytes per file', { '<= 1536' }, { $v = F 'LP7_index_bytes_per_file' 'N'; if (Ok) { L 'LP7_index_bytes_per_file' ((Dbl $v) -le 1536) "$(BgFmt $v) breaks the limit" }; BgFmt $v }),
+        @('L-P7 WAL+SHM after indexing (bytes)', { '<= 25% of index' }, { $v = F 'LP7_wal_shm_bytes' 'N'; $p = F 'LP7_index_bytes_per_file' 'N'; $f = F 'indexed_files' 'N'
+            if (Ok) { $q = (Dbl $p) * (Dbl $f) * 0.25; L 'LP7_wal_shm_bytes' ((Dbl $v) -le $q) "$(BgFmt $v) > 25% of index ($([math]::Floor($q)))" }; BgFmt $v }),
+        @('L-P7 WAL+SHM peak while indexing (bytes)', { '<= 25% of index' }, { $v = F 'LP7_wal_shm_peak_while_indexing_bytes' 'N'; $p = F 'LP7_index_bytes_per_file' 'N'; $f = F 'indexed_files' 'N'
+            if (Ok) { $q = (Dbl $p) * (Dbl $f) * 0.25; L 'LP7_wal_shm_peak_while_indexing_bytes' ((Dbl $v) -le $q) "$(BgFmt $v) > 25% of index ($([math]::Floor($q)))" }; BgFmt $v }),
+        @('L-P8 UI process (MiB)', { "<= $([math]::Round($uiB / $mib, 1))" }, { $v = F 'LP8_ui_peak_rss_mb' 'N'; if (Ok) { L 'LP8_ui_peak_rss_mb' ((Dbl $v) * $mib -le $uiB) "$(BgFmt $v) breaks the limit" }; BgFmt $v }),
+        @('audition cache budget (bytes)', { '== 256 MiB' }, { $u = F 'audition_cache_budget' 'I'; $x = F 'audition_cache_bytes' 'I'
+            if (Ok) { L 'audition_cache_budget' ((Dbl $u) -eq 268435456) "$(BgFmt $u) != 268435456"; L 'audition_cache_bytes' ((Dbl $x) -le (Dbl $u)) "$(BgFmt $x) > audition_cache_budget $(BgFmt $u)" }; BgFmt $u }),
+        @('worker peak (MiB)', { "<= $([math]::Round($wkB / $mib, 1))" }, { $v = F 'worker_peak_mb' 'N'; if (Ok) { L 'worker_peak_mb' ((Dbl $v) -gt 0 -and (Dbl $v) * $mib -le $wkB) "$(BgFmt $v) is not in (0, limit]" }; BgFmt $v }),
+        @('worker cap', { '== 2' }, { $v = F 'worker_cap' 'I'; if (Ok) { L 'worker_cap' ((Dbl $v) -eq 2) "$(BgFmt $v) != 2" }; BgFmt $v }),
+        @('L-P12 cancel takes effect', { 'true' }, { $v = F 'LP12_cancel_was_running' 'B'; if (Ok) { L 'LP12_cancel_was_running' ($v -eq $true) 'not true' }; BgFmt $v }),
+        @('L-P12 shutdown (ms)', { '< 2000' }, { $v = F 'LP12_shutdown_ms' 'N'; if (Ok) { L 'LP12_shutdown_ms' ((Dbl $v) -lt 2000) "$(BgFmt $v) breaks the limit" }; BgFmt $v }),
+        @('L-P13 idle CPU (%)', { '< 1' }, { $v = F 'LP13_idle_cpu_percent' 'N'; if (Ok) { L 'LP13_idle_cpu_percent' ((Dbl $v) -lt 1) "$(BgFmt $v) breaks the limit" }; BgFmt $v }),
+        @('L-P3 similarity p95 (ms)', { '<= 150 over >= 100' }, { $d = D 'LP3_similar_ms'; if (Ok) { L 'LP3_similar_ms.p95' ((Dbl $d[0]) -le 150) "$(BgFmt $d[0]) > 150"; L 'LP3_similar_ms.n' ((Dbl $d[1]) -ge 100) "$(BgFmt $d[1]) < 100" }; BgFmt $d[0] }),
+        @('L-P7 vector bytes per audio', { '<= 256' }, { $v = F 'LP7_vector_bytes_per_audio' 'N'; if (Ok) { L 'LP7_vector_bytes_per_audio' ((Dbl $v) -le 256) "$(BgFmt $v) breaks the limit" }; BgFmt $v }),
+        @('similarity analysis complete', { 'analysed == stored > 0, 0 failed, 0 remaining, no error' },
+          { $a = F 'describe_analysed' 'I'; $s = F 'descriptors_stored' 'I'; $f = F 'describe_failed' 'I'; $r = F 'describe_remaining' 'I'; $e = F 'describe_errors' 'S'
+            if (Ok) { L 'describe_analysed' ((Dbl $a) -gt 0) "$(BgFmt $a) is not > 0"; L 'descriptors_stored' ((Dbl $a) -eq (Dbl $s)) "$(BgFmt $s) != describe_analysed $(BgFmt $a)"
+                      L 'describe_failed' ((Dbl $f) -eq 0) "$(BgFmt $f) != 0"; L 'describe_remaining' ((Dbl $r) -eq 0) "$(BgFmt $r) != 0"; L 'describe_errors' ($e -ceq 'none') "'$e' is not 'none'" }
+            "$(BgFmt $a)/$(BgFmt $s)/$(BgFmt $f)/$(BgFmt $r)/$(BgFmt $e)" }),
+        @('similarity queries answered', { '0 errors, 0 short' }, { $e = F 'similar_errors' 'I'; $s = F 'similar_short_results' 'I'
+            if (Ok) { L 'similar_errors' ((Dbl $e) -eq 0) "$(BgFmt $e) != 0"; L 'similar_short_results' ((Dbl $s) -eq 0) "$(BgFmt $s) != 0" }; "$(BgFmt $e)/$(BgFmt $s)" }),
+        @('L-P3 cold similarity incl. index rebuild (ms)', { '<= 2000' }, { $v = F 'LP3_similar_cold_ms' 'N'; if (Ok) { L 'LP3_similar_cold_ms' ((Dbl $v) -le 2000) "$(BgFmt $v) breaks the limit" }; BgFmt $v }),
+        @('50k items tagged', { '>= 50000' }, { $v = F 'organise_tagged' 'I'; if (Ok) { L 'organise_tagged' ((Dbl $v) -ge 50000) "$(BgFmt $v) < 50000" }; BgFmt $v }),
+        @('L-P2 rule query p95, 50k tagged (ms)', { '<= 100' }, { $d = D 'LP2_rule_query_50k_tagged_ms'; if (Ok) { L 'LP2_rule_query_50k_tagged_ms.p95' ((Dbl $d[0]) -le 100) "$(BgFmt $d[0]) > 100"; L 'LP2_rule_query_50k_tagged_ms.n' ((Dbl $d[1]) -ge 100) "$(BgFmt $d[1]) < 100" }; BgFmt $d[0] }),
+        @('L-P2 first page cold, background count p95 (ms)', { '<= 100' }, { $d = D 'LP2_async_first_page_cold_ms'; if (Ok) { L 'LP2_async_first_page_cold_ms.p95' ((Dbl $d[0]) -le 100) "$(BgFmt $d[0]) > 100"; L 'LP2_async_first_page_cold_ms.n' ((Dbl $d[1]) -ge 8) "$(BgFmt $d[1]) < 8" }; BgFmt $d[0] }),
+        @('background counts exact and correct', { '8 exact, 0 wrong' }, { $x = F 'LP2_async_count_exact' 'I'; $w = F 'LP2_async_count_wrong' 'I'
+            if (Ok) { L 'LP2_async_count_exact' ((Dbl $x) -eq 8) "$(BgFmt $x) != 8"; L 'LP2_async_count_wrong' ((Dbl $w) -eq 0) "$(BgFmt $w) != 0" }; "$(BgFmt $x)/$(BgFmt $w)" }),
+        @('rapid view changes: newest count, in order', { 'true, true' }, { $n = F 'LP2_async_rapid_newest_delivered' 'B'; $o = F 'LP2_async_rapid_in_order' 'B'
+            if (Ok) { L 'LP2_async_rapid_newest_delivered' ($n -eq $true) 'not true'; L 'LP2_async_rapid_in_order' ($o -eq $true) 'not true' }; "$(BgFmt $n)/$(BgFmt $o)" }),
+        @('L-P2 page p95 during rapid view changes (ms)', { '<= 100' }, { $d = D 'LP2_async_rapid_page_ms'; if (Ok) { L 'LP2_async_rapid_page_ms.p95' ((Dbl $d[0]) -le 100) "$(BgFmt $d[0]) > 100" }; BgFmt $d[0] }),
+        @('L-P2 page p95 while editing + indexing (ms)', { '<= 200' }, { $d = D 'LP2_async_busy_page_ms'; if (Ok) { L 'LP2_async_busy_page_ms.p95' ((Dbl $d[0]) -le 200) "$(BgFmt $d[0]) > 200"; L 'LP2_async_busy_page_ms.n' ((Dbl $d[1]) -ge 10) "$(BgFmt $d[1]) < 10" }; BgFmt $d[0] }),
+        @('count exact once the data is still', { 'true' }, { $v = F 'LP2_async_after_busy_exact_correct' 'B'; if (Ok) { L 'LP2_async_after_busy_exact_correct' ($v -eq $true) 'not true' }; BgFmt $v }),
+        @('L-P8 UI peak incl. background count (MiB)', { "<= $([math]::Round($uiB / $mib, 1))" }, { $v = F 'LP8_ui_peak_rss_after_async_mb' 'N'; if (Ok) { L 'LP8_ui_peak_rss_after_async_mb' ((Dbl $v) * $mib -le $uiB) "$(BgFmt $v) breaks the limit" }; BgFmt $v })
+    )
+    # the input: JSON text (or a parsed object); anything that is not one JSON object is rejected as a whole
+    $reject = ''
+    try {
+        if ($null -eq $b) { $reject = 'bench.json missing or unreadable' }
+        elseif ($b -is [string]) {
+            $script:bgTxt = $b.TrimStart([char]0xFEFF); $script:bgPos = 0
+            if ($script:bgTxt.Trim().Length -eq 0) { $reject = 'empty file' }
+            else {
+                $root = BgVal 0; BgWs
+                if ($script:bgPos -lt $script:bgTxt.Length) { BgFail "extra data at character $($script:bgPos)" }
+                if ($root -is [System.Collections.IDictionary]) { $script:bgJ = $root } else { $reject = "the top level is $(BgKind $root), not an object" }
+            }
+        }
+        else { $root = BgFromObject $b; if ($root -is [System.Collections.IDictionary]) { $script:bgJ = $root } else { $reject = "the top level is $(BgKind $root), not an object" } }
+    } catch { $reject = "invalid JSON ($($_.Exception.Message))" }
+    $lines = New-Object System.Collections.Generic.List[string]; $bad = 0; $ev = 0; $failed = New-Object System.Collections.Generic.List[string]
+    if ($reject) { $lines.Add("INPUT REJECTED: $reject") }
+    foreach ($g in $gates) {
+        $lim = '?'; try { $lim = [string](& $g[1]) } catch {}
+        if ($reject) { $lines.Add("FAIL  $($g[0]): input rejected (limit $lim)"); $bad++; $ev++; $failed.Add($g[0]); continue }
+        $script:bgP = New-Object System.Collections.Generic.List[string]
+        $val = ''
+        try { $val = [string](& $g[2] | Select-Object -Last 1) } catch { $script:bgP.Add("field (gate): internal error $($_.Exception.GetType().Name)") }
+        if ($script:bgP.Count -gt 0) { $lines.Add("FAIL  $($g[0]): $($script:bgP -join '; ') (limit $lim)"); $bad++; $failed.Add("$($g[0]) ($($script:bgP[0]))") }
+        else { $lines.Add("PASS  $($g[0]): $val (limit $lim)") }
+        $ev++
+    }
+    $summary = "$ev of 31 evaluated, $bad failed"
+    $lines.Add($summary)
+    $verdict = $summary
+    if ($reject) { $verdict = "INPUT REJECTED: $reject; $summary" }
+    elseif ($bad -gt 0) { $verdict = "${summary}: " + (@($failed | Select-Object -First 3) -join '; ') + $(if ($bad -gt 3) { '; ...' } else { '' }) }
+    $exit = 1; if ($ev -eq 31 -and $bad -eq 0) { $exit = 0 }
+    return @{ Lines = $lines; Bad = $bad; Evaluated = $ev; Summary = $summary; Verdict = $verdict; Exit = $exit }
 }
 
 # ======================================================================================================== rollback
@@ -509,16 +719,16 @@ try {
             try { SafeDelete $bd } catch { Say "benchmark scratch folder kept: $($_.Exception.Message)" 'Yellow' }
         }
         if ($ran) {
-            $bj = $null; try { $bj = Get-Content -LiteralPath (Join-Path $Ev 'bench.json') -Raw | ConvertFrom-Json } catch { $bj = $null }
+            $bt = $null; try { $bt = [IO.File]::ReadAllText((Join-Path $Ev 'bench.json')) } catch { $bt = $null }
             if ("$bexit" -ne '0') { Check 'benchmark' 'FAIL' "sld_bench ended with exit $bexit (bench-log.txt)" $false }
-            elseif (-not $bj) { Check 'benchmark' 'FAIL' 'bench.json missing, empty or not valid JSON' $false }
             else {
+                # WO-L2: every input gives all 31 gate lines and "N of 31 evaluated, F failed"; PASS only at 31 of 31 passed
                 $gr = $null; $gerr = ''
-                try { $gr = BenchGates $bj } catch { $gerr = $_.Exception.Message }
-                if (-not $gr) { Check 'benchmark' 'FAIL' "bench.json incomplete: $gerr" $false }
+                try { $gr = BenchGates $bt } catch { $gerr = $_.Exception.Message }
+                if (-not $gr) { Check 'benchmark' 'FAIL' "bench gates could not be evaluated: $gerr" $false }
                 else {
                     $gr.Lines | Set-Content -LiteralPath (Join-Path $Ev 'bench-gates.txt')
-                    if ($gr.Bad -gt 0) { Check 'benchmark' 'FAIL' "$($gr.Bad) of $($gr.Lines.Count) budget gates failed (bench-gates.txt)" $false } else { Check 'benchmark' 'PASS' "all $($gr.Lines.Count) budget gates passed (bench-gates.txt)" $false }
+                    if ($gr.Exit -ne 0) { Check 'benchmark' 'FAIL' "$($gr.Verdict) (bench-gates.txt)" $false } else { Check 'benchmark' 'PASS' "$($gr.Summary) (bench-gates.txt)" $false }
                 }
             }
         }
