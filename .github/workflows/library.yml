@@ -46,8 +46,10 @@ jobs:
       - name: Changed paths are library-only
         run: |
           set -e
-          git diff --name-only --diff-filter=d "$TRIAL_PIN" HEAD | tee changed.txt
-          bad=$(grep -v -E '^(library/|\.github/workflows/(library|eval)|README\.md$)' changed.txt || true)
+          # NUL-separated, unquoted paths (hr14): a name with special characters is checked as itself, never as git's quoted form
+          git -c core.quotePath=false diff -z --name-only --diff-filter=d "$TRIAL_PIN" HEAD > changed.z
+          tr '\0' '\n' < changed.z | tee changed.txt
+          bad=$(grep -z -v -E '^(library/|\.github/workflows/(library|eval)|README\.md$)' changed.z | tr '\0' '\n' || true)
           if [ -n "$bad" ]; then echo "::error::changes outside library/: $bad"; exit 1; fi
       - uses: actions/upload-artifact@v4
         with: { name: isolation, path: "isolation.txt\nchanged.txt" }
@@ -395,6 +397,8 @@ jobs:
           # product sources are those of the approved candidate 10fea90 (only library/p1a and this step differ).
           # library/eval (the WO-L1 evaluation harness, Python, not built into any binary: library/CMakeLists.txt lists
           # its sources explicitly) is not a product source either, so it is excluded like library/p1a.
+          # the baseline file is pinned by hash here (hr14), so a change to it in the same checkout cannot move the baseline
+          if ((Get-FileHash library\p1a\BASE-TREE-10fea90.txt -Algorithm SHA256).Hash -ne '3FAA01644CAB9025510F7FE8BC6E257BF533ED8654AF29881087E2F991D6287F') { throw "BASE-TREE-10fea90.txt differs from its pinned hash" }
           $base = Get-Content library\p1a\BASE-TREE-10fea90.txt | Where-Object { $_ -notmatch "`tlibrary/(p1a|eval)$" }
           $now = git ls-tree HEAD library/ | Where-Object { $_ -notmatch "`tlibrary/(p1a|eval)$" }
           # S0 (7 Dec, WO-L2 author ruling and engine Codex gate hr03): a package built here is ALWAYS a CI test build, never an
