@@ -90,9 +90,15 @@ int d15Child (int argc, char** argv)
             else if (a.rfind ("pause:", 0) == 0) pauses.push_back (a.substr (6));
             else if (a == "force-create-fail") store::DataFolderLock::testForceCreateFailure = true;
             else if (a.rfind ("crash-at:", 0) == 0) pauses.push_back ("crash:" + a.substr (9));
+            else if (a.rfind ("crash-op:", 0) == 0) pauses.push_back ("crashop:" + a.substr (9));
         }
         auto ops = std::make_shared<std::ofstream> (ctl / (name + ".ops"), std::ios::binary | std::ios::app);
-        app::AppModel::testOpLog = [ops] (const char* what) { *ops << what << "\n"; ops->flush(); };
+        const std::string crashOp = [&] { for (auto& p : pauses) if (p.rfind ("crashop:", 0) == 0) return p.substr (8); return std::string(); }();
+        app::AppModel::testOpLog = [ops, crashOp] (const char* what)
+        {
+            *ops << what << "\n"; ops->flush();
+            if (! crashOp.empty() && crashOp == what) { *ops << "crash_" << what << "\n"; ops->flush(); std::_Exit (3); }   // a crash right after it
+        };
         store::Db::testWriteLog = app::AppModel::testOpLog;          // store writes are logged where they happen (Db::open)
         app::AppModel::testStartPause = [&] (const char* point)
         {
@@ -186,7 +192,7 @@ bool writeOrderOk (const std::vector<std::string>& ops)
         if (o == "data_lock_held") folder = true;
         else if (o == "store_lock_held") store = true;
         else if (o == "store_write" && ! (folder && store)) return false;
-        else if (o == "store_file_create" && ! folder) return false;
+        else if ((o == "store_file_create" || o == "first_start_mark") && ! folder) return false;
     }
     return true;
 }
@@ -240,7 +246,7 @@ TEST (D15, C1_TwoFirstStartsExactlyOneOpens)
 {
     const int rounds = envInt ("SLD_D15_C1_ROUNDS", 8);
     Load load (std::getenv ("SLD_D15_LOAD") && std::string (std::getenv ("SLD_D15_LOAD")) == "1");
-    int pass = 0;
+    int pass = 0; bool orderEvaluated = false, orderFailed = false;
     for (int round = 0; round < rounds; ++round)
     {
         const bool missing = (round % 8) < 4;           // rounds 1-4 missing folder, 5-8 existing empty folder
@@ -263,6 +269,7 @@ TEST (D15, C1_TwoFirstStartsExactlyOneOpens)
         const std::string tag = "round " + std::to_string (round + 1) + (missing ? " (missing folder)" : " (empty folder)");
         // C1-order and the prefix rule: evaluated from BOTH traces, whatever the outcome
         const bool orderA = writeOrderOk (opsA), orderB = writeOrderOk (opsB);
+        orderEvaluated = true; orderFailed |= ! orderA || ! orderB;
         if (! orderA || ! orderB) sldt::note ("c1_order_failed", tag + " a=[" + join (opsA) + "] b=[" + join (opsB) + "]");
         CHECK (orderA); CHECK (orderB);
         const bool prefA = prefixOk (opsA), prefB = prefixOk (opsB);
@@ -287,6 +294,8 @@ TEST (D15, C1_TwoFirstStartsExactlyOneOpens)
         if (orderA && orderB && prefA && prefB && one && loserMsg && loserEnd && healthy && winnerWrote) ++pass;
     }
     sldt::note ("rounds", std::to_string (pass) + " of " + std::to_string (rounds) + " passed");
+    // the registered assertion of trial T1 (C1-order), recorded whenever it was evaluated (VP-1 §1 pair rule)
+    if (orderEvaluated) sldt::note ("assert_C1_order", orderFailed ? "fail" : "pass");
 }
 
 namespace
@@ -360,6 +369,12 @@ TEST (D15, C2c_StaleAbsenceNeverLeadsToTheFallback)
         const auto opsX = lines (ctl / "x.ops");
         const bool refused = resX.find (kInUse) != std::string::npos;
         const bool noStoreLock = indexOf (opsX, "store_lock_attempt") == std::string::npos && indexOf (opsX, "store_write") == std::string::npos;
+        // eligibility order after the failed create: the database is observed FIRST, then the artefact is looked for again
+        const size_t f = indexOf (opsX, "artefact_create_failed");
+        const bool reobserved = f != std::string::npos && f + 2 < opsX.size() && opsX[f + 1] == "db_observed"
+                                && (opsX[f + 2] == "artefact_open" || opsX[f + 2] == "artefact_absent");
+        if (! reobserved) sldt::note ("eligibility_order", "round " + std::to_string (round + 1) + ": [" + join (opsX) + "]");
+        CHECK (reobserved);
         if (! refused || ! noStoreLock) sldt::note ("contender", "round " + std::to_string (round + 1) + ": '" + resX.substr (0, 200) + "' [" + join (opsX) + "]");
         CHECK (refused); CHECK (noStoreLock);
         touch (ctl / "a.go-after_store_created");
@@ -369,7 +384,7 @@ TEST (D15, C2c_StaleAbsenceNeverLeadsToTheFallback)
         a.join();
         const bool healthy = healthyAfter (data);
         CHECK (healthy);
-        if (xPaused && aPaused && refused && noStoreLock && live && healthy) ++pass;
+        if (xPaused && aPaused && refused && noStoreLock && reobserved && live && healthy) ++pass;
     }
     sldt::note ("rounds", std::to_string (pass) + " of " + std::to_string (rounds) + " passed");
 }
@@ -382,6 +397,7 @@ TEST (D15, C5exec_StaleArtefactAloneIsAFirstStart)
     app::AppModel m; std::string err;
     const bool ok = m.open (s8 (data), kExe, err);
     if (! ok) sldt::note ("refused", err);
+    sldt::note ("assert_C5_exec", ok ? "pass" : "fail");          // the registered assertion of trial T3
     CHECK (ok);
     CHECK (m.close());
     std::error_code ec;
@@ -405,8 +421,9 @@ void probeWhileLive (bool existingStore)
     a.start ({ "d15-start", s8 (data), s8 (ctl), "a" });
     const bool live = waitFor (ctl / "a.live", 60000);
     CHECK (live);
-    const auto during = probe (data, ctl / "probe-during");
+    const auto during = live ? probe (data, ctl / "probe-during") : std::string ("not_reached");
     sldt::note ("probe_during_session", during);
+    if (live) sldt::note (existingStore ? "assert_C7b_probe" : "assert_C7a_probe", during == "in_use" ? "pass" : "fail");   // trials T2 / T4
     CHECK_EQ (during, std::string ("in_use"));
     touch (ctl / "release");
     a.join();
@@ -441,10 +458,11 @@ TEST (D15, C6_ReadOnlyFolderExistingStoreHoldsStoreLock)
     const auto opsA = lines (ctl / "a.ops");
     sldt::note ("trace_a", join (opsA));
     // eligibility order: the database observed FIRST, then the last create attempt fails, then the fallback, then writes
-    const size_t lastFailed = indexOf (opsA, "artefact_create_failed");   // the attempt the fallback decision rests on
+    // (the first create failure is the attempt the fallback decision rests on; a later one is the retry before the writes)
+    const size_t firstFailed = indexOf (opsA, "artefact_create_failed");
     const size_t seen = indexOf (opsA, "db_observed"), fb = indexOf (opsA, "fallback"), held = indexOf (opsA, "store_lock_held"), wr = indexOf (opsA, "store_write");
-    CHECK (seen != std::string::npos && lastFailed != std::string::npos && fb != std::string::npos);
-    CHECK (seen < lastFailed); CHECK (lastFailed < fb); CHECK (held < lastFailed); CHECK (fb < wr);
+    CHECK (seen != std::string::npos && firstFailed != std::string::npos && fb != std::string::npos && held != std::string::npos && wr != std::string::npos);
+    CHECK (seen < firstFailed); CHECK (firstFailed < fb); CHECK (held < firstFailed); CHECK (fb < wr);
     CHECK (indexOf (opsA, "data_lock_held") == std::string::npos);
     CHECK (indexOf (opsA, "store_file_create") == std::string::npos);
     {
@@ -491,9 +509,9 @@ std::string startLogged (const fsys::path& data, std::vector<std::string>& ops, 
 TEST (D15, C8_RefusalMessagesWithoutAStore)
 {
     const auto base = fsys::path (sldt::tempDir ("d15-c8"));
-    const bool real = permissionsEnforced (base);
+    // all of C8 needs real permissions: a run that cannot refuse creation reports C8 SKIPPED (never a partial pass)
+    if (! permissionsEnforced (base)) { sldt::skip ("permissions are not enforced for this user (root): the read-only cases cannot run"); return; }
     std::vector<std::string> ops;
-    if (real)
     {
         {
             const auto data = base / "NonEmpty"; writeFile (data / "leftover.txt", "x");
@@ -510,7 +528,6 @@ TEST (D15, C8_RefusalMessagesWithoutAStore)
             CHECK (listing (data).empty());
         }
     }
-    else sldt::note ("read_only_parts", "not run: permissions are not enforced for this user (root)");
     auto unopenable = [&] (const char* tag, bool asFile)
     {
         const auto data = base / tag;
@@ -535,30 +552,91 @@ TEST (D15, C8_RefusalMessagesWithoutAStore)
         CHECK (listing (data) == before);
     };
     unopenable ("UnopenableFolder", false);
-    if (real) unopenable ("UnopenableFile", true);
+    unopenable ("UnopenableFile", true);
 }
 
-// a first start that crashes (process ends, no cleanup) right after creating the empty userdata.sqlite, or right after
-// taking StoreLock on it, leaves a library the next start opens normally (it resumes the first start under the lock)
+// a first start that crashes (process ends, no cleanup) right after creating the empty userdata.sqlite, right after
+// taking StoreLock on it, or right after SQLite initialised the file and before the user-data tables exist, leaves a
+// library the next start opens normally: the artefact still carries the first-start mark, so the first start resumes
+// under the lock; the mark is cleared once the stores are made
 TEST (D15, CrashDuringFirstStartLeavesAnOpenableLibrary)
 {
-    for (const char* point : { "after_store_created", "after_store_lock" })
+    for (const std::string arg : { "crash-at:after_store_created", "crash-at:after_store_lock", "crash-op:store_opened" })
     {
+        const auto point = arg.substr (arg.find (':') + 1);
         const auto base = fsys::path (sldt::tempDir ("d15-crash")), data = base / "Data", ctl = base / "ctl";
         fsys::create_directories (ctl);
-        { Child a; a.start ({ "d15-start", s8 (data), s8 (ctl), "a", std::string ("crash-at:") + point }); a.join(); }
+        { Child a; a.start ({ "d15-start", s8 (data), s8 (ctl), "a", arg }); a.join(); }
         const auto opsA = lines (ctl / "a.ops");
-        CHECK (! opsA.empty() && opsA.back() == std::string ("crash_") + point);
+        CHECK (! opsA.empty() && opsA.back() == "crash_" + point);
         std::error_code ec;
         CHECK (fsys::exists (data / "userdata.sqlite", ec));
+        if (point == "store_opened") CHECK (fsys::file_size (data / "userdata.sqlite", ec) > 0);   // no longer a zero-byte file
         std::vector<std::string> ops;
         const auto e = startLogged (data, ops);
-        sldt::note (std::string ("restart_") + point, e + " [" + join (ops) + "]");
+        sldt::note ("restart_" + point, e + " [" + join (ops) + "]");
         CHECK_EQ (e, std::string ("opened"));
         CHECK (indexOf (ops, "resume_first_start") != std::string::npos);
+        CHECK (indexOf (ops, "first_start_done") != std::string::npos);
         CHECK (writeOrderOk (ops)); CHECK (wroteStores (ops));
+        CHECK (fsys::file_size (data / store::DataFolderLock::kName, ec) == 0 && ! ec);   // the mark is cleared
         CHECK (healthyAfter (data));
     }
+}
+
+// G2 (round 2): an empty userdata.sqlite WITHOUT the first-start mark (for example a partial restore) is never taken for
+// an interrupted first start: it is refused as before and nothing is written
+TEST (D15, ZeroByteStoreWithoutTheMarkIsNotAFirstStart)
+{
+    const auto data = fsys::path (sldt::tempDir ("d15-zero")) / "Data";
+    writeFile (data / "userdata.sqlite", "");
+    writeFile (data / store::DataFolderLock::kName, "");
+    const auto before = listing (data);
+    std::vector<std::string> ops;
+    const auto e = startLogged (data, ops);
+    sldt::note ("refused", e + " [" + join (ops) + "]");
+    CHECK (e != "opened");
+    CHECK (indexOf (ops, "resume_first_start") == std::string::npos);
+    CHECK (indexOf (ops, "store_write") == std::string::npos);
+    CHECK (listing (data) == before);
+}
+
+// N5 (round 2): a differently cased artefact name counts as the artefact only if it is the locked file. On a
+// case-sensitive folder (Linux) a folder holding only LIBRARY-SESSION.LOCK is NOT empty (N17); on a case-insensitive one
+// (Windows, macOS default) that file is the artefact itself and the first start opens
+TEST (D15, DifferentlyCasedArtefactName)
+{
+    const auto data = fsys::path (sldt::tempDir ("d15-case")) / "Data";
+    writeFile (data / "LIBRARY-SESSION.LOCK", "");
+    std::error_code ec;
+    const bool caseInsensitive = fsys::exists (data / store::DataFolderLock::kName, ec);
+    std::vector<std::string> ops;
+    const auto e = startLogged (data, ops);
+    sldt::note (caseInsensitive ? "case_insensitive" : "case_sensitive", e);
+    if (caseInsensitive) CHECK_EQ (e, std::string ("opened"));
+    else { CHECK (e.rfind (kN17Msg, 0) == 0); CHECK (indexOf (ops, "store_write") == std::string::npos); }
+}
+
+// R4 (round 2): an artefact unlinked while a session is live never gives a second holder - a probe that creates and
+// locks a replacement is still refused (POSIX: the data folder itself is locked too; Windows: the held artefact
+// cannot be deleted)
+TEST (D15, ArtefactRemovedDuringASessionStillExcludes)
+{
+    const auto base = fsys::path (sldt::tempDir ("d15-unlink")), data = base / "Data", ctl = base / "ctl";
+    fsys::create_directories (ctl);
+    Child a;
+    a.start ({ "d15-start", s8 (data), s8 (ctl), "a" });
+    const bool live = waitFor (ctl / "a.live", 60000);
+    CHECK (live);
+    std::error_code ec;
+    const bool removed = fsys::remove (data / store::DataFolderLock::kName, ec);
+    sldt::note ("artefact_removed", removed ? "yes" : "no: " + ec.message());
+    const auto during = probe (data, ctl / "probe-during");
+    sldt::note ("probe_during_session", during);
+    CHECK_EQ (during, std::string ("in_use"));
+    touch (ctl / "release");
+    a.join();
+    CHECK (readAll (ctl / "a.closed") == "closed");
 }
 
 // D26 (observer ruling 13:05Z 7 Dec): a store without an artefact (a library from before the lock, or a copy). StoreLock
@@ -607,7 +685,7 @@ TEST (D15, LegacyStoreInsideASavedSourceIsRefusedUntouched)
     std::vector<std::string> ops;
     const auto e = startLogged (moved, ops);
     sldt::note ("refused", e + " [" + join (ops) + "]");
-    CHECK (e != "opened");
+    CHECK (e.find ("not_disjoint") != std::string::npos && e.find ("overlaps data root") != std::string::npos);   // refused for the overlap itself
     CHECK (indexOf (ops, "artefact_create") == std::string::npos);
     CHECK (indexOf (ops, "store_write") == std::string::npos);
     CHECK (! fsys::exists (moved / store::DataFolderLock::kName, ec));

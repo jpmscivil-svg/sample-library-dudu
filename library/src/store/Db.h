@@ -40,6 +40,9 @@ public:
 
     // Opens (creating if needed) `relPath` inside the data root `rootId` of `reg`.
     DbResult open (const fs::RootRegistry& reg, const std::string& rootId, const std::string& relPath);
+    // WO-L-D15 fallback (StoreLock alone, no data-folder lock): open() creates NOTHING - the sidecars must already exist
+    // (else sidecar_create_failed, as on a folder nothing can be created in) and SQLite may not create the database
+    void setCreateNothing (bool on) { createNothing_ = on; }
     // N20 R4-02: a private, empty in-memory database (nothing on disk) - used to verify a backup without creating a folder
     DbResult openMemory();
     // N11 SLD-G1a-018 / N13 SLD-G1a-020: a private, read-only, in-memory snapshot of the database as SQLite would
@@ -204,6 +207,7 @@ private:
     std::atomic<bool> sticky_ { false };                 // G2P-02: after interrupt(), every statement but ROLLBACK is refused
     bool refused (const std::string& sql) const;
     std::string path_;
+    bool createNothing_ = false;
     std::unique_ptr<fs::DirLock> lock_;
     const fs::RootRegistry* reg_ = nullptr;
     std::string rootId_, rel_;
@@ -228,11 +232,13 @@ private:
 };
 
 // WO-L-D15: one session per DATA FOLDER, from before the first byte is written into it until the session ends. The lock
-// lives on an empty artefact file directly in the data folder (kName; nothing is ever written into it). It is taken
-// fail-immediately (Windows LockFileEx on a handle that is not inheritable; POSIX flock on a close-on-exec descriptor),
-// so it is released when the process ends, including a crash, and never shared with a child process.
+// lives on an artefact file directly in the data folder (kName). It is taken fail-immediately (Windows LockFileEx on a
+// handle that is not inheritable; POSIX flock on a close-on-exec descriptor, and flock on the data folder itself), so
+// it is released when the process ends, including a crash, and never shared with a child process.
 // acquire() first opens an existing artefact; only if there is none does it create one exclusively (an artefact
-// created meanwhile by another starter is opened instead). It never deletes or writes the artefact.
+// created meanwhile by another starter is opened instead). It never deletes the artefact and writes nothing into it
+// before the lock is held; under the lock a first start marks it "first start pending" (one byte) until the stores are
+// made, so an interrupted first start is told apart from a damaged or partly restored library.
 class DataFolderLock
 {
 public:
@@ -256,7 +262,8 @@ public:
     // artefact_create_failed, data_lock_attempt, data_lock_held, data_lock_refused (WO-L-D15 operation log; tests only).
     // create = false: an existing artefact is opened and locked, a missing one is reported Absent (nothing is created).
     // POSIX: after the lock is taken the path must still name the locked file (an artefact unlinked or replaced
-    // meanwhile is let go and the open is retried), so two starters never hold locks on two different files.
+    // meanwhile is let go and the open is retried), and the data folder itself is then locked too (flock on the
+    // verified folder descriptor): an artefact unlinked or replaced during a session can never give a second holder.
     // dirId (optional, POSIX): the registered identity of the data folder. The folder is opened once, checked against it,
     // and the artefact is opened/created RELATIVE to that verified directory (a parent swapped for a link meanwhile
     // can never redirect it). Windows: the caller holds the folder's DirLock (no rename of the chain while held).
@@ -266,9 +273,13 @@ public:
     // link) so StoreLock can be taken on it before anything is written into the store; false (with the reason) if it
     // exists or cannot be created
     bool createEmpty (const std::string& name, std::string& error) const;
-    // true while the artefact's path still names the locked file (POSIX: same device and inode; Windows: the held
-    // handle denies delete and rename sharing, so the file cannot be removed or replaced while the lock is held)
-    bool stillAtPath() const;
+    // the first-start mark (held lock only): set before a first start creates its store, cleared once the stores are
+    // made; firstStartPending() is true while it is set (an interrupted first start under this lock's artefact)
+    bool setFirstStartPending (bool pending, std::string& error) const;
+    bool firstStartPending() const;
+    // true if `path` is the very file this lock is held on (same volume and file id) - a differently cased name of the
+    // artefact on a case-insensitive folder; on a case-sensitive folder such a name is another file
+    bool isArtefactFile (const std::string& path) const;
     ~DataFolderLock();
     DataFolderLock (const DataFolderLock&) = delete;
     DataFolderLock& operator= (const DataFolderLock&) = delete;
@@ -277,7 +288,7 @@ private:
     DataFolderLock() = default;
     std::intptr_t native_ = -1;
     std::string path_, dir_;
-    int dirFd_ = -1;               // POSIX: the verified data folder, for the session
+    int dirFd_ = -1;               // POSIX: the verified data folder (flock held on it too), for the session
 };
 
 } // namespace sld::store
