@@ -243,6 +243,9 @@ public:
     // Test hook: runs after a new root's row is committed and before anything else (crash-consistency tests).
     std::function<void()> testAfterRootCommit;
     std::function<void()> testAfterSnapshot;      // test hook: after the bootstrap snapshot, before the writable open
+    // WO-L2 C test hook (session lock events; empty in the product): "ACQ" right after the session lock is taken,
+    // "REL" right before it is released, "REF" when open() refuses
+    std::function<void (const char*)> testSessionLock;
     std::uint64_t snapshotBudget = store::Db::kBootstrapBudget;
     const store::Db::Checkpoint& lastCheckpoint() const { return lastCheckpoint_; }
     const std::string& bootstrapWal() const { return bootWal_; }     // what the bootstrap snapshot recovered from the WAL

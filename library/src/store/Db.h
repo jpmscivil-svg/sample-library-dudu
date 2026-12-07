@@ -219,6 +219,9 @@ public:
     ~StoreLock();
     StoreLock (const StoreLock&) = delete;
     StoreLock& operator= (const StoreLock&) = delete;
+    // WO-L2 C test seam (inert unless a test sets it, through AppModel::testSessionLock): called with "REL" right
+    // before the lock is released, i.e. before the handle / descriptor is closed. Never set by the product.
+    std::function<void (const char*)> onRelease;
 private:
     StoreLock() = default;
     std::intptr_t native_ = -1;

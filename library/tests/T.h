@@ -13,6 +13,8 @@ struct Reg { Reg (const char* s, const char* n, std::function<void()> f) { regis
 void fail (const char* file, int line, const std::string& what);
 void note (const std::string& key, const std::string& value);
 void skip (const std::string& why);       // marks the current case as skipped (not passed) with a reason
+// WO-L2 (VP-1 C6 evidence): when SLD_VP1_JOB is set, prints "VP1|C6-<job>|<rest>" and flushes at once; else nothing
+void vp1 (const std::string& rest);
 std::string tempDir (const std::string& tag); // fresh, empty directory under the run's scratch root
 extern std::string selfExe;                      // absolute path of the running test executable
 extern int (*childEntry) (int, char**);          // run by "<selfExe> --child ..." (set by a test file)

@@ -759,6 +759,7 @@ std::unique_ptr<StoreLock> StoreLock::acquire (const std::string& dbPath, std::s
 
 StoreLock::~StoreLock()
 {
+    if (onRelease) onRelease ("REL");                    // WO-L2 C test seam (empty in the product)
 #ifdef _WIN32
     if (native_ != -1) CloseHandle ((HANDLE) native_);   // closing the handle releases the lock
 #else

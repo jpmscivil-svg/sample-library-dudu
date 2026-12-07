@@ -63,6 +63,7 @@ bool AppModel::open (const std::string& dataDir, const std::string& exePath, std
     storeLock_.reset();
     reg_ = fs::RootRegistry();
     failed_.clear(); bootRoots_.clear();
+    if (testSessionLock) testSessionLock ("REF");
     return false;
 }
 
@@ -133,6 +134,7 @@ bool AppModel::openImpl (const std::string& dataDir, const std::string& exePath,
         std::string le;
         storeLock_ = store::StoreLock::acquire (s8 (p8 (dataDir_) / "userdata.sqlite"), le);
         if (! storeLock_) { error = "user data in use by another instance: " + le; return false; }
+        if (testSessionLock) { storeLock_->onRelease = testSessionLock; testSessionLock ("ACQ"); }
         store::Db ro;
         if (auto r = ro.openSnapshot (reg_, "data", "userdata.sqlite", &bootWal_, snapshotBudget, &bootFp); ! r.ok) { error = "user data unreadable: " + r.message; return false; }
         std::vector<store::Row> cols;
@@ -186,6 +188,7 @@ bool AppModel::openImpl (const std::string& dataDir, const std::string& exePath,
         std::string le;
         storeLock_ = store::StoreLock::acquire (s8 (p8 (dataDir_) / "userdata.sqlite"), le);
         if (! storeLock_) { ud_.db().close(); error = "user data in use by another instance: " + le; return false; }
+        if (testSessionLock) { storeLock_->onRelease = testSessionLock; testSessionLock ("ACQ"); }
     }
     // N11 SLD-G1a-018: this session owns the user-data store exclusively (one writer, no foreign snapshot that could
     // hold a checkpoint back); a store already in use by another instance or reader makes the session fail closed
