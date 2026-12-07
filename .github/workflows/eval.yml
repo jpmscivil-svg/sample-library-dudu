@@ -1,0 +1,91 @@
+# WO-L1 similarity evaluation harness (library/eval/). Linux only, read-only, $0 (public repository, GitHub-hosted runner).
+# Results are uploaded as Actions artifacts; nothing is pushed or published. Audio is fetched from the pinned CC0 corpus
+# (VCSL c1ea7bc) by sparse checkout inside the workspace and is never committed.
+name: eval
+on:
+  pull_request:
+    branches: [ "main" ]
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency: { group: "eval-${{ github.ref }}", cancel-in-progress: true }
+env:
+  VCSL_URL: "https://github.com/sgossner/VCSL"
+  VCSL_COMMIT: "c1ea7bcc3c7309650ab0da9d15c9cd1fbc4a4c7e"
+  ISOLATION_BASE: "03d8733ce7ce7ef1d5946812cf8f480937484407"   # WO-L1 isolation rule: only library/eval/ and this file change relative to it (S0 head 03d8733, merged in at the observer's ruling; earlier 7b3dc76, e7f5981)
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Pinned Python dependencies (wheels only)
+        run: python -m pip install --only-binary=":all:" -r library/eval/requirements.txt
+      - name: Author's harness tests (synthetic corpus, no network)
+        run: python -m unittest discover -s library/eval/tests -v
+
+  run:
+    runs-on: ubuntu-24.04
+    defaults: { run: { shell: bash } }
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { method: v1, name: v1 }
+          - { method: v1, name: v1-repeat }     # rule 3: a second, independent run of the same commit
+          - { method: D1, name: D1 }
+          - { method: D2, name: D2 }
+          - { method: D3, name: D3 }
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Pinned Python dependencies (wheels only)
+        run: python -m pip install --only-binary=":all:" -r library/eval/requirements.txt
+      - name: Fetch the pinned corpus subset (sparse, read-only)
+        run: |
+          set -e
+          git init -q vcsl && cd vcsl
+          git remote add origin "$VCSL_URL"
+          git sparse-checkout set --no-cone '/Membranophones/' '/Idiophones/' '/Chordophones/Zithers/Grand Piano, Steinway B/'
+          for i in 1 2 3; do git fetch -q --depth 1 --filter=blob:none origin "$VCSL_COMMIT" && break; sleep $((i * 10)); done
+          git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$VCSL_COMMIT"
+          echo "wav files: $(git ls-files | grep -ci '\.wav$')"
+      - name: Run harness (${{ matrix.name }})
+        run: |
+          set -e
+          mkdir -p out
+          python library/eval/run_eval.py --corpus vcsl --method "${{ matrix.method }}" --out "out/${{ matrix.name }}.json" --build-dir "$RUNNER_TEMP/sld-build"
+      - uses: actions/upload-artifact@v4
+        with: { name: "eval-${{ matrix.name }}", path: "out/${{ matrix.name }}.json" }
+
+  rules:
+    needs: [ unit, run ]
+    runs-on: ubuntu-24.04
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0, persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - uses: actions/download-artifact@v4
+        with: { pattern: "eval-*", path: out, merge-multiple: true }
+      - name: WO-L1 rules 1-4 (author's checks; the sealed acceptance bundle is run separately by the observer)
+        run: |
+          set -e
+          git fetch -q --no-tags origin "$ISOLATION_BASE" || true
+          python library/eval/check_rules.py --v1 out/v1.json --v1-repeat out/v1-repeat.json \
+            --variant out/D1.json --variant out/D2.json --variant out/D3.json --isolation-base "$ISOLATION_BASE" | tee out/rules.txt
+          sha256sum out/*.json | tee -a out/rules.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: eval-rules, path: out }

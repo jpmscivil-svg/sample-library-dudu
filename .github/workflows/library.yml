@@ -1,13 +1,17 @@
-# Sample Library Dudu CI (library-* branches only). READ-ONLY: no pushes, no branch publication, no release;
+# Sample Library Dudu CI (main, library-* branches and pull requests to main). READ-ONLY: no pushes, no branch publication, no release;
 # results are uploaded as Actions artifacts (G0-ter correction 1). The sampler workflows do not exist on library refs.
 name: library
 on:
   push:
-    branches: [ "library-*" ]
+    branches: [ "main", "library-*" ]
+  pull_request:
+    branches: [ "main" ]
 permissions:
   contents: read
 concurrency: { group: "library-${{ github.ref }}", cancel-in-progress: true }
 env:
+  # Since 6 Dec 2026 the Library lives in its own repository; the sampler pins are read (never written) from the public sampler repository.
+  SAMPLER_URL: "https://github.com/jpmscivil-svg/SamplerDudu"
   TRIAL_PIN: "b68acfd858e9598f12b2b286601069afef00f53d"
   BINARIES_PIN: "5641d13bc287646a28a7e5fcb9c8110831fb63c1"
   TEST_VST3_DLL_SHA256: "8691cff38985d8995936f36dac1a2abefc462c9a4dbcbb8afc682c5b87692ed4"
@@ -23,11 +27,11 @@ jobs:
       - uses: actions/checkout@v4
         with: { fetch-depth: 1, persist-credentials: false }
       - name: Fetch trial pin (read-only)
-        run: git fetch --no-tags --depth=1 origin "$TRIAL_PIN"
-      - name: Sampler tree unchanged vs trial pin (defence in depth, R-ISO-3)
+        run: git fetch --no-tags --depth=1 "$SAMPLER_URL" "$TRIAL_PIN"
+      - name: Pinned sampler core unchanged vs trial pin (defence in depth, R-ISO-3)
         run: |
           set -e
-          paths="core plugin reaper tests docs m0 tools CMakeLists.txt CHANGELOG.md README.md .gitignore"
+          paths="core"
           if ! git diff --quiet "$TRIAL_PIN" HEAD -- $paths; then
             echo "::error::Sampler files differ from the trial pin"; git diff --stat "$TRIAL_PIN" HEAD -- $paths; exit 1
           fi
@@ -36,14 +40,14 @@ jobs:
         run: |
           set -e
           ls .github/workflows
-          extra=$(ls .github/workflows | grep -v '^library' || true)
+          extra=$(ls .github/workflows | grep -v -E '^(library|eval)' || true)
           if [ -n "$extra" ]; then echo "::error::non-library workflow present: $extra"; exit 1; fi
           echo "workflows: $(ls .github/workflows | tr '\n' ' ')" | tee -a isolation.txt
       - name: Changed paths are library-only
         run: |
           set -e
-          git diff --name-only "$TRIAL_PIN" HEAD | tee changed.txt
-          bad=$(grep -v -E '^(library/|\.github/workflows/library)' changed.txt | grep -v -E '^\.github/workflows/(m0-experiments|m0-probes|m1)\.yml$' || true)
+          git diff --name-only --diff-filter=d "$TRIAL_PIN" HEAD | tee changed.txt
+          bad=$(grep -v -E '^(library/|\.github/workflows/(library|eval)|README\.md$)' changed.txt || true)
           if [ -n "$bad" ]; then echo "::error::changes outside library/: $bad"; exit 1; fi
       - uses: actions/upload-artifact@v4
         with: { name: isolation, path: "isolation.txt\nchanged.txt" }
@@ -187,7 +191,7 @@ jobs:
         shell: bash
         run: |
           set -e
-          git fetch --no-tags --depth=1 origin "$BINARIES_PIN"
+          git fetch --no-tags --depth=1 "$SAMPLER_URL" "$BINARIES_PIN"
           mkdir -p vst
           git archive FETCH_HEAD "windows/SamplerDuduTest-v0.2.3-VST3-Windows-TESTONLY" "windows/SamplerDudu-v0.2.3-VST3-Windows/Sampler Dudu.vst3" | tar -x -C vst
           B="vst/windows/SamplerDuduTest-v0.2.3-VST3-Windows-TESTONLY/Sampler Dudu Test.vst3"
@@ -420,7 +424,9 @@ jobs:
           # smoke test of the owner's script exactly as shipped (Windows PowerShell 5.1): verify, PC record, self-tests, evidence zip
           $sm = Join-Path $env:RUNNER_TEMP "p1a-smoke\samples"; New-Item -ItemType Directory -Force $sm | Out-Null
           python library/tools/make_selftest_wav.py $sm | Out-Null
-          powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $d 'P1a-Check.ps1') -Samples $sm -SkipBench -SkipGui | Tee-Object out\p1a-smoke.txt
+          # wrapper revision 2 (N29) needs -CopyFrom (one source folder) and a new -Samples folder; the app sessions are closed by CI as in control P2
+          $cp = Join-Path $env:RUNNER_TEMP "p1a-smoke\copy"
+          powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $d 'P1a-Check.ps1') -CopyFrom $sm -Samples $cp -SkipBench -CiAutoCloseSeconds 10 -CiReopenAnswer y | Tee-Object out\p1a-smoke.txt
           if (-not (Select-String -Path out\p1a-smoke.txt -Pattern 'RESULT: CLEAN' -Quiet)) { throw "P-1a script smoke test did not end CLEAN" }
           $ez = Get-ChildItem (Join-Path $d 'Trial\Evidence') -Filter 'P1a-evidence-*.zip'
           if (-not $ez) { throw "P-1a script made no evidence zip" }
