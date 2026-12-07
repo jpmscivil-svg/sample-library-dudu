@@ -257,6 +257,8 @@ jobs:
           $T = (Get-ChildItem build -Recurse -Filter sld_tests.exe | Select-Object -First 1).FullName
           $env:SLD_CI_GATE_PROBE = '1'; & $T --filter CIGate | Out-Null; $probe = $LASTEXITCODE; Remove-Item Env:SLD_CI_GATE_PROBE
           if ($probe -eq 0) { throw "gate probe: a failing test did not fail" }
+          "gate probe: a failing test fails the step (exit $probe)"
+          exit 0   # the probe's intended non-zero $LASTEXITCODE must not become this step's exit code (pwsh ends with it)
       # WO-L2 (VP-1 C6): the test step runs ONLY the suites; suite-end is its last action (see the linux job)
       - name: Test suite (VP-1 C6)
         shell: pwsh
