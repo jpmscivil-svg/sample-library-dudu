@@ -81,8 +81,10 @@ TEST (ReviewB6, B6_01_AnInterruptedRemovalLeavesQuarantineAndDuplicatesOfTheRemo
         holding = false;
     };
     auto release = [&] { { std::lock_guard<std::mutex> g (mu); released = true; } cv.notify_all(); };
-    struct Releaser { std::function<void()> f; ~Releaser() { f(); } } releaser { release };   // released on every path
     std::thread t ([&] { st = m.removeSource (src); finished.store (true); { std::lock_guard<std::mutex> g (mu); } cv.notify_all(); });
+    // one guard, declared AFTER the thread so it is destroyed first: on every path (also if a check throws) it releases
+    // the hold, then joins the removal thread, then clears the seam - the thread is never destroyed while joinable
+    struct Joiner { std::function<void()> rel; std::thread& th; ~Joiner() { rel(); if (th.joinable()) th.join(); app::AppModel::testRemovalPhase = nullptr; } } joiner { release, t };
     bool held = false;
     {
         std::unique_lock<std::mutex> g (mu);
@@ -97,7 +99,7 @@ TEST (ReviewB6, B6_01_AnInterruptedRemovalLeavesQuarantineAndDuplicatesOfTheRemo
     }
     if (held) m.cancelScan();                                                 // the removal cannot leave the hold before release()
     release();
-    t.join();
+    t.join();                                                                 // the guard sees it joined and does nothing more
     if (! held) { app::AppModel::testRemovalPhase = nullptr; sldt::note ("removal_phases", phases); return; }   // already failed above
     app::AppModel::testRemovalPhase = nullptr;
     sldt::note ("removal_phases", phases);

@@ -105,7 +105,7 @@ jobs:
           echo "::group::machine-readable results (JSONL)"; cat out/sld_tests-linux.jsonl || true; echo "::endgroup::"
           [ "$rcT" -eq 0 ] || echo "::error::sld_tests failed (exit $rcT)"
           [ "$teeT" -eq 0 ] || echo "::error::the test transcript was not recorded (tee exit $teeT)"
-          if python3 library/tests/ci/vp1_suite_end.py linux "out/sld_tests-linux.txt:$rcT"; then se=0; else se=1; fi
+          if python3 library/tests/ci/vp1_suite_end.py linux "out/sld_tests-linux.txt:$rcT:$teeT"; then se=0; else se=1; fi
           if [ "$rcT" -ne 0 ] || [ "$teeT" -ne 0 ] || [ "$se" -ne 0 ]; then exit 1; fi
       - name: Checks after the suite (BenchGates contract, network imports)
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
@@ -160,7 +160,7 @@ jobs:
           echo "::group::machine-readable results (JSONL)"; cat out/sld_tests-linux-juce.jsonl out/sld_juce_tests-linux.jsonl || true; echo "::endgroup::"
           [ "$rcT" -eq 0 ] && [ "$rcJ" -eq 0 ] || echo "::error::tests failed (sld_tests exit $rcT, sld_juce_tests exit $rcJ)"
           [ "$teeT" -eq 0 ] && [ "$teeJ" -eq 0 ] || echo "::error::a test transcript was not recorded (tee exit $teeT, $teeJ)"
-          if python3 library/tests/ci/vp1_suite_end.py linux-juce "out/sld_tests-linux-juce.txt:$rcT" "out/sld_juce_tests-linux.txt:$rcJ"; then se=0; else se=1; fi
+          if python3 library/tests/ci/vp1_suite_end.py linux-juce "out/sld_tests-linux-juce.txt:$rcT:$teeT" "out/sld_juce_tests-linux.txt:$rcJ:$teeJ"; then se=0; else se=1; fi
           if [ "$rcT" -ne 0 ] || [ "$rcJ" -ne 0 ] || [ "$teeT" -ne 0 ] || [ "$teeJ" -ne 0 ] || [ "$se" -ne 0 ]; then exit 1; fi
       - name: Checks after the suite (shell self-test, corpus, benchmark budgets)
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
@@ -203,6 +203,7 @@ jobs:
           cp "$RUNNER_TEMP/shell/data/selftest/main-view-853x480.png" out/shell-main-view-853x480-linux.png
           cp "$RUNNER_TEMP/shell/data/selftest/main-view-640x360.png" out/shell-main-view-640x360-linux.png
       - name: File-write and socket monitor (product bootstrap + full session, strace -ff) + negative control
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           set -e
           python3 library/tools/test_write_monitor.py | tee out/write-monitor-selftest-linux.txt
@@ -250,7 +251,9 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           cmake -S library -B build -G "Visual Studio 17 2022" -A x64
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure failed (exit $LASTEXITCODE)" }
           cmake --build build --config Release -- /m
+          if ($LASTEXITCODE -ne 0) { throw "cmake build failed (exit $LASTEXITCODE)" }
           New-Item -ItemType Directory -Force out | Out-Null
           # P-1a provenance: the SHA-256 of the product exe right after the build (compared again when it is packaged)
           (Get-FileHash (Get-ChildItem build -Recurse -Filter SampleLibraryDudu.exe | Select-Object -First 1).FullName -Algorithm SHA256).Hash | Out-File -Encoding ascii out\exe-sha256-at-build.txt
@@ -371,6 +374,7 @@ jobs:
           Copy-Item "$sd\data\selftest\main-view.png" out\shell-main-view-windows.png
           "runner $env:ImageOS $env:ImageVersion`ncommit $env:GITHUB_SHA`nJUCE $env:JUCE_COMMIT`nVST3 $env:SLD_TEST_VST3" | Out-File out\TOOLCHAIN-windows.txt
       - name: File-write and socket monitor over a full session (Process Monitor) + negative control
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -418,6 +422,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "negative control: unexpected offences" }
           exit 0
       - name: N19 B controlled source-protection run (change journal + digests + Process Monitor)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -467,6 +472,7 @@ jobs:
           if ($ctl -ne 0) { throw "N19 B controls on the real evidence: a control was not caught" }
           if ($bun -ne 0) { throw "N19 B evidence bundle does not reproduce the verdict" }
       - name: P-1a portable package (the exe every test above ran against)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'

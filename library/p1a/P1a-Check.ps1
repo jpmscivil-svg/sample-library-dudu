@@ -235,39 +235,12 @@ function BenchGates($b) {
     try { Add-Type -AssemblyName System.Numerics -ErrorAction Stop } catch {}   # BigInteger (Windows PowerShell 5.1); built in on PowerShell 7
     function BgFail([string]$m) { throw (New-Object System.FormatException $m) }
     function BgWs { while ($script:bgPos -lt $script:bgTxt.Length -and " `t`r`n".IndexOf($script:bgTxt[$script:bgPos]) -ge 0) { $script:bgPos++ } }
-    function BgVal([int]$depth) {
-        if ($depth -gt 200) { BgFail 'nested too deeply' }
-        BgWs
+    # The JSON reader is iterative (an explicit stack, no recursion), so nesting depth never rejects a file: a deeply
+    # nested INFO-only value can not change any gate (WO-L2 rule 1(iv)); the bound is the file size, as in Python.
+    function BgScalar {
         $t = $script:bgTxt; $i = $script:bgPos
         if ($i -ge $t.Length) { BgFail "unexpected end at character $i" }
         $c = $t[$i]
-        if ($c -eq '{') {
-            $o = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
-            $script:bgPos++; BgWs
-            if ($script:bgPos -lt $t.Length -and $t[$script:bgPos] -eq '}') { $script:bgPos++; return ,$o }
-            while ($true) {
-                BgWs
-                if ($script:bgPos -ge $t.Length -or $t[$script:bgPos] -ne '"') { BgFail "expected a key at character $($script:bgPos)" }
-                $k = BgStr; BgWs
-                if ($script:bgPos -ge $t.Length -or $t[$script:bgPos] -ne ':') { BgFail "expected ':' at character $($script:bgPos)" }
-                $script:bgPos++
-                $o[$k] = BgVal ($depth + 1); BgWs                                  # a repeated key: the last one counts (as Python)
-                if ($script:bgPos -lt $t.Length -and $t[$script:bgPos] -eq ',') { $script:bgPos++; continue }
-                if ($script:bgPos -lt $t.Length -and $t[$script:bgPos] -eq '}') { $script:bgPos++; return ,$o }
-                BgFail "expected ',' or '}' at character $($script:bgPos)"
-            }
-        }
-        if ($c -eq '[') {
-            $a = New-Object System.Collections.Generic.List[object]
-            $script:bgPos++; BgWs
-            if ($script:bgPos -lt $t.Length -and $t[$script:bgPos] -eq ']') { $script:bgPos++; return ,($a.ToArray()) }
-            while ($true) {
-                $a.Add((BgVal ($depth + 1))); BgWs
-                if ($script:bgPos -lt $t.Length -and $t[$script:bgPos] -eq ',') { $script:bgPos++; continue }
-                if ($script:bgPos -lt $t.Length -and $t[$script:bgPos] -eq ']') { $script:bgPos++; return ,($a.ToArray()) }
-                BgFail "expected ',' or ']' at character $($script:bgPos)"
-            }
-        }
         if ($c -eq '"') { return (BgStr) }
         foreach ($lit in @(@('true', $true), @('false', $false), @('null', $null), @('NaN', 'NaN'), @('Infinity', 'Infinity'), @('-Infinity', '-Infinity'))) {
             if ([string]::CompareOrdinal($t, $i, $lit[0], 0, $lit[0].Length) -eq 0) {
@@ -291,6 +264,55 @@ function BenchGates($b) {
             if ($s.StartsWith('-')) { return [Tuple]::Create('nonfinite', '-Infinity') } else { return [Tuple]::Create('nonfinite', 'Infinity') }
         }
         return $x
+    }
+    function BgKey($t) {
+        BgWs
+        if ($script:bgPos -ge $t.Length -or $t[$script:bgPos] -ne '"') { BgFail "expected a key at character $($script:bgPos)" }
+        $k = BgStr; BgWs
+        if ($script:bgPos -ge $t.Length -or $t[$script:bgPos] -ne ':') { BgFail "expected ':' at character $($script:bgPos)" }
+        $script:bgPos++
+        return $k
+    }
+    function BgParse {
+        $t = $script:bgTxt
+        $stack = New-Object System.Collections.Generic.Stack[object]
+        while ($true) {
+            BgWs
+            if ($script:bgPos -ge $t.Length) { BgFail "unexpected end at character $($script:bgPos)" }
+            $c = $t[$script:bgPos]; $v = $null; $done = $true
+            if ($c -eq '{') {
+                $o = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
+                $script:bgPos++; BgWs
+                if ($script:bgPos -lt $t.Length -and $t[$script:bgPos] -eq '}') { $script:bgPos++; $v = $o }
+                else { $stack.Push(@{ Obj = $true; C = $o; K = (BgKey $t) }); $done = $false }
+            }
+            elseif ($c -eq '[') {
+                $a = New-Object System.Collections.Generic.List[object]
+                $script:bgPos++; BgWs
+                if ($script:bgPos -lt $t.Length -and $t[$script:bgPos] -eq ']') { $script:bgPos++; $v = $a.ToArray() }
+                else { $stack.Push(@{ Obj = $false; C = $a; K = $null }); $done = $false }
+            }
+            else { $v = BgScalar }
+            if (-not $done) { continue }
+            while ($true) {                                                     # hand the finished value to its container
+                if ($stack.Count -eq 0) { return ,$v }
+                $f = $stack.Peek()
+                if ($f.Obj) { $f.C[$f.K] = $v } else { $f.C.Add($v) }          # a repeated key: the last one counts (as Python)
+                BgWs
+                if ($script:bgPos -lt $t.Length -and $t[$script:bgPos] -eq ',') {
+                    $script:bgPos++
+                    if ($f.Obj) { $f.K = BgKey $t }
+                    break
+                }
+                $close = if ($f.Obj) { '}' } else { ']' }
+                if ($script:bgPos -lt $t.Length -and $t[$script:bgPos] -eq $close) {
+                    $script:bgPos++; [void]$stack.Pop()
+                    if ($f.Obj) { $v = $f.C } else { $v = $f.C.ToArray() }
+                    continue
+                }
+                BgFail "expected ',' or '$close' at character $($script:bgPos)"
+            }
+        }
     }
     function BgStr {
         $t = $script:bgTxt; $i = $script:bgPos + 1; $sb = New-Object System.Text.StringBuilder
@@ -399,6 +421,36 @@ function BenchGates($b) {
     function L([string]$k, [bool]$ok, [string]$why) { if (-not $ok) { $script:bgP.Add("field ${k}: $why") } }
     function Ok { return ($script:bgP.Count -eq 0) }
     function Dbl($v) { return [double]$v }
+    # WO-L2 (gates 9, 10): "WAL+SHM <= 25% of index" decided EXACTLY, as rationals (BigInteger), never through a float
+    # product that can overflow to infinity or become NaN (0 x a huge integer); the Python checker does the same
+    function BgRat($v) {
+        $one = [System.Numerics.BigInteger]::One
+        if ($v -is [double]) {
+            $bits = [BitConverter]::DoubleToInt64Bits($v)
+            $ex = [int](($bits -shr 52) -band 0x7FF); $man = $bits -band 0xFFFFFFFFFFFFF
+            if ($ex -eq 0) { $ex = 1 } else { $man = $man -bor 0x10000000000000 }
+            $e = $ex - 1075; $n = [System.Numerics.BigInteger]$man; $d = $one
+            if ($e -ge 0) { $n = [System.Numerics.BigInteger]::Multiply($n, [System.Numerics.BigInteger]::Pow(2, $e)) } else { $d = [System.Numerics.BigInteger]::Pow(2, -$e) }
+            if ($bits -lt 0) { $n = [System.Numerics.BigInteger]::Negate($n) }
+            return ,@($n, $d)
+        }
+        return ,@([System.Numerics.BigInteger]$v, $one)
+    }
+    function WalOk($v, $p, $f) {                                               # v <= p * f / 4, exactly
+        $rv = BgRat $v; $rp = BgRat $p; $rf = BgRat $f; $M = [System.Numerics.BigInteger]
+        $lhs = $M::Multiply($M::Multiply($M::Multiply($rv[0], $rp[1]), $rf[1]), 4)
+        $rhs = $M::Multiply($M::Multiply($rp[0], $rf[0]), $rv[1])
+        return ($lhs.CompareTo($rhs) -le 0)
+    }
+    function WalShow($p, $f) {                                                 # the limit as shown before WO-L2; beyond the float range, its magnitude
+        $q = (Dbl $p) * (Dbl $f) * 0.25
+        if (-not [double]::IsNaN($q) -and -not [double]::IsInfinity($q)) { return [string][math]::Floor($q) }
+        $rp = BgRat $p; $rf = BgRat $f; $M = [System.Numerics.BigInteger]
+        $n = $M::Multiply($rp[0], $rf[0]); $d = $M::Multiply($M::Multiply($rp[1], $rf[1]), 4)
+        if ($n.IsZero) { return '0' }
+        $k = [math]::Floor($M::Log10($M::Abs($n)) - $M::Log10($d))
+        return $(if ($n.Sign -lt 0) { '-' } else { '' }) + '~1e+' + $k
+    }
     $gates = @(
         @('corpus indexed', { if ($null -ne $script:bgJ -and $script:bgJ.ContainsKey('corpus_files') -and -not (BgWhy $true $script:bgJ['corpus_files'] 'I')) { "== $(BgFmt $script:bgJ['corpus_files'])" } else { '== corpus_files' } },
           { $i = F 'scan_identified' 'I'; $f = F 'corpus_files' 'I'; $c = F 'scan_completed' 'B'
@@ -413,9 +465,9 @@ function BenchGates($b) {
         @('L-P4 audition not-yet-decoded p95 (ms)', { '<= 80 over >= 20' }, { $d = D 'LP4_audition_cold_ms'; if (Ok) { L 'LP4_audition_cold_ms.p95' ((Dbl $d[0]) -le 80) "$(BgFmt $d[0]) > 80"; L 'LP4_audition_cold_ms.n' ((Dbl $d[1]) -ge 20) "$(BgFmt $d[1]) < 20" }; BgFmt $d[0] }),
         @('L-P7 index bytes per file', { '<= 1536' }, { $v = F 'LP7_index_bytes_per_file' 'N'; if (Ok) { L 'LP7_index_bytes_per_file' ((Dbl $v) -le 1536) "$(BgFmt $v) breaks the limit" }; BgFmt $v }),
         @('L-P7 WAL+SHM after indexing (bytes)', { '<= 25% of index' }, { $v = F 'LP7_wal_shm_bytes' 'N'; $p = F 'LP7_index_bytes_per_file' 'N'; $f = F 'indexed_files' 'N'
-            if (Ok) { $q = (Dbl $p) * (Dbl $f) * 0.25; L 'LP7_wal_shm_bytes' ((Dbl $v) -le $q) "$(BgFmt $v) > 25% of index ($([math]::Floor($q)))" }; BgFmt $v }),
+            if (Ok) { L 'LP7_wal_shm_bytes' (WalOk $v $p $f) "$(BgFmt $v) > 25% of index ($(WalShow $p $f))" }; BgFmt $v }),
         @('L-P7 WAL+SHM peak while indexing (bytes)', { '<= 25% of index' }, { $v = F 'LP7_wal_shm_peak_while_indexing_bytes' 'N'; $p = F 'LP7_index_bytes_per_file' 'N'; $f = F 'indexed_files' 'N'
-            if (Ok) { $q = (Dbl $p) * (Dbl $f) * 0.25; L 'LP7_wal_shm_peak_while_indexing_bytes' ((Dbl $v) -le $q) "$(BgFmt $v) > 25% of index ($([math]::Floor($q)))" }; BgFmt $v }),
+            if (Ok) { L 'LP7_wal_shm_peak_while_indexing_bytes' (WalOk $v $p $f) "$(BgFmt $v) > 25% of index ($(WalShow $p $f))" }; BgFmt $v }),
         @('L-P8 UI process (MiB)', { "<= $([math]::Round($uiB / $mib, 1))" }, { $v = F 'LP8_ui_peak_rss_mb' 'N'; if (Ok) { L 'LP8_ui_peak_rss_mb' ((Dbl $v) * $mib -le $uiB) "$(BgFmt $v) breaks the limit" }; BgFmt $v }),
         @('audition cache budget (bytes)', { '== 256 MiB' }, { $u = F 'audition_cache_budget' 'I'; $x = F 'audition_cache_bytes' 'I'
             if (Ok) { L 'audition_cache_budget' ((Dbl $u) -eq 268435456) "$(BgFmt $u) != 268435456"; L 'audition_cache_bytes' (ILe $x $u) "$(BgFmt $x) > audition_cache_budget $(BgFmt $u)" }; BgFmt $u }),
@@ -459,7 +511,7 @@ function BenchGates($b) {
             $script:bgPos = 0
             if ($script:bgTxt.Trim().Length -eq 0) { $reject = 'empty file' }
             else {
-                $root = BgVal 0; BgWs
+                $root = BgParse; BgWs
                 if ($script:bgPos -lt $script:bgTxt.Length) { BgFail "extra data at character $($script:bgPos)" }
                 if ($root -is [System.Collections.IDictionary]) { $script:bgJ = $root } else { $reject = "the top level is $(BgKind $root), not an object" }
             }

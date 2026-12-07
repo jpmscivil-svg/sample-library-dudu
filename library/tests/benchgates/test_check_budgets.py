@@ -70,6 +70,10 @@ def main():
             rows = [l for l in r.stdout.splitlines() if l.startswith(("PASS  ", "FAIL  "))] + [r.stdout.splitlines()[-1] if r.stdout else ""]
             if kind == "good": good_rows = rows
             if kind == "info" and rows != good_rows: problems.append("gate rows or summary differ from the good JSON")
+            if "longint" in fid:                          # also under a lower interpreter int/str digit limit (1ce3)
+                r2 = subprocess.run([sys.executable, CHECKER, p], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                    env=dict(os.environ, PYTHONINTMAXSTRDIGITS="640"))
+                problems += ["PYTHONINTMAXSTRDIGITS=640: " + x for x in judge(fid, kind, r2.stdout, r2.stderr, r2.returncode, fails, fields)]
             if problems:
                 bad += 1
                 print(f"UNEXPECTED {fid}: " + " | ".join(problems[:4]))

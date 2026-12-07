@@ -12,7 +12,7 @@
 # INFO lines are reports, not gates: they never change a gate line, the summary or the exit code.
 # Every printed line is one line: a line break or other control character taken from the input (a string value, a
 # reason) is printed escaped as \uXXXX, so input text can never add or forge a line.
-import decimal, json, math, re, sys
+import decimal, fractions, json, math, re, sys
 
 GATES = 31
 
@@ -28,7 +28,10 @@ class BigInt(decimal.Decimal):
 
 
 def parse_int(token):
-    return int(token) if len(token) <= 4000 else BigInt(token)   # 4300 digits is the interpreter's default limit
+    try:
+        return int(token)                                  # within the interpreter's int/str digit limit (any setting)
+    except ValueError:
+        return BigInt(token)
 
 
 def is_int(v): return (isinstance(v, int) and not isinstance(v, bool)) or isinstance(v, BigInt)
@@ -69,16 +72,28 @@ def type_reason(v, t):
     raise ValueError(t)
 
 
-def quarter(per, files):
-    """25% of the index size as a float, as before WO-L2; a product beyond the float range is +/-infinity, never an error."""
+def exact(v):
+    """A valid N/I value as an exact rational (floats and long integers convert exactly)."""
+    return fractions.Fraction(v) if not isinstance(v, BigInt) else fractions.Fraction(decimal.Decimal(v))
+
+
+def wal_ok(v, per, files):
+    """WO-L2 gates 9, 10: v <= 25% of (per * files), decided exactly - never through a float product that can
+    overflow to infinity or become NaN (0 x a huge integer). BenchGates decides it the same way (BigInteger)."""
+    return exact(v) <= exact(per) * exact(files) / 4
+
+
+def wal_shown(per, files):
+    """The limit as shown before WO-L2 (the float product, truncated); beyond the float range, its magnitude."""
     try:
         q = float(per) * float(files) * 0.25
-    except OverflowError:                                  # an integer too large for a float
-        q = 0.0 if per == 0 or files == 0 else math.inf if (per > 0) == (files > 0) else -math.inf
-    return q
-
-
-def shown(q): return str(int(q)) if math.isfinite(q) else repr(q)
+        if math.isfinite(q): return str(int(q))
+    except OverflowError:
+        pass
+    x = exact(per) * exact(files) / 4
+    if x == 0: return "0"
+    k = math.floor(math.log10(abs(x.numerator)) - math.log10(x.denominator))
+    return ("-" if x < 0 else "") + f"~1e+{k}"
 
 
 _CTRL = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
@@ -151,13 +166,11 @@ def gates_of(b):
     def idx_limit():
         per, files = b.get("LP7_index_bytes_per_file", MISSING), b.get("indexed_files", MISSING)
         if type_reason(per, "N") or type_reason(files, "N"): return "<= 25% of index"
-        return f"<= 25% of index ({shown(quarter(per, files))})"
+        return f"<= 25% of index ({wal_shown(per, files)})"
     def wal(key):
         def f(c):
             v, per, files = c.get(key, "N"), c.get("LP7_index_bytes_per_file", "N"), c.get("indexed_files", "N")
-            if c.valid:
-                q = quarter(per, files)
-                c.limit(key, v <= q, f"{v} > 25% of index ({shown(q)})")
+            if c.valid: c.limit(key, wal_ok(v, per, files), f"{v} > 25% of index ({wal_shown(per, files)})")
             return v
         return f
     def g12(c):
@@ -283,6 +296,71 @@ def infos(b):
     return out
 
 
+_WS = re.compile(r"[ \t\n\r]*")
+_NUM = re.compile(r"(-?(?:0|[1-9]\d*))(\.\d+)?([eE][-+]?\d+)?")
+
+
+def _ws(s, pos): return _WS.match(s, pos).end()
+
+
+def _key(s, pos):
+    if not s.startswith('"', pos): raise ValueError(f"expected a key at char {pos}")
+    k, pos = json.decoder.scanstring(s, pos + 1, True)
+    pos = _ws(s, pos)
+    if not s.startswith(":", pos): raise ValueError(f"expected ':' at char {pos}")
+    return k, _ws(s, pos + 1)
+
+
+def _scalar(s, pos):
+    if s.startswith('"', pos): return json.decoder.scanstring(s, pos + 1, True)
+    for tok, val in (("null", None), ("true", True), ("false", False)):
+        if s.startswith(tok, pos): return val, pos + len(tok)
+    m = _NUM.match(s, pos)
+    if m:
+        i, frac, exp = m.groups()
+        return (float(i + (frac or "") + (exp or "")) if frac or exp else parse_int(i)), m.end()
+    for tok in ("NaN", "Infinity", "-Infinity"):
+        if s.startswith(tok, pos): return Bad(tok), pos + len(tok)
+    raise ValueError(f"unexpected character at char {pos}")
+
+
+def loads_deep(s):
+    """json.loads semantics (with Bad and parse_int) without recursion, so nesting depth never rejects a file: used
+    when json.loads reaches the recursion limit. A deeply nested INFO-only value can not change a gate (rule 1(iv))."""
+    stack, pos = [], _ws(s, 0)
+    while True:
+        if pos >= len(s): raise ValueError(f"unexpected end at char {pos}")
+        c = s[pos]
+        if c == "{":
+            pos = _ws(s, pos + 1)
+            if s.startswith("}", pos): v, pos = {}, pos + 1
+            else:
+                k, pos = _key(s, pos); stack.append([{}, k]); continue
+        elif c == "[":
+            pos = _ws(s, pos + 1)
+            if s.startswith("]", pos): v, pos = [], pos + 1
+            else:
+                stack.append([[], None]); continue
+        else:
+            v, pos = _scalar(s, pos)
+        while True:                                         # hand the finished value to its container
+            if not stack:
+                end = _ws(s, pos)
+                if end != len(s): raise ValueError(f"Extra data at char {end}")
+                return v
+            top = stack[-1]
+            if isinstance(top[0], dict): top[0][top[1]] = v       # a repeated key: the last one counts (as json.loads)
+            else: top[0].append(v)
+            pos = _ws(s, pos)
+            if s.startswith(",", pos):
+                pos = _ws(s, pos + 1)
+                if isinstance(top[0], dict): top[1], pos = _key(s, pos)
+                break
+            if s.startswith("}" if isinstance(top[0], dict) else "]", pos):
+                pos += 1; v = stack.pop()[0]; continue
+            raise ValueError(f"expected ',' or a closing bracket at char {pos}")
+
+
 def load(argv):
     """Returns (dict, None) or (None, reason)."""
     if len(argv) < 2: return None, "no bench JSON file given"
@@ -296,7 +374,10 @@ def load(argv):
     except UnicodeDecodeError:
         return None, "not UTF-8 text"
     try:
-        b = json.loads(text, parse_constant=Bad, parse_int=parse_int)
+        try:
+            b = json.loads(text, parse_constant=Bad, parse_int=parse_int)
+        except RecursionError:                              # deeper than the interpreter's recursion limit: same rules, no recursion
+            b = loads_deep(text)
     except (ValueError, RecursionError) as e:
         return None, f"invalid JSON ({str(e)[:120]})"
     if not isinstance(b, dict): return None, f"the top level is {kind(b)}, not an object"

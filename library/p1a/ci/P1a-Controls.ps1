@@ -187,7 +187,7 @@ Control 'P1 full owner path (app opened and closed twice, benchmark gates on the
     Expect 'P1 verdict CLEAN, exit 0' ((Result $r.Text) -eq 'CLEAN' -and $r.Exit -eq 0) "exit $($r.Exit), result $(Result $r.Text)"
     Expect 'P1 exactly 300 copied, the junction not followed' ($r.Text -match '300 sounds' -and $r.Text -match 'links/junctions not followed: 1' -and @(Get-ChildItem $copy -Recurse -File).Count -eq 300 -and -not (Test-Path (Join-Path $copy 'aaa-junction'))) 'copy count and junction'
     if ($z -and $z['bench-gates.txt']) { ($z['bench-gates.txt'] -split "`r?`n" | Where-Object { $_ -like 'FAIL*' }) | ForEach-Object { Write-Host "  | bench gate: $_" } }
-    Expect 'P1 benchmark ran and passed its gates' ($r.Text -match '\[PASS   \] benchmark: all 31 budget gates passed') 'bench'
+    Expect 'P1 benchmark ran and passed its gates' ($r.Text -match '\[PASS   \] benchmark: 31 of 31 evaluated, 0 failed') 'bench'
     Expect 'P1 resources measured against budgets (both app sessions, quit self-test)' ($r.Text -match '\[PASS   \] resources: app session 1' -and $r.Text -match '\[PASS   \] resources: app session 2' -and $r.Text -match '\[PASS   \] resources: quit self-test') 'resources'
     $res = if ($z) { $z['resources.txt'] } else { '' }
     $wseen = 0; if ($res -match '(?m)^quit self-test\|0\|[\d.]+\|\d+\|[\d.]+\|\d+\|(\d+)\|') { $wseen = [int]$Matches[1] }
@@ -209,7 +209,7 @@ Control 'P4 real 100k benchmark through the owner script, verdict follows its ga
     $gp = ([regex]::Matches($g, '(?m)^PASS')).Count; $gf = ([regex]::Matches($g, '(?m)^FAIL')).Count
     ($g -split "`r?`n" | Where-Object { $_ -like 'FAIL*' }) | ForEach-Object { Write-Host "  | bench gate: $_" }
     $results.Add("INFO         P4 real benchmark on this runner: $gp of 31 gates passed, $gf failed" + $(if ($gf) { ': ' + (($g -split "`r?`n" | Where-Object { $_ -like 'FAIL*' }) -join '; ') } else { '' }))
-    $consistent = ($gp + $gf -eq 31) -and (($gf -eq 0 -and (Result $r.Text) -eq 'INCOMPLETE' -and $r.Text -match '\[PASS   \] benchmark: all 31') -or ($gf -gt 0 -and (Result $r.Text) -eq 'STOP' -and $r.Text -match "STOP - benchmark: $gf of 31 budget gates failed"))
+    $consistent = ($gp + $gf -eq 31) -and (($gf -eq 0 -and (Result $r.Text) -eq 'INCOMPLETE' -and $r.Text -match '\[PASS   \] benchmark: 31 of 31 evaluated, 0 failed') -or ($gf -gt 0 -and (Result $r.Text) -eq 'STOP' -and $r.Text -match "STOP - benchmark: 31 of 31 evaluated, $gf failed"))
     Expect 'P4 the benchmark ran, all 31 gates evaluated, verdict consistent with them' $consistent "gates $gp pass / $gf fail, result $(Result $r.Text)"
     Expect 'P4 originals unchanged' ((TreeSums $orig) -eq $s0) 'originals'
 }

@@ -4,6 +4,7 @@
 #include "AppModel.h"
 #include "Diagnose.h"
 #include <atomic>
+#include <cerrno>
 #include <cstdlib>
 #include <memory>
 #include <fstream>
@@ -17,6 +18,7 @@
 #ifndef _WIN32
 #include <fcntl.h>
 #include <signal.h>
+#include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -410,77 +412,114 @@ Child readChild (const fsys::path& dir, int i, int code)
     return c;
 }
 std::string clean (std::string s) { for (auto& ch : s) if (ch == '|' || ch == '\n' || ch == '\r') ch = '/'; return s; }
-// the oracle, from the session-lock event log (ACQ / REF / REL per pid, in append order):
-//   "both"        two sessions held at once - or any evidence missing (a missing line counts as overlap, never a pass)
+// The round's verdict has two independent parts (b003 R1/N3):
+//  lock (from the session-lock event log only, ACQ / REF / REL per pid in append order; a "session" is a child that
+//  opened, or that logged an ACQ before refusing):
+//   "both"        two sessions held at once, OR any session whose ACQ or REL is missing or out of order (missing
+//                 evidence counts as overlap, never as a pass) - also when the child reported a lost event line
 //   "sequential"  two sessions, one after the other (no ACQ inside the other session's [ACQ, REL])
-//   "one"         one session (its ACQ and REL both logged) and the other child REFUSED (exit 10, its refusal line and
-//                 its REF logged, no ACQ). Where the REF lies relative to the winner's session (before / inside / after)
-//                 is reported in refAt: a refusal before the winner's ACQ is the known D15 behaviour (migrations run
-//                 before the session lock). A refused child that did take the lock first is judged like a session.
-//   "none"        no session
-//   "invalid"     a child crashed, timed out, failed to launch or lost an evidence line (counted as a failure)
-// A lone winner must have both ACQ and REL; a loser that has an ACQ held a session too and is judged like a winner.
-std::string classifyRound (const fsys::path& dir, const Child (&c)[2], std::string& logOut, std::string* refAt = nullptr)
+//   "one" / "none" one session / no session
+//  valid: each child ended in exactly one designed outcome - exit 0 after "opened", or exit 10 after "refused: ..."
+//   with its REF logged - and lost no evidence line; a crash, launch error or timeout (killed and reaped) is invalid.
+// The open outcomes (how many children opened) are counted from exit codes, separately from the lock verdict.
+// For one opened + one refused: refAt = where the loser's REF lies against the winner's session (before its ACQ /
+// inside / after its REL) and reasonClass = the loser's refusal reason (observer ruling 15:13Z):
+//   "contention"     the refusal text contains "store_in_use" or "database is locked" (SQLITE_BUSY)
+//   "d15-bootstrap"  it contains "migration to v" + "failed", "store_not_a_database" or "database_missing" - the
+//                    known D15 race (two first starts both run migrations before the session lock)
+//   "other"          anything else
+struct Round { std::string lock, refAt, reasonClass; bool valid = true; int opened = 0; };
+std::string reasonClassOf (const std::string& r)
+{
+    if (r.find ("store_in_use") != std::string::npos || r.find ("database is locked") != std::string::npos) return "contention";
+    if ((r.find ("migration to v") != std::string::npos && r.find ("failed") != std::string::npos)
+        || r.find ("store_not_a_database") != std::string::npos || r.find ("database_missing") != std::string::npos) return "d15-bootstrap";
+    return "other";
+}
+Round judgeRound (const fsys::path& dir, const Child (&c)[2], std::string& logOut)
 {
     std::vector<std::pair<std::string, long long>> ev;
     { std::istringstream in (readAll (dir / "events.log")); std::string k; long long p = 0; while (in >> k >> p) ev.push_back ({ k, p }); }
     for (auto& e : ev) logOut += (logOut.empty() ? "" : ",") + e.first + " " + std::to_string (e.second);
-    auto at = [&] (const char* k, long long pid) { for (size_t i = 0; i < ev.size(); ++i) if (ev[i].first == k && ev[i].second == pid) return (long) i; return -1L; };
-    // each child must end in exactly one designed outcome: exit 0 after "opened", or exit 10 after "refused: ...";
-    // a crash, a launch error, a timeout (killed), a lost evidence line or a missing pid is "invalid" - never a pass
-    for (auto& x : c)                                                                        // a refusal must be in the log too
-        if (x.code == 10 && at ("REF", x.pid) < 0) return "invalid";
+    auto at = [&] (const char* k, long long pid) { if (pid == 0) return -1L; for (size_t i = 0; i < ev.size(); ++i) if (ev[i].first == k && ev[i].second == pid) return (long) i; return -1L; };
+    Round r;
     for (auto& x : c)
-        if (x.pid == 0 || x.lost || ! ((x.code == 0 && x.opened && ! x.refused) || (x.code == 10 && x.refused && ! x.opened))) return "invalid";
-    const long a0 = at ("ACQ", c[0].pid), r0 = at ("REL", c[0].pid), a1 = at ("ACQ", c[1].pid), r1 = at ("REL", c[1].pid);
-    const bool held0 = c[0].code == 0 || a0 >= 0, held1 = c[1].code == 0 || a1 >= 0;          // a session, by exit code or by log
-    if (! held0 && ! held1) return "none";
-    if (held0 && held1)
     {
-        if (a0 < 0 || r0 < 0 || a1 < 0 || r1 < 0) return "both";
-        const bool overlap = (a1 > a0 && a1 < r0) || (a0 > a1 && a0 < r1);
-        return overlap ? "both" : "sequential";
+        if (x.code == 0) ++r.opened;
+        const bool designed = (x.code == 0 && x.opened && ! x.refused) || (x.code == 10 && x.refused && ! x.opened && at ("REF", x.pid) >= 0);
+        if (x.pid == 0 || x.lost || ! designed) r.valid = false;
     }
-    const int w = held0 ? 0 : 1, l = 1 - w;
-    const long aw = w == 0 ? a0 : a1, rw = w == 0 ? r0 : r1;
-    if (aw < 0 || rw < 0 || aw > rw) return "both";                                          // the winner's session is not fully logged
-    const long ref = at ("REF", c[l].pid);
-    if (ref < 0) return "invalid";                                                           // the refusal is not in the log
-    if (refAt) *refAt = ref < aw ? "before" : ref < rw ? "inside" : "after";
-    return "one";
+    long a[2], e[2]; bool held[2];
+    for (int i = 0; i < 2; ++i) { a[i] = at ("ACQ", c[i].pid); e[i] = at ("REL", c[i].pid); held[i] = c[i].code == 0 || a[i] >= 0; }
+    bool broken = false;                                                     // a session without a complete, ordered boundary pair
+    for (int i = 0; i < 2; ++i) if (held[i] && (a[i] < 0 || e[i] < 0 || a[i] > e[i] || c[i].lost)) broken = true;
+    const int sessions = held[0] + held[1];
+    if (broken) r.lock = "both";
+    else if (sessions == 2) r.lock = ((a[1] > a[0] && a[1] < e[0]) || (a[0] > a[1] && a[0] < e[1])) ? "both" : "sequential";
+    else r.lock = sessions == 1 ? "one" : "none";
+    if (r.opened == 1)
+    {
+        const int w = c[0].code == 0 ? 0 : 1, l = 1 - w;
+        const long ref = at ("REF", c[l].pid);
+        if (c[l].code == 10 && ref >= 0 && a[w] >= 0 && e[w] >= 0)
+        {
+            r.refAt = ref < a[w] ? "before" : ref < e[w] ? "inside" : "after";
+            r.reasonClass = reasonClassOf (c[l].reason);
+        }
+    }
+    return r;
 }
-void killPid (long long pid)
+#ifndef _WIN32
+extern "C" char** environ;
+#endif
+// runs one child with a deadline and its own process handle: on timeout it is killed and reaped (so it has certainly
+// exited when this returns) and -2 is returned; a launch failure returns -3. Arguments are passed directly (no shell).
+int runChild (const std::vector<std::string>& args, int seconds)
 {
-    if (pid <= 0) return;
 #ifdef _WIN32
-    if (HANDLE h = OpenProcess (PROCESS_TERMINATE, FALSE, (DWORD) pid)) { TerminateProcess (h, 99); CloseHandle (h); }
+    std::wstring cl;
+    for (auto& s : args)
+    {
+        const int n = MultiByteToWideChar (CP_UTF8, 0, s.c_str(), (int) s.size(), nullptr, 0);
+        std::wstring w ((size_t) n, L'\0'); MultiByteToWideChar (CP_UTF8, 0, s.c_str(), (int) s.size(), w.data(), n);
+        cl += L"\"" + w + L"\" ";
+    }
+    STARTUPINFOW si {}; si.cb = sizeof si; PROCESS_INFORMATION pi {};
+    if (! CreateProcessW (nullptr, cl.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) return -3;
+    CloseHandle (pi.hThread);
+    int rc = -2;
+    if (WaitForSingleObject (pi.hProcess, (DWORD) seconds * 1000) == WAIT_OBJECT_0) { DWORD code = 0; GetExitCodeProcess (pi.hProcess, &code); rc = (int) code; }
+    else { TerminateProcess (pi.hProcess, 99); WaitForSingleObject (pi.hProcess, INFINITE); }
+    CloseHandle (pi.hProcess);
+    return rc;
 #else
-    ::kill ((pid_t) pid, SIGKILL);
+    std::vector<char*> argv; for (auto& s : args) argv.push_back (const_cast<char*> (s.c_str())); argv.push_back (nullptr);
+    posix_spawn_file_actions_t fa; posix_spawn_file_actions_init (&fa);
+    posix_spawn_file_actions_addopen (&fa, 2, "/dev/null", O_WRONLY, 0);
+    pid_t pid = 0;
+    const int err = posix_spawn (&pid, argv[0], &fa, nullptr, argv.data(), environ);
+    posix_spawn_file_actions_destroy (&fa);
+    if (err != 0) return -3;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds (seconds);
+    int status = 0;
+    while (true)
+    {
+        const pid_t r = ::waitpid (pid, &status, WNOHANG);
+        if (r == pid) return exitCode (status);
+        if (r < 0 && errno != EINTR) return -3;
+        if (std::chrono::steady_clock::now() >= until)
+        {
+            ::kill (pid, SIGKILL);
+            while (::waitpid (pid, &status, 0) < 0 && errno == EINTR) {}
+            return -2;
+        }
+        std::this_thread::sleep_for (std::chrono::milliseconds (2));
+    }
 #endif
 }
-// runs one child command with a deadline: on timeout the child (pid from its own file) is killed and -2 is returned,
-// so a child stuck in open() or teardown fails the round instead of hanging the suite
-int runBounded (const std::string& cmd, const fsys::path& childFile, int seconds)
+std::vector<std::string> firstOpenArgs (const fsys::path& data, const fsys::path& go, int i, const char* mode)
 {
-    struct State { std::atomic<bool> done { false }; int rc = -1; };
-    auto st = std::make_shared<State>();
-    std::thread t ([st, cmd] { st->rc = exitCode (std::system (cmd.c_str())); st->done.store (true); });
-    if (waitFor ([&] { return st->done.load(); }, seconds * 1000)) { t.join(); return st->rc; }
-    long long pid = 0;
-    { std::istringstream in (readAll (childFile)); std::string l; while (std::getline (in, l)) if (l.rfind ("pid ", 0) == 0) pid = std::atoll (l.c_str() + 4); }
-    killPid (pid);
-    if (waitFor ([&] { return st->done.load(); }, 10000)) t.join(); else t.detach();   // the state outlives a detached thread
-    return -2;
-}
-std::string firstOpenCmd (const fsys::path& data, const fsys::path& go, int i, const char* mode)
-{
-    std::string cmd = "\"" + sldt::selfExe + "\" --child n19-first-open \"" + s8 (data) + "\" \"" + s8 (go) + "\" " + std::to_string (i) + " " + mode;
-#ifdef _WIN32
-    cmd = "\"" + cmd + "\"";
-#else
-    cmd += " 2>/dev/null";
-#endif
-    return cmd;
+    return { sldt::selfExe, "--child", "n19-first-open", s8 (data), s8 (go), std::to_string (i), mode };
 }
 } // namespace
 
@@ -571,14 +610,15 @@ TEST (N19, E_RecoverIntoANewFolderFromAVerifiedBackup)
 
 TEST (N19, E_CompetingFirstTimeOpensFromTwoProcesses)
 {
-    int bothOk = 0, oneOk = 0, noneOk = 0, sequential = 0, competed = 0, unhealthy = 0, invalid = 0;
+    int bothOk = 0, oneOk = 0, noneOk = 0, sequential = 0, oneRefused = 0, competed = 0, unhealthy = 0, invalid = 0;
     for (int round = 0; round < 8; ++round)
     {
         const auto base = fsys::path (sldt::tempDir ("n19-e-race"));
         const auto data = base / "Data", go = base / "go";
         int rc[2] = { -1, -1 };
         // each child's process exit is signalled to the other child (exited-<i>), written after the parent has waited on it
-        auto run = [&] (int i) { rc[i] = runBounded (firstOpenCmd (data, go, i, "compete"), base / ("child-" + std::to_string (i) + ".txt"), 60);
+        // runChild returns only after the child has certainly exited (a timed-out child is killed and reaped first)
+        auto run = [&] (int i) { rc[i] = runChild (firstOpenArgs (data, go, i, "compete"), 60);
                                  writeFile (base / ("exited-" + std::to_string (i)), "exited"); };
         std::thread a ([&] { run (0); });
         std::thread b ([&] { run (1); });
@@ -587,14 +627,20 @@ TEST (N19, E_CompetingFirstTimeOpensFromTwoProcesses)
         a.join(); b.join();
         const Child c[2] = { readChild (base, 0, rc[0]), readChild (base, 1, rc[1]) };
         std::string log;
-        std::string refAt;
-        const auto cls = classifyRound (base, c, log, &refAt);
-        const int opened = (c[0].code == 0) + (c[1].code == 0);
-        // counters as before WO-L2: "sequential" = both opened, one after the other; a round where one first start
-        // opened and the other was refused (a designed refusal, its REF logged) really competed - a lone first start
-        // is never refused. Crashes, timeouts and lost evidence are "invalid" and fail the test.
-        if (cls == "both") ++bothOk; else if (cls == "invalid") ++invalid; else if (cls == "none") ++noneOk;
-        else { ++oneOk; if (opened == 2) ++sequential; else ++competed; }
+        const Round r = judgeRound (base, c, log);
+        // the lock verdict (event log) and the open outcomes (exit codes) are counted separately. "competed" (observer
+        // ruling 15:13:56Z): one opened, the loser's refusal is on record (exit 10, refusal line, REF), its REF lies before
+        // the winner's REL ("before" or "inside"), and its reason is contention or the known D15 bootstrap race - an
+        // "other" reason never counts. Crashes, timeouts and lost evidence are "invalid" and fail the test.
+        if (r.lock == "both") ++bothOk;
+        if (! r.valid) ++invalid;
+        else if (r.opened == 0) ++noneOk;
+        else if (r.opened == 2) { ++oneOk; ++sequential; }
+        else
+        {
+            ++oneOk; ++oneRefused;
+            if ((r.refAt == "before" || r.refAt == "inside") && (r.reasonClass == "contention" || r.reasonClass == "d15-bootstrap")) ++competed;
+        }
         // whatever happened, the folder is a valid library afterwards (recorded in the round line: D15 vs health)
         const auto d = app::diagnose (s8 (data));
         if (! d.healthy) { ++unhealthy; sldt::note ("unhealthy_after_race", d.json.substr (0, 200)); }
@@ -603,13 +649,14 @@ TEST (N19, E_CompetingFirstTimeOpensFromTwoProcesses)
                            + "|pid=" + std::to_string (c[0].pid) + "," + std::to_string (c[1].pid);
         for (int i = 0; i < 2; ++i) line += "|child" + std::to_string (i) + "=" + clean (c[i].opened ? "opened" + (c[i].seen.empty() ? "" : " " + c[i].seen)
                                                                                                      + (c[i].hold.empty() ? "" : " " + c[i].hold) : "refused: " + c[i].reason);
-        line += "|class=" + cls + (refAt.empty() ? "" : "|ref=" + refAt) + "|healthy=" + (d.healthy ? "yes" : "no") + "|log=" + clean (log);
+        line += "|class=" + r.lock + "|valid=" + (r.valid ? "yes" : "no") + "|ref=" + (r.refAt.empty() ? "none" : r.refAt)
+                + "|reason=" + (r.reasonClass.empty() ? "none" : r.reasonClass) + "|healthy=" + (d.healthy ? "yes" : "no") + "|log=" + clean (log);
         sldt::note ("round " + std::to_string (round), line);
         sldt::vp1 ("n19e|" + line);
         CHECK (d.healthy);
     }
     sldt::note ("rounds", "one_session=" + std::to_string (oneOk) + " (of which two sessions one after the other=" + std::to_string (sequential)
-                          + ", one opened and one refused=" + std::to_string (competed) + ") both_at_once="
+                          + ", one opened and one refused=" + std::to_string (oneRefused) + ", of those competed=" + std::to_string (competed) + ") both_at_once="
                           + std::to_string (bothOk) + " none=" + std::to_string (noneOk) + " invalid=" + std::to_string (invalid) + " unhealthy=" + std::to_string (unhealthy));
     sldt::vp1 (std::string ("n19e-assert|bothOk=") + (bothOk == 0 ? "pass" : "fail") + "|noneOk=" + (noneOk == 0 ? "pass" : "fail")
                + "|competed=" + (competed >= 1 ? "pass" : "fail"));
@@ -629,16 +676,18 @@ TEST (N19, E_SequentialFirstOpensAreNotOverlapping)
         const auto data = base / "Data", go = base / "go";
         writeFile (go, "go");
         int rc[2] = { -1, -1 };
-        rc[0] = runBounded (firstOpenCmd (data, go, 0, "solo"), base / "child-0.txt", 60);   // A: started, and waited on to its exit
+        rc[0] = runChild (firstOpenArgs (data, go, 0, "solo"), 60);   // A: started, and waited on to its exit (reaped)
         writeFile (base / "exited-0", "exited");
-        rc[1] = runBounded (firstOpenCmd (data, go, 1, "solo"), base / "child-1.txt", 60);   // B: only now
+        rc[1] = runChild (firstOpenArgs (data, go, 1, "solo"), 60);   // B: only now
         const Child c[2] = { readChild (base, 0, rc[0]), readChild (base, 1, rc[1]) };
         std::string log;
-        const auto cls = classifyRound (base, c, log);
-        sldt::note ("round " + std::to_string (round), "rc=" + std::to_string (rc[0]) + "," + std::to_string (rc[1]) + " class=" + cls + " log=" + log
+        const Round r = judgeRound (base, c, log);
+        sldt::note ("round " + std::to_string (round), "rc=" + std::to_string (rc[0]) + "," + std::to_string (rc[1]) + " class=" + r.lock
+                    + " valid=" + (r.valid ? "yes" : "no") + " log=" + log
                     + (c[0].reason.empty() ? "" : " A refused: " + c[0].reason) + (c[1].reason.empty() ? "" : " B refused: " + c[1].reason));
         CHECK (c[0].opened && c[1].opened);
-        CHECK_EQ (cls, std::string ("sequential"));
+        CHECK (r.valid);
+        CHECK_EQ (r.lock, std::string ("sequential"));
         CHECK (app::diagnose (s8 (data)).healthy);
     }
 }

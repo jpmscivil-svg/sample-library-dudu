@@ -152,6 +152,28 @@ def fixtures():
         d = copy.deepcopy(base); _set(f, "@@TOKEN@@")(d)
         kind = "info" if "info" in fid else "hostile"
         yield fid, dump(d).replace('"@@TOKEN@@"', "9" * 5000), fails, {g: [f] for g in fails}, kind
+    d = copy.deepcopy(base); d["scale_note"] = "@@TOKEN@@"
+    yield "longint700-info-scale_note", dump(d).replace('"@@TOKEN@@"', "7" * 700), [], {}, "info"
+    # gates 9 and 10 decided exactly (hr13, b003 N1, 1ce3-1): no float product that overflows or becomes NaN
+    def wal(fid, per, files, wal_v, peak_v, fails):
+        d = copy.deepcopy(base)
+        for k, v in (("LP7_index_bytes_per_file", per), ("indexed_files", files), ("LP7_wal_shm_bytes", wal_v), ("LP7_wal_shm_peak_while_indexing_bytes", peak_v)):
+            d[k] = "@@" + k + "@@"
+        t = dump(d)
+        for k, v in (("LP7_index_bytes_per_file", per), ("indexed_files", files), ("LP7_wal_shm_bytes", wal_v), ("LP7_wal_shm_peak_while_indexing_bytes", peak_v)):
+            t = t.replace('"@@' + k + '@@"', v)
+        return fid, t, fails, {g: ["LP7_wal_shm_bytes" if g == 9 else "LP7_wal_shm_peak_while_indexing_bytes"] for g in fails}, "hostile"
+    yield wal("wal-intermediate-overflow", "1024", "2e305", "1e308", "1e308", [9, 10])          # limit 5.12e307 < 1e308
+    yield wal("wal-tiny-times-huge", "1e-300", "1" + "0" * 400, "1e110", "1e110", [9, 10])        # limit 2.5e99
+    yield wal("wal-zero-times-huge", "0", "9" * 5000, "0", "0", [])                              # 0 <= 0
+    yield wal("wal-one-above-2^53", "1", "36028797018963968", "9007199254740993", "0", [9])       # limit 2^53 exactly
+    yield wal("wal-at-2^53", "1", "36028797018963968", "9007199254740992", "9007199254740992", [])
+    # nesting depth never rejects the file (b003 N2, 1ce3-2): a deep INFO-only value passes; a deep gate field fails its gate
+    for depth in (201, 10000):
+        d = copy.deepcopy(base); d["scale_note"] = "@@DEEP@@"
+        yield f"deep{depth}-info-scale_note", dump(d).replace('"@@DEEP@@"', "[" * depth + "0" + "]" * depth), [], {}, "info"
+    d = copy.deepcopy(base); d["worker_cap"] = "@@DEEP@@"
+    yield "deep10000-worker_cap", dump(d).replace('"@@DEEP@@"', "[" * 10000 + "2" + "]" * 10000), [14], {14: ["worker_cap"]}, "hostile"
     # bytes that are not UTF-8 inside an otherwise valid, passing object: the whole file is rejected (never replaced)
     d = copy.deepcopy(base); d["scale_note"] = "@@BAD@@"
     yield "file--bad-utf8", dump(d).encode("utf-8").replace(b"@@BAD@@", b"\xff\xfe\xc3"), list(range(1, 32)), {}, "rejected"
