@@ -519,7 +519,7 @@ jobs:
           $cp = Join-Path $env:RUNNER_TEMP "p1a-smoke\copy"
           powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $x 'P1a-Check.ps1') -CopyFrom (Join-Path $sm 'Keys') -Samples $cp -SkipBench -CiAutoCloseSeconds 10 -CiReopenAnswer y | Tee-Object out\p1a-smoke.txt
           $rcS = $LASTEXITCODE
-          if ($rcS -ne 0 -or -not (Select-String -Path out\p1a-smoke.txt -Pattern '^\s*RESULT: CLEAN(;|\s*$)' -Quiet)) {
+          if ($rcS -ne 0 -or -not (Select-String -Path out\p1a-smoke.txt -Pattern '^\s*RESULT: CLEAN( - |;|\s*$)' -Quiet)) {
             "P-1a smoke: script exit code $rcS (CLEAN must exit 0)" | Tee-Object -Append out\p1a-smoke.txt
             # CI data is synthetic, so the private (unredacted) evidence may be shown to diagnose the STOP
             Get-ChildItem (Join-Path $x 'Trial\Evidence') -Directory -Filter '*-private-not-for-sharing' | ForEach-Object {
