@@ -397,9 +397,10 @@ jobs:
           # its sources explicitly) is not a product source either, so it is excluded like library/p1a.
           $base = Get-Content library\p1a\BASE-TREE-10fea90.txt | Where-Object { $_ -notmatch "`tlibrary/(p1a|eval)$" }
           $now = git ls-tree HEAD library/ | Where-Object { $_ -notmatch "`tlibrary/(p1a|eval)$" }
-          # S0 (WO-L2 author ruling, 7 Dec): a product order (WO-L2, WO-L-D15, ...) changes product sources by design. Then the
-          # package is still built and smoke-tested, but labelled a CI TEST BUILD, never an owner package. Owner packages come
-          # only from library-p1a.yml. Equal sources keep the original labels unchanged.
+          # S0 (7 Dec, WO-L2 author ruling and engine Codex gate hr03): a package built here is ALWAYS a CI test build, never an
+          # owner package, whether or not the product sources equal 10fea90. No owner package is built in this repository: the
+          # accepted owner package (P-1a wrapper revision 2) was assembled in SamplerDudu and is frozen. Product orders (WO-L2,
+          # WO-L-D15, ...) change product sources by design; that is reported here, not treated as an error.
           $diff = @(Compare-Object $base $now)
           $same = $diff.Count -eq 0
           if (-not $same) { $diff | Out-Host; Write-Host "::warning::product sources DIFFER from 10fea90: CI test build, NOT an owner package" }
@@ -409,7 +410,7 @@ jobs:
           $hb = (Get-Content out\exe-sha256-at-build.txt).Trim()
           if ($h -ne $hb) { throw "the exe changed after it was built ($hb -> $h)" }
           $short = $env:GITHUB_SHA.Substring(0, 7)
-          $name = if ($same) { "SampleLibraryDudu-P1a-$short" } else { "SampleLibraryDudu-P1a-$short-ci-test-build" }
+          $name = "SampleLibraryDudu-P1a-$short-ci-test-build"
           $d = Join-Path $env:RUNNER_TEMP "p1a\$name"; New-Item -ItemType Directory -Force $d | Out-Null
           Copy-Item $P, $B $d
           Copy-Item "library\p1a\P1a-Check.ps1", "library\p1a\P1a-INSTRUCTIONS.txt", "library\p1a\Start Sample Library Dudu.cmd", "library\p1a\Run P-1a check.cmd" $d
@@ -417,11 +418,11 @@ jobs:
             $t = [IO.File]::ReadAllText($f.FullName) -replace "`r?`n", "`r`n"; [IO.File]::WriteAllText($f.FullName, $t, (New-Object Text.ASCIIEncoding)) }
           $cxx = (Get-ChildItem build\CMakeFiles -Recurse -Filter CMakeCXXCompiler.cmake | Select-Object -First 1 | Select-String 'set\(CMAKE_CXX_COMPILER_VERSION "' | Select-Object -First 1).Line
           $prov = @(
-            $(if ($same) { "product: Sample Library Dudu - portable Windows x64 build for the P-1a owner-PC trial (not an installer; not code-signed)" } else { "product: CI TEST BUILD of Sample Library Dudu - NOT an owner package, never for the owner PC (portable Windows x64; not an installer; not code-signed)" }),
+            "product: CI TEST BUILD of Sample Library Dudu - NOT an owner package, never for the owner PC (portable Windows x64; not an installer; not code-signed)",
             "exe_sha256: $h",
             "sld_bench_sha256: $((Get-FileHash $B -Algorithm SHA256).Hash)",
             "source_commit: $env:GITHUB_SHA",
-            $(if ($same) { "product_sources: identical to the approved candidate 10fea90e4410d4e2e434744db9d3c317c62260b3 (git ls-tree of library/ equal except library/p1a and library/eval; checked in this step)" } else { "product_sources: DIFFER from the approved candidate 10fea90e4410d4e2e434744db9d3c317c62260b3 (git ls-tree of library/ compared except library/p1a and library/eval; differences printed in the CI log of this step); CI test build, NOT an owner package" }),
+            $(if ($same) { "product_sources: identical to the approved candidate 10fea90e4410d4e2e434744db9d3c317c62260b3 (git ls-tree of library/ equal except library/p1a and library/eval; checked in this step); still a CI test build, NOT an owner package" } else { "product_sources: DIFFER from the approved candidate 10fea90e4410d4e2e434744db9d3c317c62260b3 (git ls-tree of library/ compared except library/p1a and library/eval; differences printed in the CI log of this step); CI test build, NOT an owner package" }),
             "ci_run: https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID (attempt $env:GITHUB_RUN_ATTEMPT), job windows",
             "built_with: runner $env:ImageOS $env:ImageVersion; $cxx; JUCE $env:JUCE_COMMIT; static MSVC runtime (no VC++ redistributable needed)",
             "tested: this exact file ran every Windows test of the run above (sld_tests, sld_juce_tests, selftest, selftest-quit, write monitors, N19 B session, 100k bench); SHA-256 at build = at packaging",
@@ -440,6 +441,8 @@ jobs:
           Copy-Item (Join-Path $d '*') $dA
           $cpA = Join-Path $env:RUNNER_TEMP "p1a-d4\copy"
           powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $dA 'P1a-Check.ps1') -CopyFrom $sm -Samples $cpA -SkipBench -CiAutoCloseSeconds 10 -CiReopenAnswer y | Tee-Object out\p1a-d4-control.txt
+          $rcA = $LASTEXITCODE
+          if ($rcA -ne 1) { throw "D4 control: expected exit 1 (STOP) from the script, got $rcA" }
           $privA = @(Get-ChildItem (Join-Path $dA 'Trial\Evidence') -Directory -Filter '*-private-not-for-sharing' | ForEach-Object { Get-Content (Join-Path $_.FullName 'copy-changes-with-names.txt') })
           $privA | Tee-Object -Append out\p1a-d4-control.txt
           $fA = @(Get-ChildItem $cpA -Recurse -Force | ForEach-Object { "$($_.Attributes)|$($_.CreationTimeUtc.Ticks)|$($_.LastWriteTimeUtc.Ticks)|$($_.FullName.Substring($cpA.Length))" })
@@ -453,7 +456,9 @@ jobs:
           # main smoke: the same tone, copied from its own folder, so the copy has no top-level "Keys" entry
           $cp = Join-Path $env:RUNNER_TEMP "p1a-smoke\copy"
           powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $d 'P1a-Check.ps1') -CopyFrom (Join-Path $sm 'Keys') -Samples $cp -SkipBench -CiAutoCloseSeconds 10 -CiReopenAnswer y | Tee-Object out\p1a-smoke.txt
-          if (-not (Select-String -Path out\p1a-smoke.txt -Pattern 'RESULT: CLEAN' -Quiet)) {
+          $rcS = $LASTEXITCODE
+          if ($rcS -ne 0 -or -not (Select-String -Path out\p1a-smoke.txt -Pattern 'RESULT: CLEAN' -Quiet)) {
+            "P-1a smoke: script exit code $rcS (CLEAN must exit 0)" | Tee-Object -Append out\p1a-smoke.txt
             # CI data is synthetic, so the private (unredacted) evidence may be shown to diagnose the STOP
             Get-ChildItem (Join-Path $d 'Trial\Evidence') -Directory -Filter '*-private-not-for-sharing' | ForEach-Object {
               Get-ChildItem $_.FullName -Recurse -File | ForEach-Object { "----- $($_.Name)"; Get-Content $_.FullName } } | Tee-Object out\p1a-smoke-private.txt
