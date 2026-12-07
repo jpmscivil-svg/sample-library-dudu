@@ -485,7 +485,7 @@ jobs:
           foreach ($l in Get-Content (Join-Path $x 'SHA256SUMS.txt')) { $hh, $fn = $l -split '  ', 2; if ((Get-FileHash (Join-Path $x $fn) -Algorithm SHA256).Hash -ne $hh) { throw "SHA256SUMS mismatch after extraction: $fn" } }
           # hr19: not only self-consistent: the extracted binaries must be the ones hashed at build time, and the folder must hold
           # exactly the listed files plus SHA256SUMS.txt (nothing extra, nothing missing)
-          if ((Get-FileHash (Join-Path $x 'SampleLibraryDudu.exe') -Algorithm SHA256).Hash -ne $hb) { throw "extracted exe is not the exe hashed at build ($hb)" }
+          if ((Get-FileHash (Join-Path $x 'SampleLibraryDudu.exe') -Algorithm SHA256).Hash -ne $h) { throw "extracted exe is not the exe hashed at build ($h)" }   # $h was checked = build hash above; PowerShell names are case-insensitive, so $hB overwrote $hb
           if ((Get-FileHash (Join-Path $x 'sld_bench.exe') -Algorithm SHA256).Hash -ne $hBb) { throw "extracted sld_bench.exe is not the one hashed at build ($hBb)" }
           $want = @('PROVENANCE.txt', 'P1a-Check.ps1', 'P1a-INSTRUCTIONS.txt', 'Run P-1a check.cmd', 'SHA256SUMS.txt', 'SampleLibraryDudu.exe', 'Start Sample Library Dudu.cmd', 'sld_bench.exe') | Sort-Object
           $have = @(Get-ChildItem $x -Recurse -Force | ForEach-Object { $_.FullName.Substring($x.Length + 1) }) | Sort-Object
