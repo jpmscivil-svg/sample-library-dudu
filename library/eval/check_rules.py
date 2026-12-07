@@ -22,6 +22,8 @@ REPRO_INVARIANCE = {
 REPRO_SIBLINGS = {"p_at_1": 0.585, "p_at_1_same_folder": 0.613}
 TOL = 0.01
 ISOLATION_ALLOWED = ("library/eval/", ".github/workflows/eval.yml")
+VARIANTS = ("D1", "D2", "D3")                      # WO-L1 rule 2: each of D1, D2, D3, evaluated once
+SAME_RUN_PROVENANCE = ("corpus_commit", "filelist_sha256", "library_commit", "compiler")
 
 
 def load(p):
@@ -45,6 +47,17 @@ def rule_reproduction(v1):
 def rule_discrimination(v1, variants):
     base = v1["siblings"]["p_at_1"]
     bad = []
+    methods = [v.get("method") for v in variants]
+    if sorted(methods) != sorted(VARIANTS):
+        bad.append(f"variants must be exactly {', '.join(VARIANTS)} once each, got {methods}")
+    p1 = v1.get("provenance") or {}
+    for v in variants:
+        pv = v.get("provenance") or {}
+        for k in SAME_RUN_PROVENANCE:
+            if pv.get(k) is None or pv.get(k) != p1.get(k):
+                bad.append(f"{v.get('method')}: provenance {k} {pv.get(k)!r} differs from v1 {p1.get(k)!r}")
+    if bad:
+        return False, bad
     for v in variants:
         s = v["siblings"]
         lo, hi = s["ci95"]
@@ -68,11 +81,14 @@ def rule_determinism(p1, p2):
     return la == lb and strip_wall(load(p1)) == strip_wall(load(p2)), []
 
 
-def rule_isolation(base):
-    r = subprocess.run(["git", "diff", "--name-only", base, "HEAD"], capture_output=True, text=True)
+def rule_isolation(base, cwd=None):
+    # --no-renames: a file moved into an allowed path is listed as a deletion (old path) plus an addition (new path),
+    # so the old path outside the allowed set is caught. -z: paths with spaces or unusual characters stay whole.
+    r = subprocess.run(["git", "diff", "--no-renames", "--no-ext-diff", "--name-only", "-z", base, "HEAD"],
+                       capture_output=True, text=True, cwd=cwd)
     if r.returncode != 0:
         return False, [r.stderr.strip()]
-    bad = [p for p in r.stdout.split() if not (p.startswith(ISOLATION_ALLOWED[0]) or p == ISOLATION_ALLOWED[1])]
+    bad = [p for p in r.stdout.split("\0") if p and not (p.startswith(ISOLATION_ALLOWED[0]) or p == ISOLATION_ALLOWED[1])]
     return not bad, bad
 
 

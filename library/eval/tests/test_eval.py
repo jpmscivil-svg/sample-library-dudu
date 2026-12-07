@@ -157,16 +157,47 @@ class Harness(unittest.TestCase):
             self.assertEqual(d["method"], m)
             self.assertNotEqual(d["siblings"], v1["siblings"], m)
 
-    def test_plugin(self):
-        p = os.path.join(self.dir, "plug_gain.py")
+    def write_plugin(self, name, body):
+        p = os.path.join(self.dir, name + ".py")
         with open(p, "w") as f:
-            f.write("import numpy as np\n"
-                    "def prepare(x, rate):\n    return x / max(1e-9, float(np.max(np.abs(x)))), rate\n"
-                    "def post(v):\n    v = v.copy(); v[16:24] = 0; return v\n"
-                    "weights = (1, 0.5, 1)\n")
-        d = jload(self.result(p))
-        self.assertEqual(d["method"], "plugin:plug_gain")
-        self.assertNotEqual(d["siblings"], jload(self.result("v1"))["siblings"])
+            f.write("import numpy as np\n" + body)
+        return p
+
+    def test_plugin_each_part_is_used(self):
+        # one plugin per part, each changing only that part: every one must change the result on its own
+        v1 = jload(self.result("v1"))
+        plugins = {
+            "plug_prepare": "def prepare(x, rate):\n    return np.ascontiguousarray(x[::-1]), rate\n",
+            "plug_post": "def post(v):\n    v = v.copy(); v[16:24] = 0; return v\n",
+            "plug_weights": "weights = (1, 0.25, 4)\n",
+        }
+        for name, body in plugins.items():
+            d = jload(self.result(self.write_plugin(name, body)))
+            self.assertEqual(d["method"], "plugin:" + name)
+            self.assertNotEqual(d["siblings"], v1["siblings"], name)
+
+    def test_method_vector_applies_prepare_and_post(self):
+        # direct check of Method.vector: prepare's output is what is described, then post is applied to that vector
+        so, _ = E.build_library(self.build)
+        shipped = E.Shipped(so)
+        x, rate = E.load_verified(self.corpus, jload(self.filelist)["files"][0])
+        calls = []
+
+        def prepare(y, r):
+            calls.append(("prepare", len(y), r))
+            return y[::-1], r
+
+        def post(v):
+            calls.append(("post",))
+            return v * 2
+
+        want = shipped.desc(np.ascontiguousarray(x[::-1]), rate)
+        got = E.Method("t", prepare=prepare).vector(shipped, x, rate, 0)
+        np.testing.assert_array_equal(got, want)
+        self.assertFalse(np.array_equal(want, shipped.desc(x, rate)))      # the test input is sensitive to prepare
+        got = E.Method("t", prepare=prepare, post=post).vector(shipped, x, rate, 0)
+        np.testing.assert_array_equal(got, (want * 2).astype(np.float32))
+        self.assertEqual(calls, [("prepare", len(x), rate), ("prepare", len(x), rate), ("post",)])
 
     def test_identity_plugin_equals_v1(self):
         p = os.path.join(self.dir, "plug_identity.py")
@@ -215,6 +246,46 @@ class Harness(unittest.TestCase):
         jdump(d, tr)
         self.assertFails(self.run_eval("v1", out, triplets=tr), out, "another file list")
 
+    def test_triplet_list_rejects_empty_and_repeats(self):
+        out = os.path.join(self.dir, "tri-bad.json")
+        base = jload(self.triplets)
+        t0 = base["triplets"][0]
+        cases = {
+            "no triplets": [],
+            "repeats a member": [dict(t0, odd=t0["sibling_a"], odd_rel=t0["sibling_a_rel"])] + base["triplets"][1:],
+            "repeated triplet": base["triplets"] + [dict(t0)],
+        }
+        swapped = dict(t0, sibling_a=t0["sibling_b"], sibling_b=t0["sibling_a"], sibling_a_rel=t0["sibling_b_rel"],
+                       sibling_b_rel=t0["sibling_a_rel"])
+        cases["repeated triplet "] = base["triplets"] + [swapped]           # same triplet, siblings swapped
+        for text, tri in cases.items():
+            tr = os.path.join(self.dir, "tri-case.json")
+            jdump(dict(base, triplets=tri), tr)
+            self.assertFails(self.run_eval("v1", out, triplets=tr), out, text.strip())
+
+    def test_file_replaced_during_run_is_caught(self):
+        # the invariance pass decodes re-verified bytes: replacing a WAV after indexing stops the run
+        import shutil
+        import run_eval
+        corpus = os.path.join(self.dir, "corpus-race")
+        shutil.copytree(self.corpus, corpus)
+        files = jload(self.filelist)["files"]
+        victim = os.path.join(corpus, *files[0]["rel"].split("/"))
+
+        def log(msg):
+            if "triplets accuracy" in msg:          # after indexing and before the invariance pass
+                import soundfile as sf
+                x, r = sf.read(victim)
+                sf.write(victim, x * 0.5, r, subtype="PCM_16")
+
+        orig = E.INVARIANCE_N
+        try:
+            E.INVARIANCE_N = len(files)                    # every file is re-read
+            with self.assertRaisesRegex(E.EvalError, "hash mismatch"):
+                run_eval.evaluate(corpus, E.load_method("v1"), self.filelist, self.triplets, self.build, log=log)
+        finally:
+            E.INVARIANCE_N = orig
+
     def test_corpus_commit_checked_for_git_checkouts(self):
         g = os.path.join(self.dir, "gitcorpus")
         os.makedirs(g)
@@ -262,11 +333,49 @@ class Units(unittest.TestCase):
         self.assertTrue(check_rules.rule_reproduction(v1)[0])
         v1["siblings"]["p_at_1"] = 0.6
         self.assertFalse(check_rules.rule_reproduction(v1)[0])
-        worse = {"method": "D", "siblings": {"p_at_1": 0.4, "ci95": [0.3, 0.5]}}
-        overlap = {"method": "E", "siblings": {"p_at_1": 0.5, "ci95": [0.4, 0.61]}}
-        self.assertTrue(check_rules.rule_discrimination(v1, [worse])[0])
-        self.assertFalse(check_rules.rule_discrimination(v1, [worse, overlap])[0])
+        prov = {"corpus_commit": "c", "filelist_sha256": "f", "library_commit": "l", "compiler": "g"}
+        v1["provenance"] = prov
 
+        def var(m, p, ci, **pv):
+            return {"method": m, "provenance": dict(prov, **pv), "siblings": {"p_at_1": p, "ci95": ci}}
+        good = [var("D1", 0.4, [0.3, 0.5]), var("D2", 0.3, [0.2, 0.4]), var("D3", 0.01, [0.0, 0.02])]
+        self.assertTrue(check_rules.rule_discrimination(v1, good)[0])
+        self.assertFalse(check_rules.rule_discrimination(v1, good[:2] + [var("D3", 0.5, [0.4, 0.61])])[0])  # overlaps v1
+        self.assertFalse(check_rules.rule_discrimination(v1, [good[0], good[0], good[2]])[0])   # D1 twice, no D2
+        self.assertFalse(check_rules.rule_discrimination(v1, good[:2])[0])                      # D3 missing
+        self.assertFalse(check_rules.rule_discrimination(v1, [good[0], good[1], var("D1", 0.01, [0.0, 0.02])])[0])
+        for k in check_rules.SAME_RUN_PROVENANCE:                                               # another run's file
+            self.assertFalse(check_rules.rule_discrimination(v1, good[:2] + [var("D3", 0.01, [0.0, 0.02], **{k: "x"})])[0], k)
+
+    def test_isolation_sees_renames_out_of_scope(self):
+        with tempfile.TemporaryDirectory() as g:
+            def git(*a):
+                subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=g, check=True,
+                               capture_output=True)
+            git("init", "-q")
+            os.makedirs(os.path.join(g, "library", "src"))
+            os.makedirs(os.path.join(g, "library", "eval"))
+            with open(os.path.join(g, "library", "src", "keep.cpp"), "w") as f:
+                f.write("int x = 1;\n" * 50)
+            git("add", "-A")
+            git("commit", "-q", "-m", "base")
+            base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=g, capture_output=True, text=True).stdout.strip()
+            git("mv", "library/src/keep.cpp", "library/eval/keep.cpp")     # unchanged move into the allowed path
+            git("commit", "-q", "-m", "move")
+            ok, bad = check_rules.rule_isolation(base, cwd=g)
+            self.assertFalse(ok)
+            self.assertIn("library/src/keep.cpp", bad)
+
+    def test_filelist_hash_ignores_crlf(self):
+        with open(E.DEFAULT_FILELIST, "rb") as f:
+            raw = f.read()
+        self.assertNotIn(b"\r\n", raw)
+        self.assertEqual(E.filelist_digest(raw), hashlib.sha256(raw).hexdigest())    # unchanged for the LF file
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "crlf.json")
+            with open(p, "wb") as f:
+                f.write(raw.replace(b"\n", b"\r\n"))
+            self.assertEqual(E.load_filelist(p)[1], jload(E.DEFAULT_TRIPLETS)["filelist_sha256"])
 
 if __name__ == "__main__":
     unittest.main()

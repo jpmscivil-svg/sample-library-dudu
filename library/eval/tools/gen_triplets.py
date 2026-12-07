@@ -31,7 +31,7 @@ def generate(filelist):
         o = rng.choice(sorted(odd))
         out.append({"sibling_a": a, "sibling_b": b, "odd": o, "sibling_a_rel": files[a]["rel"],
                     "sibling_b_rel": files[b]["rel"], "odd_rel": files[o]["rel"]})
-    return {"seed": E.TRIPLET_SEED, "filelist_sha256": hashlib.sha256(raw).hexdigest(),
+    return {"seed": E.TRIPLET_SEED, "filelist_sha256": E.filelist_digest(raw),
             "rule": "two round-robin siblings + one same-folder file with a different rr-stripped name; the odd file is the answer",
             "triplets": out}
 

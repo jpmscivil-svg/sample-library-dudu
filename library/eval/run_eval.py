@@ -41,13 +41,11 @@ def evaluate(corpus, method, filelist=E.DEFAULT_FILELIST, triplets_path=E.DEFAUL
     lab = [E.labels(f["rel"]) for f in files]
 
     # ---- descriptors of every original (index), with the method's preparation / post / weights
-    paths, V = [], []
+    V = []
     for i, f in enumerate(files):
-        p = E.read_verified(corpus, f)
-        x, rate = E.load_mono(p)
+        x, rate = E.load_verified(corpus, f)
         if len(x) == 0 or not np.isfinite(x).all():
             raise E.EvalError(f"unreadable or non-finite audio: {f['rel']}")
-        paths.append(p)
         V.append(method.vector(shipped, x, rate, i))
         if (i + 1) % 250 == 0:
             log(f"  descriptors {i + 1}/{N}")
@@ -122,7 +120,7 @@ def evaluate(corpus, method, filelist=E.DEFAULT_FILELIST, triplets_path=E.DEFAUL
     sample = random.Random(E.INVARIANCE_SEED).sample(range(N), min(E.INVARIANCE_N, N))
     res = collections.defaultdict(lambda: {"top1": [], "rank": [], "ratio": [], "inst": []})
     for c, i in enumerate(sample):
-        x, rate = E.load_mono(paths[i])
+        x, rate = E.load_verified(corpus, files[i])     # re-verified: the bytes must still match the pinned hash
         _, d_nn = ix.query(V[i], 1, w, i)
         d_nn = d_nn[0] if d_nn else 0.0
         for name, tr in E.transforms(x, rate).items():
@@ -177,11 +175,23 @@ def load_triplets(path, files, filelist_sha):
         raise E.EvalError(f"malformed triplet list {path}: {e}")
     if doc.get("filelist_sha256") != filelist_sha:
         raise E.EvalError(f"triplet list {path} was generated for another file list")
+    if not isinstance(tri, list) or not tri:
+        raise E.EvalError(f"triplet list {path} has no triplets")
+    seen = set()
     for t in tri:
+        if not isinstance(t, dict):
+            raise E.EvalError(f"triplet list {path}: entry is not an object: {t!r}")
         for k in ("sibling_a", "sibling_b", "odd"):
             j = t.get(k)
-            if not isinstance(j, int) or not 0 <= j < len(files) or files[j]["rel"] != t.get(k + "_rel"):
+            if type(j) is not int or not 0 <= j < len(files) or files[j]["rel"] != t.get(k + "_rel"):
                 raise E.EvalError(f"triplet list {path} does not match the file list at {t!r}")
+        a, b, o = t["sibling_a"], t["sibling_b"], t["odd"]
+        if len({a, b, o}) != 3:
+            raise E.EvalError(f"triplet list {path}: a triplet repeats a member at {t!r}")
+        key = (min(a, b), max(a, b), o)
+        if key in seen:
+            raise E.EvalError(f"triplet list {path}: repeated triplet at {t!r}")
+        seen.add(key)
     return tri
 
 

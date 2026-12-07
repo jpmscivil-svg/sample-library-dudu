@@ -123,15 +123,17 @@ class Index:
 
 
 # ---------------------------------------------------------------- corpus
-def load_mono(path):
-    """Same preparation as the worker's opDescriptor (Fable common.py): first 30 s, first 8 channels averaged."""
+def load_mono(source):
+    """Same preparation as the worker's opDescriptor (Fable common.py): first 30 s, first 8 channels averaged.
+    source: a path or a file-like object (load_verified passes the verified bytes)."""
     import soundfile as sf
-    x, rate = sf.read(path, dtype="float32", always_2d=True)
+    x, rate = sf.read(source, dtype="float32", always_2d=True)
     x = x[: int(round(rate * 30.0)), :8]
     return np.ascontiguousarray(x.mean(axis=1), dtype=np.float32), float(rate)
 
 
 def read_verified(corpus, entry):
+    """Read one corpus file and check its SHA-256 against the file list. Returns the verified bytes."""
     path = os.path.join(corpus, *entry["rel"].split("/"))
     if not os.path.isfile(path):
         raise EvalError(f"missing corpus file: {entry['rel']}")
@@ -140,7 +142,20 @@ def read_verified(corpus, entry):
     got = hashlib.sha256(data).hexdigest()
     if got != entry["sha256"]:
         raise EvalError(f"hash mismatch for {entry['rel']}: expected {entry['sha256']}, got {got}")
-    return path
+    return data
+
+
+def load_verified(corpus, entry):
+    """Decode audio from exactly the bytes whose hash was checked, never from a second read of the path. Every pass
+    that needs audio calls this, so a file replaced during a run is caught as a hash mismatch."""
+    import io
+    return load_mono(io.BytesIO(read_verified(corpus, entry)))
+
+
+def filelist_digest(raw):
+    """SHA-256 of the file list with CRLF line ends normalised to LF, so a Windows checkout that converts line ends
+    gives the same binding as the committed (LF) file. For an LF file this is the plain SHA-256 of its bytes."""
+    return hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest()
 
 
 def load_filelist(path):
@@ -156,7 +171,7 @@ def load_filelist(path):
                 raise ValueError(f"bad entry {e!r}")
     except (ValueError, KeyError, TypeError) as e:
         raise EvalError(f"malformed file list {path}: {e}")
-    return doc, hashlib.sha256(raw).hexdigest()
+    return doc, filelist_digest(raw)
 
 
 def check_corpus_commit(corpus, expected):
