@@ -232,6 +232,7 @@ function BenchGates($b) {
     $bv = Get-Variable -Name Budget -ValueOnly -ErrorAction SilentlyContinue
     if ($bv -is [hashtable] -and $bv.ContainsKey('ui') -and $bv.ContainsKey('worker')) { $uiB = [int64]$bv.ui; $wkB = [int64]$bv.worker }
     $script:bgTxt = ''; $script:bgPos = 0
+    try { Add-Type -AssemblyName System.Numerics -ErrorAction Stop } catch {}   # BigInteger (Windows PowerShell 5.1); built in on PowerShell 7
     function BgFail([string]$m) { throw (New-Object System.FormatException $m) }
     function BgWs { while ($script:bgPos -lt $script:bgTxt.Length -and " `t`r`n".IndexOf($script:bgTxt[$script:bgPos]) -ge 0) { $script:bgPos++ } }
     function BgVal([int]$depth) {
@@ -282,10 +283,14 @@ function BenchGates($b) {
         if (-not $m.Groups[2].Success -and -not $m.Groups[3].Success) {       # an integer literal (Appendix G type I)
             $l = [long]0; if ([long]::TryParse($s, [Globalization.NumberStyles]::AllowLeadingSign, $inv, [ref]$l)) { return $l }
             $d = [decimal]0; if ([decimal]::TryParse($s, [Globalization.NumberStyles]::AllowLeadingSign, $inv, [ref]$d)) { return $d }
-            return [double]::Parse($s, [Globalization.NumberStyles]::Float, $inv)   # beyond decimal: read as a number
+            return [System.Numerics.BigInteger]::Parse($s, [Globalization.NumberStyles]::AllowLeadingSign, $inv)   # beyond decimal: still an exact integer
         }
-        try { return [double]::Parse($s, [Globalization.NumberStyles]::Float, $inv) }
-        catch { if ($s.StartsWith('-')) { return [Tuple]::Create('nonfinite', '-Infinity') } else { return [Tuple]::Create('nonfinite', 'Infinity') } }   # .NET Framework: overflow throws
+        $x = [double]0
+        $okParse = $true; try { $x = [double]::Parse($s, [Globalization.NumberStyles]::Float, $inv) } catch { $okParse = $false }   # .NET Framework: overflow throws
+        if (-not $okParse -or [double]::IsInfinity($x)) {                       # .NET Core: overflow gives +/-Infinity; never a finite number
+            if ($s.StartsWith('-')) { return [Tuple]::Create('nonfinite', '-Infinity') } else { return [Tuple]::Create('nonfinite', 'Infinity') }
+        }
+        return $x
     }
     function BgStr {
         $t = $script:bgTxt; $i = $script:bgPos + 1; $sb = New-Object System.Text.StringBuilder
@@ -337,14 +342,20 @@ function BenchGates($b) {
         if ($null -eq $v) { return 'null' }
         if ($v -is [Tuple[string, string]]) { return "non-finite $($v.Item2)" }
         if ($v -is [bool]) { return 'boolean' }
-        if ($v -is [long] -or $v -is [decimal]) { return 'integer' }
+        if (BgIsInt $v) { return 'integer' }
         if ($v -is [double]) { return 'number' }
         if ($v -is [string]) { return 'string' }
         if ($v -is [System.Collections.IDictionary]) { return 'object' }
         if ($v -is [array]) { return 'array' }
         return $v.GetType().Name
     }
-    function BgIsNum($v) { return ($v -is [double] -or $v -is [long] -or $v -is [decimal]) }
+    function BgIsInt($v) { return ($v -is [long] -or $v -is [decimal] -or $v -is [System.Numerics.BigInteger]) }
+    function BgIsNum($v) { return ($v -is [double] -or (BgIsInt $v)) }
+    function BgOne([string]$s) {                                                # one printed line: input text never ends or splits it
+        return [regex]::Replace($s, '[\x00-\x1f\x7f-\x9f\u2028\u2029]', { param($m) '\u{0:x4}' -f [int][char]$m.Value })
+    }
+    function IEq($a, $b) { return ([System.Numerics.BigInteger]$a).Equals([System.Numerics.BigInteger]$b) }   # two valid integers, exactly
+    function ILe($a, $b) { return ([System.Numerics.BigInteger]$a).CompareTo([System.Numerics.BigInteger]$b) -le 0 }
     # Appendix G v1.4 types: N number (finite, not a boolean), I integer literal, B boolean, S string; '' = valid
     function BgWhy([bool]$has, $v, [string]$ty) {
         if (-not $has) { return 'missing' }
@@ -352,7 +363,7 @@ function BenchGates($b) {
         if ($v -is [Tuple[string, string]]) { return "non-finite value $($v.Item2)" }
         switch ($ty) {
             'N' { if (BgIsNum $v) { return '' } else { return "wrong type: $(BgKind $v) (expected a number)" } }
-            'I' { if ($v -is [long] -or $v -is [decimal]) { return '' } else { return "wrong type: $(BgKind $v) (expected an integer)" } }
+            'I' { if (BgIsInt $v) { return '' } else { return "wrong type: $(BgKind $v) (expected an integer)" } }
             'B' { if ($v -is [bool]) { return '' } else { return "wrong type: $(BgKind $v) (expected true or false)" } }
             'S' { if ($v -is [string]) { return '' } else { return "wrong type: $(BgKind $v) (expected a string)" } }
         }
@@ -362,7 +373,7 @@ function BenchGates($b) {
         if ($null -eq $v) { return 'null' }
         if ($v -is [double]) { return $v.ToString('R', $inv) }
         if ($v -is [bool]) { if ($v) { return 'True' } else { return 'False' } }
-        if ($v -is [long] -or $v -is [decimal]) { return $v.ToString($inv) }
+        if (BgIsInt $v) { return $v.ToString($inv) }
         return [string]$v
     }
     $script:bgJ = $null; $script:bgP = $null
@@ -391,10 +402,10 @@ function BenchGates($b) {
     $gates = @(
         @('corpus indexed', { if ($null -ne $script:bgJ -and $script:bgJ.ContainsKey('corpus_files') -and -not (BgWhy $true $script:bgJ['corpus_files'] 'I')) { "== $(BgFmt $script:bgJ['corpus_files'])" } else { '== corpus_files' } },
           { $i = F 'scan_identified' 'I'; $f = F 'corpus_files' 'I'; $c = F 'scan_completed' 'B'
-            if (Ok) { L 'scan_completed' ($c -eq $true) 'not true'; L 'scan_identified' ((Dbl $i) -eq (Dbl $f)) "$(BgFmt $i) != corpus_files $(BgFmt $f)" }; BgFmt $i }),
+            if (Ok) { L 'scan_completed' ($c -eq $true) 'not true'; L 'scan_identified' (IEq $i $f) "$(BgFmt $i) != corpus_files $(BgFmt $f)" }; BgFmt $i }),
         @('sources registered', { 'all ok' },
           { $v = @(F 'add_Src' 'S'; F 'add_Src2' 'S'; F 'add_Src3' 'S')
-            if (Ok) { $n = 0; foreach ($k in 'add_Src', 'add_Src2', 'add_Src3') { L $k ($v[$n] -ceq 'ok') "'$($v[$n])' is not 'ok'"; $n++ } }; ($v | ForEach-Object { BgFmt $_ }) -join ',' }),
+            if (Ok) { $n = 0; foreach ($k in 'add_Src', 'add_Src2', 'add_Src3') { L $k ([string]::Equals([string]$v[$n], 'ok', [StringComparison]::Ordinal)) "'$($v[$n])' is not 'ok'"; $n++ } }; ($v | ForEach-Object { BgFmt $_ }) -join ',' }),
         @('L-P1 start, warm (ms)', { '<= 2000' }, { $v = F 'LP1_start_warm_ms' 'N'; if (Ok) { L 'LP1_start_warm_ms' ((Dbl $v) -le 2000) "$(BgFmt $v) breaks the limit" }; BgFmt $v }),
         @('L-P2 filter p95 idle (ms)', { '<= 100' }, { $d = D 'LP2_filter_idle_ms'; if (Ok) { L 'LP2_filter_idle_ms.p95' ((Dbl $d[0]) -le 100) "$(BgFmt $d[0]) > 100"; L 'LP2_filter_idle_ms.n' ((Dbl $d[1]) -ge 100) "$(BgFmt $d[1]) < 100" }; BgFmt $d[0] }),
         @('L-P2 filter p95 while indexing (ms)', { '<= 200' }, { $d = D 'LP2_filter_while_indexing_ms'; if (Ok) { L 'LP2_filter_while_indexing_ms.p95' ((Dbl $d[0]) -le 200) "$(BgFmt $d[0]) > 200"; L 'LP2_filter_while_indexing_ms.n' ((Dbl $d[1]) -ge 100) "$(BgFmt $d[1]) < 100" }; BgFmt $d[0] }),
@@ -407,7 +418,7 @@ function BenchGates($b) {
             if (Ok) { $q = (Dbl $p) * (Dbl $f) * 0.25; L 'LP7_wal_shm_peak_while_indexing_bytes' ((Dbl $v) -le $q) "$(BgFmt $v) > 25% of index ($([math]::Floor($q)))" }; BgFmt $v }),
         @('L-P8 UI process (MiB)', { "<= $([math]::Round($uiB / $mib, 1))" }, { $v = F 'LP8_ui_peak_rss_mb' 'N'; if (Ok) { L 'LP8_ui_peak_rss_mb' ((Dbl $v) * $mib -le $uiB) "$(BgFmt $v) breaks the limit" }; BgFmt $v }),
         @('audition cache budget (bytes)', { '== 256 MiB' }, { $u = F 'audition_cache_budget' 'I'; $x = F 'audition_cache_bytes' 'I'
-            if (Ok) { L 'audition_cache_budget' ((Dbl $u) -eq 268435456) "$(BgFmt $u) != 268435456"; L 'audition_cache_bytes' ((Dbl $x) -le (Dbl $u)) "$(BgFmt $x) > audition_cache_budget $(BgFmt $u)" }; BgFmt $u }),
+            if (Ok) { L 'audition_cache_budget' ((Dbl $u) -eq 268435456) "$(BgFmt $u) != 268435456"; L 'audition_cache_bytes' (ILe $x $u) "$(BgFmt $x) > audition_cache_budget $(BgFmt $u)" }; BgFmt $u }),
         @('worker peak (MiB)', { "<= $([math]::Round($wkB / $mib, 1))" }, { $v = F 'worker_peak_mb' 'N'; if (Ok) { L 'worker_peak_mb' ((Dbl $v) -gt 0 -and (Dbl $v) * $mib -le $wkB) "$(BgFmt $v) is not in (0, limit]" }; BgFmt $v }),
         @('worker cap', { '== 2' }, { $v = F 'worker_cap' 'I'; if (Ok) { L 'worker_cap' ((Dbl $v) -eq 2) "$(BgFmt $v) != 2" }; BgFmt $v }),
         @('L-P12 cancel takes effect', { 'true' }, { $v = F 'LP12_cancel_was_running' 'B'; if (Ok) { L 'LP12_cancel_was_running' ($v -eq $true) 'not true' }; BgFmt $v }),
@@ -417,8 +428,8 @@ function BenchGates($b) {
         @('L-P7 vector bytes per audio', { '<= 256' }, { $v = F 'LP7_vector_bytes_per_audio' 'N'; if (Ok) { L 'LP7_vector_bytes_per_audio' ((Dbl $v) -le 256) "$(BgFmt $v) breaks the limit" }; BgFmt $v }),
         @('similarity analysis complete', { 'analysed == stored > 0, 0 failed, 0 remaining, no error' },
           { $a = F 'describe_analysed' 'I'; $s = F 'descriptors_stored' 'I'; $f = F 'describe_failed' 'I'; $r = F 'describe_remaining' 'I'; $e = F 'describe_errors' 'S'
-            if (Ok) { L 'describe_analysed' ((Dbl $a) -gt 0) "$(BgFmt $a) is not > 0"; L 'descriptors_stored' ((Dbl $a) -eq (Dbl $s)) "$(BgFmt $s) != describe_analysed $(BgFmt $a)"
-                      L 'describe_failed' ((Dbl $f) -eq 0) "$(BgFmt $f) != 0"; L 'describe_remaining' ((Dbl $r) -eq 0) "$(BgFmt $r) != 0"; L 'describe_errors' ($e -ceq 'none') "'$e' is not 'none'" }
+            if (Ok) { L 'describe_analysed' ((Dbl $a) -gt 0) "$(BgFmt $a) is not > 0"; L 'descriptors_stored' (IEq $a $s) "$(BgFmt $s) != describe_analysed $(BgFmt $a)"
+                      L 'describe_failed' ((Dbl $f) -eq 0) "$(BgFmt $f) != 0"; L 'describe_remaining' ((Dbl $r) -eq 0) "$(BgFmt $r) != 0"; L 'describe_errors' ([string]::Equals([string]$e, 'none', [StringComparison]::Ordinal)) "'$e' is not 'none'" }
             "$(BgFmt $a)/$(BgFmt $s)/$(BgFmt $f)/$(BgFmt $r)/$(BgFmt $e)" }),
         @('similarity queries answered', { '0 errors, 0 short' }, { $e = F 'similar_errors' 'I'; $s = F 'similar_short_results' 'I'
             if (Ok) { L 'similar_errors' ((Dbl $e) -eq 0) "$(BgFmt $e) != 0"; L 'similar_short_results' ((Dbl $s) -eq 0) "$(BgFmt $s) != 0" }; "$(BgFmt $e)/$(BgFmt $s)" }),
@@ -439,8 +450,13 @@ function BenchGates($b) {
     $reject = ''
     try {
         if ($null -eq $b) { $reject = 'bench.json missing or unreadable' }
+        elseif ($b -is [byte[]]) {                                                # the file's bytes: strict UTF-8, never a replacement character
+            try { $b = (New-Object System.Text.UTF8Encoding($false, $true)).GetString($b) } catch { $reject = 'not UTF-8 text' }
+        }
+        if ($reject) { }
         elseif ($b -is [string]) {
-            $script:bgTxt = $b.TrimStart([char]0xFEFF); $script:bgPos = 0
+            $script:bgTxt = $b; if ($script:bgTxt.Length -gt 0 -and $script:bgTxt[0] -eq [char]0xFEFF) { $script:bgTxt = $script:bgTxt.Substring(1) }   # one optional BOM
+            $script:bgPos = 0
             if ($script:bgTxt.Trim().Length -eq 0) { $reject = 'empty file' }
             else {
                 $root = BgVal 0; BgWs
@@ -451,21 +467,21 @@ function BenchGates($b) {
         else { $root = BgFromObject $b; if ($root -is [System.Collections.IDictionary]) { $script:bgJ = $root } else { $reject = "the top level is $(BgKind $root), not an object" } }
     } catch { $reject = "invalid JSON ($($_.Exception.Message))" }
     $lines = New-Object System.Collections.Generic.List[string]; $bad = 0; $ev = 0; $failed = New-Object System.Collections.Generic.List[string]
-    if ($reject) { $lines.Add("INPUT REJECTED: $reject") }
+    if ($reject) { $lines.Add((BgOne "INPUT REJECTED: $reject")) }
     foreach ($g in $gates) {
         $lim = '?'; try { $lim = [string](& $g[1]) } catch {}
         if ($reject) { $lines.Add("FAIL  $($g[0]): input rejected (limit $lim)"); $bad++; $ev++; $failed.Add($g[0]); continue }
         $script:bgP = New-Object System.Collections.Generic.List[string]
         $val = ''
         try { $val = [string](& $g[2] | Select-Object -Last 1) } catch { $script:bgP.Add("field (gate): internal error $($_.Exception.GetType().Name)") }
-        if ($script:bgP.Count -gt 0) { $lines.Add("FAIL  $($g[0]): $($script:bgP -join '; ') (limit $lim)"); $bad++; $failed.Add("$($g[0]) ($($script:bgP[0]))") }
-        else { $lines.Add("PASS  $($g[0]): $val (limit $lim)") }
+        if ($script:bgP.Count -gt 0) { $lines.Add((BgOne "FAIL  $($g[0]): $($script:bgP -join '; ') (limit $lim)")); $bad++; $failed.Add((BgOne "$($g[0]) ($($script:bgP[0]))")) }
+        else { $lines.Add((BgOne "PASS  $($g[0]): $val (limit $lim)")) }
         $ev++
     }
     $summary = "$ev of 31 evaluated, $bad failed"
     $lines.Add($summary)
     $verdict = $summary
-    if ($reject) { $verdict = "INPUT REJECTED: $reject; $summary" }
+    if ($reject) { $verdict = BgOne "INPUT REJECTED: $reject; $summary" }
     elseif ($bad -gt 0) { $verdict = "${summary}: " + (@($failed | Select-Object -First 3) -join '; ') + $(if ($bad -gt 3) { '; ...' } else { '' }) }
     $exit = 1; if ($ev -eq 31 -and $bad -eq 0) { $exit = 0 }
     return @{ Lines = $lines; Bad = $bad; Evaluated = $ev; Summary = $summary; Verdict = $verdict; Exit = $exit }
@@ -719,7 +735,7 @@ try {
             try { SafeDelete $bd } catch { Say "benchmark scratch folder kept: $($_.Exception.Message)" 'Yellow' }
         }
         if ($ran) {
-            $bt = $null; try { $bt = [IO.File]::ReadAllText((Join-Path $Ev 'bench.json')) } catch { $bt = $null }
+            $bt = $null; try { $bt = [IO.File]::ReadAllBytes((Join-Path $Ev 'bench.json')) } catch { $bt = $null }
             if ("$bexit" -ne '0') { Check 'benchmark' 'FAIL' "sld_bench ended with exit $bexit (bench-log.txt)" $false }
             else {
                 # WO-L2: every input gives all 31 gate lines and "N of 31 evaluated, F failed"; PASS only at 31 of 31 passed

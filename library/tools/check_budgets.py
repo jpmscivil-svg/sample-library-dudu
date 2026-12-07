@@ -10,7 +10,9 @@
 # A file that cannot be used at all (unreadable, empty, invalid JSON, top level not an object) gives one line
 # "INPUT REJECTED: <reason>", 31 FAIL lines with reason "input rejected", "31 of 31 evaluated, 31 failed", exit 1.
 # INFO lines are reports, not gates: they never change a gate line, the summary or the exit code.
-import json, math, sys
+# Every printed line is one line: a line break or other control character taken from the input (a string value, a
+# reason) is printed escaped as \uXXXX, so input text can never add or forge a line.
+import decimal, json, math, re, sys
 
 GATES = 31
 
@@ -21,6 +23,17 @@ class Bad:
     def __repr__(self): return self.token
 
 
+class BigInt(decimal.Decimal):
+    """An integer literal too long for Python's int/str conversion limit: kept exact (a Decimal), still type I and N."""
+
+
+def parse_int(token):
+    return int(token) if len(token) <= 4000 else BigInt(token)   # 4300 digits is the interpreter's default limit
+
+
+def is_int(v): return (isinstance(v, int) and not isinstance(v, bool)) or isinstance(v, BigInt)
+
+
 MISSING = object()
 
 
@@ -29,7 +42,7 @@ def kind(v):
     if v is None: return "null"
     if isinstance(v, Bad): return "non-finite " + v.token
     if isinstance(v, bool): return "boolean"
-    if isinstance(v, int): return "integer"
+    if is_int(v): return "integer"
     if isinstance(v, float): return "number" if math.isfinite(v) else "non-finite " + repr(v)
     if isinstance(v, str): return "string"
     if isinstance(v, list): return "array"
@@ -43,17 +56,37 @@ def type_reason(v, t):
     if v is None: return "null"
     if isinstance(v, Bad): return "non-finite value " + v.token
     if t == "N":
-        if isinstance(v, bool) or not isinstance(v, (int, float)): return "wrong type: " + kind(v) + " (expected a number)"
-        if not math.isfinite(v): return "non-finite value " + repr(v)
+        if not (is_int(v) or isinstance(v, float)): return "wrong type: " + kind(v) + " (expected a number)"
+        if isinstance(v, float) and not math.isfinite(v): return "non-finite value " + repr(v)   # e.g. 1e999 (an int is always finite)
         return None
     if t == "I":
-        if isinstance(v, bool) or not isinstance(v, int): return "wrong type: " + kind(v) + " (expected an integer)"
+        if not is_int(v): return "wrong type: " + kind(v) + " (expected an integer)"
         return None
     if t == "B":
         return None if isinstance(v, bool) else "wrong type: " + kind(v) + " (expected true or false)"
     if t == "S":
         return None if isinstance(v, str) else "wrong type: " + kind(v) + " (expected a string)"
     raise ValueError(t)
+
+
+def quarter(per, files):
+    """25% of the index size as a float, as before WO-L2; a product beyond the float range is +/-infinity, never an error."""
+    try:
+        q = float(per) * float(files) * 0.25
+    except OverflowError:                                  # an integer too large for a float
+        q = 0.0 if per == 0 or files == 0 else math.inf if (per > 0) == (files > 0) else -math.inf
+    return q
+
+
+def shown(q): return str(int(q)) if math.isfinite(q) else repr(q)
+
+
+_CTRL = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+
+def one_line(s):
+    """Escapes every character that could end or split a printed line."""
+    return _CTRL.sub(lambda m: "\\u%04x" % ord(m.group()), s)
 
 
 class Ctx:
@@ -118,11 +151,13 @@ def gates_of(b):
     def idx_limit():
         per, files = b.get("LP7_index_bytes_per_file", MISSING), b.get("indexed_files", MISSING)
         if type_reason(per, "N") or type_reason(files, "N"): return "<= 25% of index"
-        return f"<= 25% of index ({int(per * files * 0.25)})"
+        return f"<= 25% of index ({shown(quarter(per, files))})"
     def wal(key):
         def f(c):
             v, per, files = c.get(key, "N"), c.get("LP7_index_bytes_per_file", "N"), c.get("indexed_files", "N")
-            if c.valid: c.limit(key, v <= per * files * 0.25, f"{v} > 25% of index ({int(per * files * 0.25)})")
+            if c.valid:
+                q = quarter(per, files)
+                c.limit(key, v <= q, f"{v} > 25% of index ({shown(q)})")
             return v
         return f
     def g12(c):
@@ -261,7 +296,7 @@ def load(argv):
     except UnicodeDecodeError:
         return None, "not UTF-8 text"
     try:
-        b = json.loads(text, parse_constant=Bad)
+        b = json.loads(text, parse_constant=Bad, parse_int=parse_int)
     except (ValueError, RecursionError) as e:
         return None, f"invalid JSON ({str(e)[:120]})"
     if not isinstance(b, dict): return None, f"the top level is {kind(b)}, not an object"
@@ -297,7 +332,7 @@ def main(argv):
             evaluated += 1
             rows.extend(info.get(i, []))
     rows.append(f"{evaluated} of {GATES} evaluated, {failed} failed")
-    print("\n".join(rows))
+    print("\n".join(one_line(r) for r in rows))
     sys.stdout.flush()
     return 0 if evaluated == GATES and failed == 0 else 1
 

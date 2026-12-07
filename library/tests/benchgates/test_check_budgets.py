@@ -48,6 +48,10 @@ def judge(fid, kind, out, err, code, fails, fields):
     if kind == "rejected":
         if not lines or not lines[0].startswith("INPUT REJECTED: "): problems.append("first line is not 'INPUT REJECTED: <reason>'")
     elif any(l.startswith("INPUT REJECTED") for l in lines): problems.append("unexpected INPUT REJECTED")
+    for l in lines[:-1]:                              # every line is one contract line; input text never adds one
+        if not (l.startswith(("PASS  ", "FAIL  ", "INFO  ")) or (l.startswith("INPUT REJECTED: ") and l is lines[0])):
+            problems.append(f"line outside the contract: {l[:80]!r}")
+    if any(ch in out for ch in "\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"): problems.append("a line-break character inside the output")
     want_code = 0 if not fails else 1
     if code != want_code: problems.append(f"exit {code}, expected {want_code}")
     return problems
@@ -59,7 +63,7 @@ def main():
         good_rows = None
         for fid, text, fails, fields, kind in fixtures.fixtures():
             p = os.path.join(tmp, "f.json")
-            with open(p, "w", encoding="utf-8", newline="") as f: f.write(text)
+            with open(p, "wb") as f: f.write(text if isinstance(text, bytes) else text.encode("utf-8"))
             r = subprocess.run([sys.executable, CHECKER, p], capture_output=True, text=True, encoding="utf-8", errors="replace")
             n += 1
             problems = judge(fid, kind, r.stdout, r.stderr, r.returncode, fails, fields)

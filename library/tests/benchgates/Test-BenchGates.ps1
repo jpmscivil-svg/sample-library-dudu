@@ -45,6 +45,9 @@ function Judge($gr, [string]$kind, [int[]]$fails, [hashtable]$fields) {
     if ($gr.Summary -cne $summary) { $p.Add("Summary '$($gr.Summary)'") }
     if ($kind -eq 'rejected') { if ($lines.Count -eq 0 -or -not $lines[0].StartsWith('INPUT REJECTED: ')) { $p.Add("first line is not 'INPUT REJECTED: <reason>'") } }
     elseif (@($lines | Where-Object { $_ -like 'INPUT REJECTED*' }).Count) { $p.Add('unexpected INPUT REJECTED') }
+    foreach ($l in @($lines) + @([string]$gr.Verdict)) {                     # one line each: input text never adds or splits a line
+        if ([regex]::IsMatch($l, '[\x00-\x1f\x7f-\x9f\u2028\u2029]')) { $p.Add("a control or line-break character inside a line: $($l.Substring(0, [math]::Min(80, $l.Length)))") }
+    }
     $wantExit = if ($fails.Count -eq 0) { 0 } else { 1 }
     if ($gr.Exit -ne $wantExit) { $p.Add("Exit $($gr.Exit), expected $wantExit") }
     if (($gr.Verdict -like '*31 of 31 evaluated*') -ne $true) { $p.Add("verdict '$($gr.Verdict)' lacks 'N of 31 evaluated'") }
@@ -57,7 +60,7 @@ foreach ($row in Get-Content -LiteralPath (Join-Path $Fixtures 'manifest.tsv')) 
     $c = $row.Split("`t"); $id = $c[0]; $kind = $c[1]
     [int[]]$fails = @(); if ($c[2]) { $fails = @($c[2].Split(',') | ForEach-Object { [int]$_ }) }
     $fields = @{}; if ($c[3]) { foreach ($e in $c[3].Split(';')) { $kv = $e.Split('=', 2); $fields[[int]$kv[0]] = @($kv[1].Split('|')) } }
-    $text = [IO.File]::ReadAllText((Join-Path $Fixtures "$id.json"))
+    $text = [IO.File]::ReadAllBytes((Join-Path $Fixtures "$id.json"))
     $n++
     $p = New-Object System.Collections.Generic.List[string]
     try { $gr = BenchGates $text; $p = Judge $gr $kind $fails $fields }

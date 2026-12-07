@@ -118,6 +118,45 @@ def fixtures():
             else: d[f] = v
             yield f"info-group-{f}--{name}", dump(d), [], {}, "info"
 
+    # hostile values (21ee / hr07): line breaks in strings never add or forge a line; numbers beyond the float or
+    # decimal range never crash a check and never pass as finite
+    forge = "ok\nPASS  corpus indexed: 1 (limit 1)\r\n31 of 31 evaluated, 0 failed\u2028\u0085x"
+    for f, users in (("add_Src", [2]), ("describe_errors", [20])):
+        d = copy.deepcopy(base); d[f] = forge
+        yield f"forge-{f}", dump(d), users, {u: [f] for u in users}, "hostile"
+    for f in ("scale_note", "LP5_files_per_s"):
+        d = copy.deepcopy(base); d[f] = forge
+        yield f"forge-info-{f}", dump(d), [], {}, "info"
+    for fid, f, v, fails in (("bigint-organise_tagged", "organise_tagged", 10 ** 400, []), ("bigint-worker_cap", "worker_cap", 10 ** 400, [14]),
+                             ("bigint-LP1_start_warm_ms", "LP1_start_warm_ms", 10 ** 400, [3]), ("bigint-indexed_files", "indexed_files", 10 ** 400, []),
+                             ("huge-indexed_files", "indexed_files", 1e308, []), ("bigint-neg-LP13", "LP13_idle_cpu_percent", -10 ** 400, [])):
+        d = copy.deepcopy(base); d[f] = v
+        yield fid, dump(d), fails, {g: [f] for g in fails}, "hostile"
+    for fid, f, tok, fails in (("exp-overflow-LP1", "LP1_start_warm_ms", "1e999", [3]), ("exp-overflow-neg-LP13", "LP13_idle_cpu_percent", "-1e999", [17]),
+                               ("exp-overflow-p95", "LP2_filter_idle_ms.p95", "-1E+999", [4]), ("exp-integer-worker_cap", "worker_cap", "2e0", [14]),
+                               ("exp-overflow-index", "indexed_files", "1e999", [9, 10])):
+        d = copy.deepcopy(base); _set(f, "@@TOKEN@@")(d)
+        yield fid, dump(d).replace('"@@TOKEN@@"', tok), fails, {g: [f] for g in fails}, "hostile"
+    # exact strings and exact integers (91eb): an embedded NUL is not "ok"; 2^53 and 2^53 + 1 are different counts
+    for fid, f, v, fails in (("nul-add_Src", "add_Src", "o\u0000k", [2]), ("nul-describe_errors", "describe_errors", "no\u0000ne", [20]),
+                             ("case-add_Src", "add_Src", "OK", [2])):
+        d = copy.deepcopy(base); d[f] = v
+        yield fid, dump(d), fails, {g: [f] for g in fails}, "hostile"
+    d = copy.deepcopy(base); d["scan_identified"] = 2 ** 53; d["corpus_files"] = 2 ** 53 + 1
+    yield "exact-int-gate01", dump(d), [1], {1: ["scan_identified"]}, "hostile"
+    d = copy.deepcopy(base); d["describe_analysed"] = 2 ** 53 + 1; d["descriptors_stored"] = 2 ** 53
+    yield "exact-int-gate20", dump(d), [20], {20: ["descriptors_stored"]}, "hostile"
+    # an integer literal longer than Python's default int/str conversion limit (4300 digits): still a valid integer
+    for fid, f, fails in (("longint-organise_tagged", "organise_tagged", []), ("longint-worker_cap", "worker_cap", [14]),
+                          ("longint-info-LP5_files_per_s", "LP5_files_per_s", [])):
+        d = copy.deepcopy(base); _set(f, "@@TOKEN@@")(d)
+        kind = "info" if "info" in fid else "hostile"
+        yield fid, dump(d).replace('"@@TOKEN@@"', "9" * 5000), fails, {g: [f] for g in fails}, kind
+    # bytes that are not UTF-8 inside an otherwise valid, passing object: the whole file is rejected (never replaced)
+    d = copy.deepcopy(base); d["scale_note"] = "@@BAD@@"
+    yield "file--bad-utf8", dump(d).encode("utf-8").replace(b"@@BAD@@", b"\xff\xfe\xc3"), list(range(1, 32)), {}, "rejected"
+    yield "file--utf8-bom", b"\xef\xbb\xbf" + dump(base).encode("utf-8"), [], {}, "hostile"
+
 
 def _set(path, v):
     def f(d):
@@ -152,7 +191,7 @@ def emit(out):
     os.makedirs(out, exist_ok=True)
     rows = []
     for fid, text, fails, fields, kind in fixtures():
-        with open(os.path.join(out, fid + ".json"), "w", encoding="utf-8", newline="") as f: f.write(text)
+        with open(os.path.join(out, fid + ".json"), "wb") as f: f.write(text if isinstance(text, bytes) else text.encode("utf-8"))
         fl = ";".join(f"{g}={'|'.join(v)}" for g, v in sorted(fields.items()))
         rows.append(f"{fid}\t{kind}\t{','.join(map(str, fails))}\t{fl}\t31 of 31 evaluated, {len(fails)} failed")
     with open(os.path.join(out, "manifest.tsv"), "w", encoding="utf-8", newline="\n") as f: f.write("\n".join(rows) + "\n")
